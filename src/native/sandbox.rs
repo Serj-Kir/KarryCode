@@ -133,14 +133,12 @@ impl Workspace {
             if updated == Some(before) {
                 continue;
             }
-            // Missing from the snapshot is not proof of deletion: the entry may
-            // have been replaced by something unsupported (a link or a directory
-            // also vanishes from the snapshot), or it may be uninspectable.
+            // An unsupported replacement can also be absent from the snapshot.
             // Only a confirmed absence becomes a deletion.
             if updated.is_none() {
-                match fs::symlink_metadata(work.join(path)) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Ok(_) => {
+                match path_is_missing(&work, path) {
+                    Ok(true) => {}
+                    Ok(false) => {
                         bail!(
                             "{}",
                             trf!(
@@ -172,6 +170,21 @@ impl Workspace {
         }
         Ok(changes)
     }
+}
+
+fn path_is_missing(root: &Path, path: &Path) -> std::io::Result<bool> {
+    let mut entry = root.to_path_buf();
+    // Check parent directories before asking for metadata on a child.
+    for component in path.components() {
+        entry.push(component);
+        match fs::symlink_metadata(&entry) {
+            Ok(metadata) if metadata.is_dir() && !crate::safe_files::is_link(&metadata) => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 fn snapshot(root: &Path, copy_to: Option<&Path>) -> Result<Snapshot> {
@@ -317,6 +330,17 @@ mod tests {
         fs::write(stage.join("notes.txt"), b"bin\0ary")?;
         let workspace = Workspace { temp, before };
         assert!(workspace.changes().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unsupported_parent_does_not_confirm_a_deletion() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = Path::new("notes/todo.txt");
+
+        assert!(path_is_missing(root.path(), path)?);
+        fs::write(root.path().join("notes"), "a regular file")?;
+        assert!(!path_is_missing(root.path(), path)?);
         Ok(())
     }
 
