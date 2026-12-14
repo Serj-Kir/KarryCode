@@ -17,6 +17,8 @@
 - Fail a request with an error instead of panicking when a recorded tool turn no longer matches the chat history.
 - Bound an MCP server's unread notifications and one line's size, so a server that floods its output cannot grow memory without limit.
 - Count a shadowed MCP server once in the summary instead of once per row.
+- Keep installing an extension when another instance installed the same revision first.
+- Drop invisible bidi and zero-width characters from skill names and descriptions.
 
 ## 1.3-beta
 

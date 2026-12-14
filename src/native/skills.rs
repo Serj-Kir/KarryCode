@@ -247,6 +247,18 @@ fn read_root(root: &Path, source: Source) -> Vec<Skill> {
         .collect()
 }
 
+/// Drops invisible format characters that can fake how a skill name reads.
+fn plain_skill_char(character: char) -> bool {
+    !character.is_control()
+        && !matches!(
+            character,
+            '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
 pub fn parse(text: &str, path: &Path, fallback_name: &str) -> Result<Skill> {
     let (meta, body) = split_front_matter(text);
     let name = meta
@@ -263,12 +275,12 @@ pub fn parse(text: &str, path: &Path, fallback_name: &str) -> Result<Skill> {
     ensure!(!name.is_empty(), "Skill name is empty");
     let name: String = name
         .chars()
-        .filter(|character| !character.is_control())
+        .filter(|c| plain_skill_char(*c))
         .take(96)
         .collect();
     let description: String = description
         .chars()
-        .filter(|character| !character.is_control() || *character == ' ')
+        .filter(|c| plain_skill_char(*c))
         .take(MAX_DESCRIPTION)
         .collect();
     ensure!(body.len() <= MAX_BODY, "Skill is larger than 64 KiB");
@@ -431,6 +443,15 @@ mod tests {
         assert_eq!(skill.description, "Use when: the thing");
         let body = split_front_matter(text).1;
         assert_eq!(body, "Body line\n");
+    }
+
+    #[test]
+    fn invisible_format_characters_are_dropped_from_skill_names() {
+        let text =
+            "---\nname: \"de\u{202e}mo\u{200b}\"\ndescription: \"Use\u{2060} it\"\n---\n\nBody\n";
+        let skill = parse(text, Path::new(""), "fallback").expect("skill");
+        assert_eq!(skill.name, "demo");
+        assert_eq!(skill.description, "Use it");
     }
 
     #[test]
