@@ -79,23 +79,52 @@ impl Drop for Preview {
         }
     }
 }
-/// Reads one line, retrying the per-read timeout until the whole request is too old.
+/// Reads one line with the deadline enforced between every chunk: after each
+/// blocking read returns, the age of the whole request is checked again, so a
+/// client that trickles bytes past the deadline is dropped mid-line.
 fn read_line_before(reader: &mut impl BufRead, line: &mut String, deadline: Instant) -> Result<()> {
+    let mut bytes = Vec::new();
     loop {
         ensure!(
             !deadline.saturating_duration_since(Instant::now()).is_zero(),
             "Preview request took too long"
         );
-        match reader.read_line(line) {
-            Ok(_) => return Ok(()),
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
             Err(error)
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error.into()),
+        };
+        if available.is_empty() {
+            break;
+        }
+        ensure!(
+            !deadline.saturating_duration_since(Instant::now()).is_zero(),
+            "Preview request took too long"
+        );
+        match available.iter().position(|&byte| byte == b'\n') {
+            Some(end) => {
+                bytes.extend_from_slice(&available[..=end]);
+                reader.consume(end + 1);
+                break;
+            }
+            None => {
+                let count = available.len();
+                bytes.extend_from_slice(available);
+                reader.consume(count);
+            }
         }
     }
+    let text = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    line.push_str(&text);
+    Ok(())
 }
 fn handle(mut stream: TcpStream, root: &Path) -> Result<()> {
     use std::io::Read as _;
@@ -209,5 +238,44 @@ mod tests {
         let mut reader = &b"GET / HTTP/1.1\n"[..];
         let mut line = String::new();
         assert!(read_line_before(&mut reader, &mut line, Instant::now()).is_err());
+    }
+
+    /// Hands out one byte per blocking read, 60 ms apart.
+    struct TrickleReader {
+        data: &'static [u8],
+        sent: usize,
+    }
+
+    impl std::io::Read for TrickleReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let available = &self.data[self.sent..];
+            let count = available.len().min(out.len()).min(1);
+            out[..count].copy_from_slice(&available[..count]);
+            Ok(count)
+        }
+    }
+
+    impl BufRead for TrickleReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            std::thread::sleep(Duration::from_millis(60));
+            Ok(&self.data[self.sent..(self.sent + 1).min(self.data.len())])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.sent += amount;
+        }
+    }
+
+    #[test]
+    fn a_read_that_runs_across_the_deadline_is_dropped_mid_line() {
+        let mut reader = TrickleReader {
+            data: b"GET / HTTP/1.1\n",
+            sent: 0,
+        };
+        let mut line = String::new();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(150);
+        assert!(read_line_before(&mut reader, &mut line, deadline).is_err());
+        assert!(started.elapsed() >= Duration::from_millis(150));
     }
 }

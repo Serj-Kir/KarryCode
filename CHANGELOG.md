@@ -21,6 +21,7 @@
 - Drop invisible bidi and zero-width characters from skill names and descriptions.
 - Keep a skill inside its allowed folder across its whole path, at discovery and at loading, so a link above `.karrycode/skills` cannot pull a skill in from outside the project.
 - Turn a tracked file into a deletion only when the isolated copy confirms it is gone, never when it was replaced by a link or cannot be inspected.
+- Enforce the preview request deadline between chunks of arriving bytes, so a client trickling its headers is dropped mid-line instead of after it.
 
 ## 1.3-beta
 
