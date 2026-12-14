@@ -15,6 +15,8 @@
 - Drop preview connections that do not finish their headers within 5 seconds instead of holding a worker and blocking shutdown.
 - Show the provider's own text when it answers with a plain body instead of a stream, when a 502–504 response carries a message, and when a reply finishes empty.
 - Fail a request with an error instead of panicking when a recorded tool turn no longer matches the chat history.
+- Bound an MCP server's unread notifications and one line's size, so a server that floods its output cannot grow memory without limit.
+- Count a shadowed MCP server once in the summary instead of once per row.
 
 ## 1.3-beta
 

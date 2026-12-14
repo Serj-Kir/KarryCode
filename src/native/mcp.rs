@@ -20,6 +20,8 @@ use std::{
 };
 
 const MAX_RESULT: usize = 64 * 1024;
+/// One JSON-RPC line may carry a result that is only trimmed after parsing.
+const MAX_LINE: u64 = 16 * 1024 * 1024;
 const MAX_STDERR: usize = 16 * 1024;
 const DEFAULT_STARTUP: u64 = 20;
 const DEFAULT_TOOL_TIMEOUT: u64 = 120;
@@ -245,11 +247,14 @@ impl Hub {
             .filter(|status| status.error.is_some())
             .count();
         let tools: usize = self.statuses.iter().map(|status| status.tools).sum();
-        let mut summary = format!(
-            "MCP: {running}/{} · {}",
-            self.statuses.len(),
-            tools_phrase(tools)
-        );
+        // A pending project entry and the user entry it shadows are two rows for one server.
+        let servers = self
+            .statuses
+            .iter()
+            .map(|status| status.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let mut summary = format!("MCP: {running}/{servers} · {}", tools_phrase(tools));
         if self.statuses.iter().any(|status| status.pending.is_some()) {
             summary.push_str(tr!(" · согласие в /mcp", " · approve in /mcp"));
         }
@@ -1025,12 +1030,22 @@ impl Client {
             "Поток ошибок MCP недоступен",
             "MCP stderr is unavailable"
         ))?;
-        let (sender, messages) = mpsc::channel();
+        // Bounded so a server that floods notifications between calls is slowed
+        // by backpressure instead of growing this queue without limit.
+        let (sender, messages) = mpsc::sync_channel(64);
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
-                let line = line.trim();
+            let mut reader = BufReader::new(stdout);
+            let mut bytes = Vec::new();
+            loop {
+                bytes.clear();
+                // Cap one line; an oversized message arrives in pieces that
+                // simply fail to parse, and the next line still starts clean.
+                match reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut bytes) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let line = text.trim();
                 if line.is_empty() {
                     continue;
                 }
@@ -1343,6 +1358,26 @@ mod tests {
         trim_stderr(&mut stored);
         assert!(stored.len() <= MAX_STDERR + 3);
         assert!(stored.ends_with('ж'));
+    }
+
+    #[test]
+    fn a_shadowed_server_is_counted_once_in_the_summary() {
+        let status = |pending: Option<usize>, running: bool| ServerStatus {
+            name: "demo".into(),
+            source: "test".into(),
+            running,
+            tools: 0,
+            error: None,
+            pending,
+        };
+        let hub = Hub {
+            configs: Vec::new(),
+            approved: Vec::new(),
+            running: BTreeMap::new(),
+            statuses: vec![status(Some(0), false), status(None, true)],
+            errors: Vec::new(),
+        };
+        assert!(hub.summary().starts_with("MCP: 1/1"));
     }
 
     #[test]
