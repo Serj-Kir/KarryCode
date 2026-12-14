@@ -8,6 +8,11 @@
 - Show the provider's HTTP error body when the 8 KiB read ends inside a UTF-8 character.
 - Import MCP servers from a Claude Code configuration larger than 1 MiB.
 - Keep the tail of an MCP server's stderr when it exceeds 16 KiB and contains non-ASCII text.
+- Truncate the header folder path by terminal cells, so wide characters no longer hide the folder name.
+- Do not add an empty line to a copied selection when the mouse is released at the start of the next row.
+- Do not read a project skill whose `SKILL.md` is a link, so a repository cannot send a file from outside the project to the model.
+- Keep the steps of an unapproved plan when a `plan` call carries only `text`.
+- Drop preview connections that do not finish their headers within 5 seconds instead of holding a worker and blocking shutdown.
 
 ## 1.3-beta
 
