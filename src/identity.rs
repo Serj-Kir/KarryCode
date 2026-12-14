@@ -43,6 +43,9 @@ pub fn init(root: &Path) -> Result<()> {
     serde_json::to_writer_pretty(draft.as_file_mut(), &marker)?;
     draft.as_file().sync_all()?;
     draft.persist_noclobber(root.join("profile-id.json"))?;
+    // The id keys the profile in the system keyring, so it must survive a crash
+    // that happens before the directory entry is on disk.
+    crate::platform::sync_directory(root)?;
     Ok(())
 }
 

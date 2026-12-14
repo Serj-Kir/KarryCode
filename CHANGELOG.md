@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Report a sandboxed command that leaves a project file in a form that cannot be applied, instead of dropping that change silently.
+- Sync the profile folder after creating `profile-id.json`, so a crash during first setup cannot leave the encrypted profile without its keyring identity.
 
 ## 1.3-beta
 
