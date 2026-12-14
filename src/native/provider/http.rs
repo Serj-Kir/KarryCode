@@ -49,11 +49,11 @@ pub(in crate::native) fn http_error_text(status: u16, body: &str, key: &str) -> 
 pub(in crate::native) fn provider_transport_error(error: ureq::Error, key: &str) -> anyhow::Error {
     match error {
         ureq::Error::Status(status, response) => {
-            let mut body = String::new();
-            let _ = response
-                .into_reader()
-                .take(8 * 1024)
-                .read_to_string(&mut body);
+            // `read_to_string` leaves the buffer empty when the 8 KiB cut lands
+            // inside a character, which would hide the provider's message.
+            let mut raw = Vec::new();
+            let _ = response.into_reader().take(8 * 1024).read_to_end(&mut raw);
+            let body = String::from_utf8_lossy(&raw).into_owned();
             let detail = http_error_text(status, &body, key);
             if let Some(error) = subagents::ConcurrencyError::parse(&body, detail.clone()) {
                 return error.into();

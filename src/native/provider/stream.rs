@@ -184,7 +184,14 @@ pub(in crate::native) fn decode_stream_mode(
             }
             bail!("{detail}");
         }
-        ensure!(event["type"] != "error", "Provider returned a stream error");
+        if event["type"] == "error" {
+            // Responses-style error events carry the text in `message`, not `error`.
+            let detail = event["message"].as_str().unwrap_or(tr!(
+                "Провайдер вернул ошибку потока",
+                "Provider returned a stream error"
+            ));
+            bail!("{}", detail.chars().take(1200).collect::<String>());
+        }
         ensure!(
             event["delta"]["stop_reason"] != "max_tokens"
                 && event["choices"][0]["finish_reason"] != "length",
@@ -393,4 +400,19 @@ pub(in crate::native) fn decode_stream_mode(
         wire_blocks: wire_blocks.into_values().collect(),
         usage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses_error_event_keeps_the_provider_message() {
+        let body =
+            b"data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}\n\n";
+        let (sender, _receiver) = mpsc::channel();
+        let error = decode_stream_mode(&body[..], false, true, &AtomicBool::new(false), sender)
+            .unwrap_err();
+        assert!(error.to_string().contains("slow down"));
+    }
 }

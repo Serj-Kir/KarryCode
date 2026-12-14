@@ -24,6 +24,18 @@ const MAX_STDERR: usize = 16 * 1024;
 const DEFAULT_STARTUP: u64 = 20;
 const DEFAULT_TOOL_TIMEOUT: u64 = 120;
 
+/// Keeps the tail of a server's stderr without cutting a UTF-8 character in half.
+fn trim_stderr(stored: &mut String) {
+    if stored.len() <= MAX_STDERR {
+        return;
+    }
+    let mut keep = stored.len() - MAX_STDERR;
+    while !stored.is_char_boundary(keep) {
+        keep += 1;
+    }
+    stored.drain(..keep);
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub name: String,
@@ -624,7 +636,13 @@ fn import_candidates() -> Vec<Candidate> {
 fn claude_candidates() -> Option<Vec<Candidate>> {
     let home = crate::platform::home();
     let path = home.join(".claude.json");
-    let document = read_json_document(&path).ok()??;
+    // Claude Code keeps per-project history in this file, so it is routinely
+    // larger than the 1 MiB limit that applies to our own mcp.json.
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let document: Value = serde_json::from_slice(&bytes).ok()?;
     let map = document.get("mcpServers")?.as_object()?;
     Some(
         map.iter()
@@ -1035,10 +1053,7 @@ impl Client {
                 let text = String::from_utf8_lossy(&buffer[..read]);
                 if let Ok(mut stored) = sink.lock() {
                     stored.push_str(&text);
-                    if stored.len() > MAX_STDERR {
-                        let keep = stored.len() - MAX_STDERR;
-                        stored.drain(..keep);
-                    }
+                    trim_stderr(&mut stored);
                 }
             }
         });
@@ -1318,6 +1333,17 @@ impl Drop for ProcessTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stderr_trim_keeps_characters_whole() {
+        let mut stored = String::from("a");
+        stored.push_str(&"я".repeat(MAX_STDERR / 2));
+        stored.push('ж');
+        assert!(stored.len() > MAX_STDERR);
+        trim_stderr(&mut stored);
+        assert!(stored.len() <= MAX_STDERR + 3);
+        assert!(stored.ends_with('ж'));
+    }
 
     #[test]
     fn project_servers_only_override_after_exact_session_approval() {

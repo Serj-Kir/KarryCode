@@ -4,6 +4,10 @@
 
 - Report a sandboxed command that leaves a project file in a form that cannot be applied, instead of dropping that change silently.
 - Sync the profile folder after creating `profile-id.json`, so a crash during first setup cannot leave the encrypted profile without its keyring identity.
+- Keep the provider's own text when it reports a stream error event that carries `message` instead of `error`.
+- Show the provider's HTTP error body when the 8 KiB read ends inside a UTF-8 character.
+- Import MCP servers from a Claude Code configuration larger than 1 MiB.
+- Keep the tail of an MCP server's stderr when it exceeds 16 KiB and contains non-ASCII text.
 
 ## 1.3-beta
 
