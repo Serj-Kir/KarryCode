@@ -130,9 +130,20 @@ impl Workspace {
         let mut changes = Vec::new();
         for (path, before) in &self.before {
             let updated = after.get(path);
-            if updated == Some(before) || updated.is_none() && work.join(path).exists() {
+            if updated == Some(before) {
                 continue;
             }
+            // A file rewritten into binary or past the snapshot limits has no textual
+            // form to apply, so report it instead of silently dropping the change.
+            ensure!(
+                updated.is_some() || !work.join(path).exists(),
+                "{}",
+                trf!(
+                    "Команда оставила {} в виде, который нельзя применить к проекту",
+                    "The command left {} in a form that cannot be applied to the project",
+                    path.display()
+                )
+            );
             changes.push(Change::Replace {
                 path: path.clone(),
                 before: Some(before.clone()),
@@ -277,6 +288,20 @@ mod tests {
         let workspace = Workspace { temp, before };
         fs::write(root.path().join("notes.txt"), "parallel change")?;
         assert!(super::super::changes::Batch::prepare(root.path(), workspace.changes()?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_binary_rewrite_is_reported_instead_of_dropped() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let temp = tempfile::tempdir()?;
+        let stage = temp.path().join("work");
+        fs::create_dir(&stage)?;
+        fs::write(root.path().join("notes.txt"), "before")?;
+        let before = snapshot(root.path(), Some(&stage))?;
+        fs::write(stage.join("notes.txt"), b"bin\0ary")?;
+        let workspace = Workspace { temp, before };
+        assert!(workspace.changes().is_err());
         Ok(())
     }
 

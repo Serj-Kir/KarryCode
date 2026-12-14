@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Report a sandboxed command that leaves a project file in a form that cannot be applied, instead of dropping that change silently.
+
 ## 1.3-beta
 
 - Retry failed interactive startup in a temporary recovery chat. Use `--safe` manually to skip project config, extensions, MCP and tools.
