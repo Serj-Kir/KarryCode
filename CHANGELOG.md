@@ -19,6 +19,7 @@
 - Count a shadowed MCP server once in the summary instead of once per row.
 - Keep installing an extension when another instance installed the same revision first.
 - Drop invisible bidi and zero-width characters from skill names and descriptions.
+- Keep a skill inside its allowed folder across its whole path, at discovery and at loading, so a link above `.karrycode/skills` cannot pull a skill in from outside the project.
 
 ## 1.3-beta
 
