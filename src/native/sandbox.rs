@@ -1,5 +1,7 @@
 use super::{changes::Change, permissions, tasks};
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail, ensure};
 use std::{
     collections::BTreeMap,
     fs,
