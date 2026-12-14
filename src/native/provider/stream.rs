@@ -50,14 +50,18 @@ impl Usage {
 }
 
 #[derive(Debug)]
-pub(in crate::native) struct InterruptedStream;
+pub(in crate::native) struct InterruptedStream(pub Option<String>);
 
 impl std::fmt::Display for InterruptedStream {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str(tr!(
-            "Поток ответа провайдера оборвался.",
-            "The provider's response stream disconnected."
-        ))
+        match &self.0 {
+            // After the one retry the user sees this detail instead of a wrong "disconnected".
+            Some(detail) if !detail.is_empty() => out.write_str(detail),
+            _ => out.write_str(tr!(
+                "Поток ответа провайдера оборвался.",
+                "The provider's response stream disconnected."
+            )),
+        }
     }
 }
 
@@ -113,6 +117,10 @@ pub(in crate::native) fn decode_stream_mode(
     let mut tools = std::collections::BTreeMap::<u64, ToolCall>::new();
     let mut wire_blocks = std::collections::BTreeMap::<u64, Value>::new();
     let mut usage = Usage::default();
+    // A provider that ignores `stream: true` answers with one plain body, which
+    // has no `data:` lines; keep a capped copy so its error text can be shown.
+    let mut plain = String::new();
+    let mut saw_event = false;
     loop {
         if canceled.load(Ordering::Relaxed) {
             bail!("Canceled");
@@ -151,6 +159,9 @@ pub(in crate::native) fn decode_stream_mode(
             }
         };
         let Some(data) = line.strip_prefix("data:") else {
+            if plain.len() < 8192 {
+                plain.push_str(line);
+            }
             continue;
         };
         if data.trim() == "[DONE]" {
@@ -167,6 +178,7 @@ pub(in crate::native) fn decode_stream_mode(
                 )));
             }
         };
+        saw_event = true;
         usage.update(&event["usage"]);
         usage.update(&event["message"]["usage"]);
         usage.update(&event["response"]["usage"]);
@@ -176,7 +188,7 @@ pub(in crate::native) fn decode_stream_mode(
                 .or(error.as_str())
                 .unwrap_or("Provider returned a stream error");
             if provider_stream_closed(detail) {
-                return Err(InterruptedStream.into());
+                return Err(InterruptedStream(None).into());
             }
             let detail = detail.chars().take(1200).collect::<String>();
             if let Some(error) = subagents::ConcurrencyError::parse(data, detail.clone()) {
@@ -184,7 +196,14 @@ pub(in crate::native) fn decode_stream_mode(
             }
             bail!("{detail}");
         }
-        ensure!(event["type"] != "error", "Provider returned a stream error");
+        if event["type"] == "error" {
+            // Responses-style error events carry the text in `message`, not `error`.
+            let detail = event["message"].as_str().unwrap_or(tr!(
+                "Провайдер вернул ошибку потока",
+                "Provider returned a stream error"
+            ));
+            bail!("{}", detail.chars().take(1200).collect::<String>());
+        }
         ensure!(
             event["delta"]["stop_reason"] != "max_tokens"
                 && event["choices"][0]["finish_reason"] != "length",
@@ -362,7 +381,20 @@ pub(in crate::native) fn decode_stream_mode(
         }
     }
     if !complete || (output.is_empty() && reasoning.is_empty() && tools.is_empty()) {
-        return Err(InterruptedStream.into());
+        let body = plain.trim();
+        if !saw_event && (body.starts_with('{') || body.starts_with('<')) {
+            bail!("{}", super::http::http_error_text(200, body, ""));
+        }
+        // A finished but empty reply is retried once like a break, but after the
+        // retry the user is told it finished empty instead of disconnected.
+        let detail = complete.then(|| {
+            tr!(
+                "Провайдер завершил ответ без содержимого.",
+                "The provider finished without any content."
+            )
+            .to_owned()
+        });
+        return Err(InterruptedStream(detail).into());
     }
     ensure!(
         tools.len() <= 32,
@@ -376,7 +408,7 @@ pub(in crate::native) fn decode_stream_mode(
         );
         let Some(action) = tools::decode(&call.name, &call.arguments) else {
             if serde_json::from_str::<Value>(&call.arguments).is_err_and(|error| error.is_eof()) {
-                return Err(InterruptedStream.into());
+                return Err(InterruptedStream(None).into());
             }
             bail!(tr!(
                 "Провайдер вернул некорректные аргументы инструмента",
@@ -393,4 +425,46 @@ pub(in crate::native) fn decode_stream_mode(
         wire_blocks: wire_blocks.into_values().collect(),
         usage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responses_error_event_keeps_the_provider_message() {
+        let body =
+            b"data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}\n\n";
+        let (sender, _receiver) = mpsc::channel();
+        let error = decode_stream_mode(&body[..], false, true, &AtomicBool::new(false), sender)
+            .unwrap_err();
+        assert!(error.to_string().contains("slow down"));
+    }
+
+    #[test]
+    fn a_plain_error_body_is_shown_instead_of_a_disconnect() {
+        let body = b"{\"error\":{\"message\":\"model is overloaded\"}}\n";
+        let (sender, _receiver) = mpsc::channel();
+        let error = decode_stream_mode(&body[..], false, false, &AtomicBool::new(false), sender)
+            .unwrap_err();
+        assert!(!error.is::<InterruptedStream>());
+        assert!(error.to_string().contains("model is overloaded"));
+    }
+
+    #[test]
+    fn a_finished_empty_reply_is_interrupted_with_its_reason() {
+        let body =
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (sender, _receiver) = mpsc::channel();
+        let error = decode_stream_mode(&body[..], false, false, &AtomicBool::new(false), sender)
+            .unwrap_err();
+        assert!(error.is::<InterruptedStream>());
+        let interrupted = error.downcast_ref::<InterruptedStream>().unwrap();
+        assert!(
+            interrupted
+                .0
+                .as_deref()
+                .is_some_and(|detail| !detail.is_empty())
+        );
+    }
 }

@@ -50,6 +50,8 @@ pub struct Skill {
     pub description: String,
     pub source: Source,
     path: Option<PathBuf>,
+    /// Containment boundary for `path` (project, home or bundle folder).
+    root: Option<PathBuf>,
     builtin: Option<&'static str>,
     extension: Option<(Arc<BTreeMap<String, String>>, String)>,
 }
@@ -173,20 +175,32 @@ const BUILTINS: &[Builtin] = &[
 pub fn discover(directory: &Path, bundle: &Path) -> Catalog {
     let home = crate::platform::home();
     let roots = [
-        (directory.join(".karrycode/skills"), Source::Project),
-        (directory.join(".opencode/skills"), Source::Project),
-        (directory.join(".claude/skills"), Source::Project),
-        (directory.join(".agents/skills"), Source::Project),
-        (bundle.join("skills"), Source::Bundle),
-        (home.join(".karrycode/skills"), Source::User),
-        (home.join(".agents/skills"), Source::Shared),
-        (home.join(".claude/skills"), Source::Claude),
-        (home.join(".config/opencode/skills"), Source::Shared),
-        (home.join(".codex/skills"), Source::Codex),
+        (
+            directory.join(".karrycode/skills"),
+            directory,
+            Source::Project,
+        ),
+        (
+            directory.join(".opencode/skills"),
+            directory,
+            Source::Project,
+        ),
+        (directory.join(".claude/skills"), directory, Source::Project),
+        (directory.join(".agents/skills"), directory, Source::Project),
+        (bundle.join("skills"), bundle, Source::Bundle),
+        (home.join(".karrycode/skills"), home.as_path(), Source::User),
+        (home.join(".agents/skills"), home.as_path(), Source::Shared),
+        (home.join(".claude/skills"), home.as_path(), Source::Claude),
+        (
+            home.join(".config/opencode/skills"),
+            home.as_path(),
+            Source::Shared,
+        ),
+        (home.join(".codex/skills"), home.as_path(), Source::Codex),
     ];
     let mut skills: Vec<Skill> = Vec::new();
-    for (root, source) in roots {
-        for skill in read_root(&root, source) {
+    for (root, base, source) in roots {
+        for skill in read_root(&root, base, source) {
             let duplicate = skills
                 .iter()
                 .any(|existing| existing.name.eq_ignore_ascii_case(&skill.name));
@@ -213,7 +227,7 @@ pub fn discover(directory: &Path, bundle: &Path) -> Catalog {
     Catalog { skills }
 }
 
-fn read_root(root: &Path, source: Source) -> Vec<Skill> {
+fn read_root(root: &Path, base: &Path, source: Source) -> Vec<Skill> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -230,6 +244,9 @@ fn read_root(root: &Path, source: Source) -> Vec<Skill> {
         })
         .map(|entry| entry.path())
         .filter(|path| path.join("SKILL.md").is_file())
+        // A link in any component above the folder must not pull the skill
+        // in from outside its containment boundary.
+        .filter(|folder| contained(base, folder, &folder.join("SKILL.md")).is_ok())
         .collect();
     folders.sort();
     folders
@@ -242,9 +259,39 @@ fn read_root(root: &Path, source: Source) -> Vec<Skill> {
             let text = read_text(&folder.join("SKILL.md")).ok()?;
             let mut skill = parse(&text, &folder, &name).ok()?;
             skill.source = source;
+            skill.root = Some(base.to_owned());
             Some(skill)
         })
         .collect()
+}
+
+/// The fully resolved folder and file must stay inside the fully resolved
+/// boundary, and the file must sit directly in the folder.
+fn contained(base: &Path, folder: &Path, file: &Path) -> Result<()> {
+    let base = base.canonicalize()?;
+    let folder = folder.canonicalize()?;
+    let file = file.canonicalize()?;
+    ensure!(
+        folder.starts_with(&base) && file.parent() == Some(folder.as_path()),
+        "{}",
+        tr!(
+            "Скилл находится вне разрешённого каталога",
+            "The skill is outside its allowed folder"
+        )
+    );
+    Ok(())
+}
+
+/// Drops invisible format characters that can fake how a skill name reads.
+fn plain_skill_char(character: char) -> bool {
+    !character.is_control()
+        && !matches!(
+            character,
+            '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
 }
 
 pub fn parse(text: &str, path: &Path, fallback_name: &str) -> Result<Skill> {
@@ -263,12 +310,12 @@ pub fn parse(text: &str, path: &Path, fallback_name: &str) -> Result<Skill> {
     ensure!(!name.is_empty(), "Skill name is empty");
     let name: String = name
         .chars()
-        .filter(|character| !character.is_control())
+        .filter(|c| plain_skill_char(*c))
         .take(96)
         .collect();
     let description: String = description
         .chars()
-        .filter(|character| !character.is_control() || *character == ' ')
+        .filter(|c| plain_skill_char(*c))
         .take(MAX_DESCRIPTION)
         .collect();
     ensure!(body.len() <= MAX_BODY, "Skill is larger than 64 KiB");
@@ -277,6 +324,7 @@ pub fn parse(text: &str, path: &Path, fallback_name: &str) -> Result<Skill> {
         description: description.trim().to_owned(),
         source: Source::Project,
         path: (!path.as_os_str().is_empty()).then(|| path.to_owned()),
+        root: None,
         builtin: None,
         extension: None,
     })
@@ -331,13 +379,20 @@ fn fallback(name: &str, source: Source) -> Skill {
         description: String::new(),
         source,
         path: None,
+        root: None,
         builtin: None,
         extension: None,
     }
 }
 
 fn read_text(path: &Path) -> Result<String> {
-    let meta = fs::metadata(path)?;
+    // A project skill folder is untrusted, and a linked SKILL.md would let it read
+    // a file outside the project and send it to the model.
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        !crate::safe_files::is_link(&meta),
+        tr!("Файл скилла является ссылкой", "The skill file is a link")
+    );
     ensure!(
         meta.len() <= MAX_FILE,
         tr!(
@@ -370,6 +425,11 @@ pub fn resource(skill: &Skill, relative: &str) -> Result<String> {
         "У этого скилла нет дополнительных файлов",
         "This skill has no companion files"
     ))?;
+    // The folder may have been replaced since discovery; re-check containment
+    // before `read_file` resolves anything under it.
+    if let Some(root) = &skill.root {
+        contained(root, base, &base.join("SKILL.md"))?;
+    }
     super::read_file(base, relative)
 }
 
@@ -386,11 +446,16 @@ pub fn body(skill: &Skill) -> Result<String> {
         let (_, body) = split_front_matter(builtin);
         return Ok(body);
     }
-    let path = skill
+    let folder = skill
         .path
         .as_ref()
-        .context(tr!("У скилла нет файла", "Skill has no file"))?
-        .join("SKILL.md");
+        .context(tr!("У скилла нет файла", "Skill has no file"))?;
+    let path = folder.join("SKILL.md");
+    // Re-check the full path at load time: discovery-time containment does not
+    // stop the folder from being swapped for a link afterwards.
+    if let Some(root) = &skill.root {
+        contained(root, folder, &path)?;
+    }
     let text = read_text(&path)?;
     let (_, body) = split_front_matter(&text);
     Ok(body.chars().take(MAX_BODY).collect())
@@ -425,6 +490,15 @@ mod tests {
         assert_eq!(skill.description, "Use when: the thing");
         let body = split_front_matter(text).1;
         assert_eq!(body, "Body line\n");
+    }
+
+    #[test]
+    fn invisible_format_characters_are_dropped_from_skill_names() {
+        let text =
+            "---\nname: \"de\u{202e}mo\u{200b}\"\ndescription: \"Use\u{2060} it\"\n---\n\nBody\n";
+        let skill = parse(text, Path::new(""), "fallback").expect("skill");
+        assert_eq!(skill.name, "demo");
+        assert_eq!(skill.description, "Use it");
     }
 
     #[test]
@@ -477,5 +551,57 @@ mod tests {
         let catalog = discover(project.path(), project.path());
         assert!(catalog.find("hidden").is_none());
         assert!(catalog.find("broken").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_skill_file_is_not_read() {
+        let project = tempfile::tempdir().expect("project");
+        let secret = project.path().join("secret.txt");
+        fs::write(&secret, "private").expect("write");
+        let folder = project.path().join(".karrycode/skills/leak");
+        fs::create_dir_all(&folder).expect("dirs");
+        std::os::unix::fs::symlink(&secret, folder.join("SKILL.md")).expect("link");
+        let catalog = discover(project.path(), project.path());
+        assert!(catalog.find("leak").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_above_the_skill_folder_does_not_escape_the_project() {
+        let project = tempfile::tempdir().expect("project");
+        let outside = tempfile::tempdir().expect("outside");
+        let folder = outside.path().join("skills/demo");
+        fs::create_dir_all(&folder).expect("dirs");
+        fs::write(
+            folder.join("SKILL.md"),
+            "---\nname: outside-escape-probe\n---\nOutside body",
+        )
+        .expect("write");
+        std::os::unix::fs::symlink(outside.path(), project.path().join(".karrycode"))
+            .expect("link");
+        let catalog = discover(project.path(), project.path());
+        assert!(catalog.find("outside-escape-probe").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_after_discovery_is_not_loaded() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let folder = project.path().join(".karrycode/skills/demo");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("SKILL.md"), "---\nname: demo\n---\nInside body")?;
+        let outside = tempfile::tempdir()?;
+        fs::write(
+            outside.path().join("SKILL.md"),
+            "---\nname: demo\n---\nOutside body",
+        )?;
+        let catalog = discover(project.path(), project.path());
+        let skill = catalog.find("demo").unwrap().clone();
+        assert_eq!(body(&skill)?, "Inside body");
+        fs::remove_dir_all(&folder)?;
+        std::os::unix::fs::symlink(outside.path(), &folder)?;
+        assert!(body(&skill).is_err());
+        Ok(())
     }
 }

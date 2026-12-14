@@ -767,7 +767,13 @@ impl Creator {
                         fs::create_dir_all(to.parent().unwrap())?;
                         fs::write(to, content)?;
                     }
-                    fs::rename(stage.path(), &target)?;
+                    // Another instance may install the same revision first; the
+                    // hash check in `installed` below decides if the result is ours.
+                    if let Err(error) = fs::rename(stage.path(), &target)
+                        && !target.exists()
+                    {
+                        return Err(error.into());
+                    }
                 }
                 installed(root, id, &package.revision)?;
                 if let Some(index) = current {

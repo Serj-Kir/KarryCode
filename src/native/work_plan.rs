@@ -149,7 +149,7 @@ impl WorkPlan {
                 step.evidence = evidence.to_owned();
                 step.recheck = false;
             }
-            None if action["text"].is_string() && !self.approved => {
+            None if action["text"].is_string() && !self.approved && self.steps.is_empty() => {
                 let text = field(action, "text", 2_000)?;
                 *self = Self {
                     goal: text,
@@ -239,6 +239,21 @@ mod tests {
         assert_eq!(plan.goal, "Ship a site");
         assert_eq!(plan.steps[0].status, Status::Pending);
         assert!(plan.steps[0].evidence.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_text_only_call_keeps_the_steps_it_did_not_define() -> Result<()> {
+        let mut plan = WorkPlan::default();
+        plan.apply(
+            &json!({"operation":"define","goal":"Ship a site","steps":[
+                {"id":"verify","title":"Run the tests","acceptance":"Tests pass"}
+            ]}),
+            true,
+        )?;
+        plan.apply(&json!({"text":"Reword the goal"}), true)?;
+        assert_eq!(plan.goal, "Ship a site");
+        assert_eq!(plan.steps.len(), 1);
         Ok(())
     }
 }

@@ -49,11 +49,11 @@ pub(in crate::native) fn http_error_text(status: u16, body: &str, key: &str) -> 
 pub(in crate::native) fn provider_transport_error(error: ureq::Error, key: &str) -> anyhow::Error {
     match error {
         ureq::Error::Status(status, response) => {
-            let mut body = String::new();
-            let _ = response
-                .into_reader()
-                .take(8 * 1024)
-                .read_to_string(&mut body);
+            // `read_to_string` leaves the buffer empty when the 8 KiB cut lands
+            // inside a character, which would hide the provider's message.
+            let mut raw = Vec::new();
+            let _ = response.into_reader().take(8 * 1024).read_to_end(&mut raw);
+            let body = String::from_utf8_lossy(&raw).into_owned();
             let detail = http_error_text(status, &body, key);
             if let Some(error) = subagents::ConcurrencyError::parse(&body, detail.clone()) {
                 return error.into();
@@ -112,7 +112,7 @@ pub(in crate::native) fn request_with_timeout(
             let interrupted = matches!(error, ureq::Error::Status(502..=504, _));
             let error = provider_transport_error(error, &provider.connection.key);
             if interrupted && !error.is::<subagents::ConcurrencyError>() {
-                InterruptedStream.into()
+                InterruptedStream(Some(error.to_string())).into()
             } else {
                 error
             }
@@ -206,11 +206,12 @@ pub(in crate::native) fn probe_provider(provider: &Provider) -> Result<Probe> {
     let response = request
         .send_string(&payload.to_string())
         .map_err(|error| provider_transport_error(error, &provider.connection.key))?;
-    let mut text = String::new();
+    let mut raw = Vec::new();
     response
         .into_reader()
         .take(256 * 1024)
-        .read_to_string(&mut text)?;
+        .read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
     let value: Value = serde_json::from_str(&text)?;
     if value["status"] == "failed" || !value["error"].is_null() {
         bail!("{}", http_error_text(200, &text, &provider.connection.key));
