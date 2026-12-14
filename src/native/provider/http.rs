@@ -112,7 +112,7 @@ pub(in crate::native) fn request_with_timeout(
             let interrupted = matches!(error, ureq::Error::Status(502..=504, _));
             let error = provider_transport_error(error, &provider.connection.key);
             if interrupted && !error.is::<subagents::ConcurrencyError>() {
-                InterruptedStream.into()
+                InterruptedStream(Some(error.to_string())).into()
             } else {
                 error
             }
@@ -206,11 +206,12 @@ pub(in crate::native) fn probe_provider(provider: &Provider) -> Result<Probe> {
     let response = request
         .send_string(&payload.to_string())
         .map_err(|error| provider_transport_error(error, &provider.connection.key))?;
-    let mut text = String::new();
+    let mut raw = Vec::new();
     response
         .into_reader()
         .take(256 * 1024)
-        .read_to_string(&mut text)?;
+        .read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
     let value: Value = serde_json::from_str(&text)?;
     if value["status"] == "failed" || !value["error"].is_null() {
         bail!("{}", http_error_text(200, &text, &provider.connection.key));

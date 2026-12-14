@@ -13,6 +13,8 @@
 - Do not read a project skill whose `SKILL.md` is a link, so a repository cannot send a file from outside the project to the model.
 - Keep the steps of an unapproved plan when a `plan` call carries only `text`.
 - Drop preview connections that do not finish their headers within 5 seconds instead of holding a worker and blocking shutdown.
+- Show the provider's own text when it answers with a plain body instead of a stream, when a 502–504 response carries a message, and when a reply finishes empty.
+- Fail a request with an error instead of panicking when a recorded tool turn no longer matches the chat history.
 
 ## 1.3-beta
 
