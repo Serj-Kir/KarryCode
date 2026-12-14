@@ -337,7 +337,13 @@ fn fallback(name: &str, source: Source) -> Skill {
 }
 
 fn read_text(path: &Path) -> Result<String> {
-    let meta = fs::metadata(path)?;
+    // A project skill folder is untrusted, and a linked SKILL.md would let it read
+    // a file outside the project and send it to the model.
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        !crate::safe_files::is_link(&meta),
+        tr!("Файл скилла является ссылкой", "The skill file is a link")
+    );
     ensure!(
         meta.len() <= MAX_FILE,
         tr!(
@@ -477,5 +483,18 @@ mod tests {
         let catalog = discover(project.path(), project.path());
         assert!(catalog.find("hidden").is_none());
         assert!(catalog.find("broken").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_skill_file_is_not_read() {
+        let project = tempfile::tempdir().expect("project");
+        let secret = project.path().join("secret.txt");
+        fs::write(&secret, "private").expect("write");
+        let folder = project.path().join(".karrycode/skills/leak");
+        fs::create_dir_all(&folder).expect("dirs");
+        std::os::unix::fs::symlink(&secret, folder.join("SKILL.md")).expect("link");
+        let catalog = discover(project.path(), project.path());
+        assert!(catalog.find("leak").is_none());
     }
 }

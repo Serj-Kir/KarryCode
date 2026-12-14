@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub struct Preview {
@@ -79,6 +79,24 @@ impl Drop for Preview {
         }
     }
 }
+/// Reads one line, retrying the per-read timeout until the whole request is too old.
+fn read_line_before(reader: &mut impl BufRead, line: &mut String, deadline: Instant) -> Result<()> {
+    loop {
+        ensure!(
+            !deadline.saturating_duration_since(Instant::now()).is_zero(),
+            "Preview request took too long"
+        );
+        match reader.read_line(line) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
 fn handle(mut stream: TcpStream, root: &Path) -> Result<()> {
     use std::io::Read as _;
     // On Windows an accepted socket inherits the listener's non-blocking mode, which
@@ -86,16 +104,18 @@ fn handle(mut stream: TcpStream, root: &Path) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut reader = BufReader::new(&stream).take(8192);
     let mut first = String::new();
-    reader.read_line(&mut first)?;
+    read_line_before(&mut reader, &mut first, deadline)?;
     let mut pieces = first.split_whitespace();
     let method = pieces.next().unwrap_or("");
     let target = pieces.next().unwrap_or("");
     let mut host = String::new();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+        read_line_before(&mut reader, &mut line, deadline)?;
+        if line.trim().is_empty() {
             break;
         }
         if let Some((name, value)) = line.split_once(':')
@@ -149,6 +169,7 @@ fn serve(root: &Path, rel: &str) -> Result<(u16, &'static str, Vec<u8>)> {
     );
     Ok((200, kind, fs::read(path)?))
 }
+
 fn reply(mut stream: TcpStream, status: u16, mime: &str, data: &[u8], body: bool) -> Result<()> {
     let label = match status {
         200 => "OK",
@@ -164,4 +185,29 @@ fn reply(mut stream: TcpStream, status: u16, mime: &str, data: &[u8], body: bool
         stream.write_all(data)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_line_is_read_before_the_deadline() {
+        let mut reader = &b"GET / HTTP/1.1\n"[..];
+        let mut line = String::new();
+        read_line_before(
+            &mut reader,
+            &mut line,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(line, "GET / HTTP/1.1\n");
+    }
+
+    #[test]
+    fn a_request_that_outlives_the_deadline_is_dropped() {
+        let mut reader = &b"GET / HTTP/1.1\n"[..];
+        let mut line = String::new();
+        assert!(read_line_before(&mut reader, &mut line, Instant::now()).is_err());
+    }
 }
