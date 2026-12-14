@@ -38,6 +38,51 @@ fn trim_stderr(stored: &mut String) {
     stored.drain(..keep);
 }
 
+/// Reads the next complete JSON-RPC message from a server's stdout.
+///
+/// A frame longer than `limit` is rejected as a whole: its remainder is
+/// discarded up to the next newline, so parsing resumes at the following
+/// message instead of trying to parse pieces of the oversized one. Empty and
+/// unparseable lines are skipped, as before.
+fn read_message(reader: &mut impl BufRead, limit: usize) -> Option<Value> {
+    loop {
+        let mut bytes = Vec::new();
+        match reader
+            .by_ref()
+            .take(limit as u64)
+            .read_until(b'\n', &mut bytes)
+        {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        if bytes.len() >= limit && !bytes.ends_with(b"\n") {
+            // Oversized frame: drop everything up to its newline, in bounded
+            // chunks, then carry on with the next message.
+            let mut scratch = Vec::new();
+            loop {
+                scratch.clear();
+                match reader.by_ref().take(8192).read_until(b'\n', &mut scratch) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(_) => {
+                        if scratch.ends_with(b"\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let line = text.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            return Some(value);
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub name: String,
@@ -642,8 +687,14 @@ fn claude_candidates() -> Option<Vec<Candidate>> {
     let home = crate::platform::home();
     let path = home.join(".claude.json");
     // Claude Code keeps per-project history in this file, so it is routinely
-    // larger than the 1 MiB limit that applies to our own mcp.json.
-    let bytes = fs::read(path).ok()?;
+    // larger than the 1 MiB limit that applies to our own mcp.json. Stop the
+    // read one byte past the limit instead of allocating the whole file first.
+    let mut file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(64 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() > 64 * 1024 * 1024 {
         return None;
     }
@@ -1035,23 +1086,8 @@ impl Client {
         let (sender, messages) = mpsc::sync_channel(64);
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut bytes = Vec::new();
-            loop {
-                bytes.clear();
-                // Cap one line; an oversized message arrives in pieces that
-                // simply fail to parse, and the next line still starts clean.
-                match reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut bytes) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-                let text = String::from_utf8_lossy(&bytes);
-                let line = text.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(value) = serde_json::from_str::<Value>(line)
-                    && sender.send(value).is_err()
-                {
+            while let Some(value) = read_message(&mut reader, MAX_LINE as usize) {
+                if sender.send(value).is_err() {
                     break;
                 }
             }
@@ -1378,6 +1414,14 @@ mod tests {
             errors: Vec::new(),
         };
         assert!(hub.summary().starts_with("MCP: 1/1"));
+    }
+
+    #[test]
+    fn an_oversized_frame_is_rejected_whole_and_the_next_message_parses() {
+        let input = b"{\"id\":1,\"pad\":\"0123456789abcdef\"}\n{\"id\":2}\n";
+        let mut reader = std::io::Cursor::new(&input[..]);
+        assert_eq!(read_message(&mut reader, 16), Some(json!({"id": 2})));
+        assert_eq!(read_message(&mut reader, 16), None);
     }
 
     #[test]
