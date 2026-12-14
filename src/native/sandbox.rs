@@ -1,7 +1,5 @@
 use super::{changes::Change, permissions, tasks};
-#[cfg(unix)]
-use anyhow::Context;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
     fs,
@@ -133,17 +131,32 @@ impl Workspace {
             if updated == Some(before) {
                 continue;
             }
-            // A file rewritten into binary or past the snapshot limits has no textual
-            // form to apply, so report it instead of silently dropping the change.
-            ensure!(
-                updated.is_some() || !work.join(path).exists(),
-                "{}",
-                trf!(
-                    "Команда оставила {} в виде, который нельзя применить к проекту",
-                    "The command left {} in a form that cannot be applied to the project",
-                    path.display()
-                )
-            );
+            // Missing from the snapshot is not proof of deletion: the entry may
+            // have been replaced by something unsupported (a link or a directory
+            // also vanishes from the snapshot), or it may be uninspectable.
+            // Only a confirmed absence becomes a deletion.
+            if updated.is_none() {
+                match fs::symlink_metadata(work.join(path)) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Ok(_) => {
+                        bail!(
+                            "{}",
+                            trf!(
+                                "Команда оставила {} в виде, который нельзя применить к проекту",
+                                "The command left {} in a form that cannot be applied to the project",
+                                path.display()
+                            )
+                        );
+                    }
+                    Err(error) => {
+                        return Err(anyhow::Error::from(error).context(trf!(
+                            "Не удалось проверить {} в изолированной копии",
+                            "Could not inspect {} in the isolated copy",
+                            path.display()
+                        )));
+                    }
+                }
+            }
             changes.push(Change::Replace {
                 path: path.clone(),
                 before: Some(before.clone()),
@@ -302,6 +315,24 @@ mod tests {
         fs::write(stage.join("notes.txt"), b"bin\0ary")?;
         let workspace = Workspace { temp, before };
         assert!(workspace.changes().is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_link_replacement_is_not_a_deletion() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let temp = tempfile::tempdir()?;
+        let stage = temp.path().join("work");
+        fs::create_dir(&stage)?;
+        fs::write(root.path().join("notes.txt"), "before")?;
+        let before = snapshot(root.path(), Some(&stage))?;
+        fs::remove_file(stage.join("notes.txt"))?;
+        std::os::unix::fs::symlink("missing-target", stage.join("notes.txt"))?;
+        let workspace = Workspace { temp, before };
+        // `exists()` would call this missing and delete the project file.
+        assert!(workspace.changes().is_err());
+        assert_eq!(fs::read_to_string(root.path().join("notes.txt"))?, "before");
         Ok(())
     }
 
