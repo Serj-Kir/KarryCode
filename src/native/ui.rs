@@ -10,6 +10,8 @@ mod models;
 mod render;
 mod selection;
 pub(super) mod theme;
+#[cfg(test)]
+mod legacy_tests;
 
 use super::{Message, permissions::DialogMode};
 use anyhow::Result;
@@ -188,6 +190,21 @@ fn commands() -> [(&'static str, &'static str); 35] {
         ("/quit", tr!("Вернуться в меню", "Return to the launcher")),
         ("/exit", tr!("Выйти в главное меню", "Exit to the launcher")),
     ]
+}
+
+#[cfg(test)]
+pub(super) fn resolves(name: &str) -> bool {
+    let trimmed = name.trim();
+    if !trimmed.starts_with('/') || trimmed.starts_with("/__") {
+        return false;
+    }
+    let head = trimmed.split_whitespace().next().unwrap_or("");
+    let normalized = head.to_ascii_lowercase();
+    commands().iter().any(|(cmd, _)| *cmd == normalized)
+        || matches!(
+            normalized.as_str(),
+            "/providers" | "/models" | "/web" | "/settings"
+        )
 }
 
 /// Slash menu contents for the current buffer.
