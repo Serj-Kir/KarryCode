@@ -1,13 +1,16 @@
 use crate::native::catalog::{self, Entry, Scope};
 
-/// Computes the exact height of the command picker below the composer.
-/// - `rows >= 20`: at most 4 items
+/// Computes the height of the command picker below the composer.
+/// - `rows > 30`: expands smoothly with console height (up to 16 items)
+/// - `20..=30`: at most 4 items
 /// - `17..=19`: at most 3 items
 /// - `14..=16`: at most 2 items
 ///
 /// When `matches == 0`, reserves 1 inactive row ("No matches").
 pub(in crate::native) fn height(rows: u16, matches: usize) -> u16 {
-    let cap = if rows >= 20 {
+    let cap = if rows > 30 {
+        (4 + (rows - 30).div_ceil(2)).min(16)
+    } else if rows >= 20 {
         4
     } else if rows >= 17 {
         3
@@ -187,6 +190,11 @@ mod tests {
             [2, 2, 3, 3, 4, 4]
         );
         assert_eq!([0, 1, 2, 9].map(|n| height(30, n)), [1, 1, 2, 4]);
+        // Tall consoles expand the command list smoothly up to 16 visible commands
+        assert_eq!(
+            [32, 36, 40, 46, 54, 80].map(|h| height(h, 35)),
+            [5, 7, 9, 12, 16, 16]
+        );
     }
 
     #[test]

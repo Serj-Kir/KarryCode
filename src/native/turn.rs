@@ -261,7 +261,7 @@ impl Agent<'_> {
                                 &mut self.history,
                             )? {
                                 save(self.profile.work.path(), &self.state)?;
-                                self.profile.save()?;
+                                self.profile.save_background()?;
                             }
                         }
                         Some(("/search", query)) => {

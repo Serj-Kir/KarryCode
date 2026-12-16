@@ -208,7 +208,7 @@ impl Agent<'_> {
                     .and_then(|(message, installed)| {
                         if installed {
                             save(self.profile.work.path(), &self.state)?;
-                            self.profile.save()?;
+                            self.profile.save_background()?;
                             self.registry = extensions::Registry::load(
                                 self.root,
                                 directory,

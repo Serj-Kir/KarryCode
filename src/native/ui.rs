@@ -537,6 +537,8 @@ pub struct Screen {
     tab_bar_scroll: usize,
     tab_bar_last_active: usize,
     tab_bar_manual_scroll: bool,
+    hovered_id: Option<u64>,
+    panel_hover: Option<PanelTarget>,
     headless: Option<super::headless::Headless>,
 }
 
@@ -718,7 +720,56 @@ impl Screen {
             tab_bar_scroll: 0,
             tab_bar_last_active: 0,
             tab_bar_manual_scroll: false,
+            hovered_id: None,
+            panel_hover: None,
             headless,
+        }
+    }
+
+    fn is_hovered(&self, id: u64) -> bool {
+        self.hovered_id == Some(id)
+    }
+
+    pub(super) fn update_panel_hover(&mut self, panel: &Panel, col: u16, row: u16) -> bool {
+        let next = match panel.classify(col, row) {
+            PanelTarget::Close => Some(PanelTarget::Close),
+            PanelTarget::Row(r) => Some(PanelTarget::Row(r)),
+            PanelTarget::Outside | PanelTarget::Frame => None,
+        };
+        if next != self.panel_hover {
+            self.panel_hover = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn read_panel_event(&mut self, panel: &Panel) -> io::Result<Event> {
+        loop {
+            let ev = read_ui_event()?;
+            if let Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column,
+                row,
+                ..
+            }) = ev
+            {
+                if self.update_panel_hover(panel, column, row) {
+                    return Ok(ev);
+                }
+                continue;
+            }
+            return Ok(ev);
+        }
+    }
+
+    fn update_hover(&mut self, col: u16, row: u16) -> bool {
+        let next = self.hits.hit(col, row).map(|(id, _, _)| id);
+        if next != self.hovered_id {
+            self.hovered_id = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -805,6 +856,8 @@ impl Screen {
         self.selection = None;
         self.viewport = None;
         self.panel_frame = None;
+        self.hovered_id = None;
+        self.panel_hover = None;
         self.background.clear();
         self.hits.invalidate();
     }
@@ -838,30 +891,280 @@ impl Screen {
         root: &Path,
         recent: &crate::recent::RecentFolders,
     ) -> Result<Option<std::path::PathBuf>> {
-        self.leave()?;
-        let picked = crate::folders::pick(directory, root, recent);
-        terminal::enable_raw_mode()?;
-        enter()?;
-        #[cfg(unix)]
-        if self.enhanced_keys {
-            use crossterm::event::{
-                KeyboardEnhancementFlags as Flags, PushKeyboardEnhancementFlags,
-            };
-            execute!(
-                io::stdout(),
-                PushKeyboardEnhancementFlags(
-                    Flags::DISAMBIGUATE_ESCAPE_CODES
-                        | Flags::REPORT_EVENT_TYPES
-                        | Flags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-                )
-            )?;
+        if self.headless.is_some() {
+            return Ok(None);
         }
-        self.cache = None;
-        self.background.clear();
-        self.panel_frame = None;
-        self.viewport = None;
-        self.selection = None;
-        picked
+        #[cfg(not(windows))]
+        if std::env::var_os("TERM").as_deref() == Some(std::ffi::OsStr::new("dumb")) {
+            self.leave()?;
+            let picked = crate::folders::pick(directory, root, recent);
+            terminal::enable_raw_mode()?;
+            enter()?;
+            self.cache = None;
+            self.background.clear();
+            self.panel_frame = None;
+            self.panel_hover = None;
+            self.viewport = None;
+            self.selection = None;
+            return picked;
+        }
+        #[cfg(windows)]
+        let _ = crate::folders::pick
+            as fn(
+                &Path,
+                &Path,
+                &crate::recent::RecentFolders,
+            ) -> Result<Option<std::path::PathBuf>>;
+
+        enum FolderEntry {
+            ChooseCurrent,
+            Parent,
+            Recent,
+            EnterPath,
+            CreateFolder,
+            ToggleHidden,
+            Child(std::ffi::OsString),
+        }
+
+        let mut current = directory
+            .canonicalize()
+            .unwrap_or_else(|_| directory.to_path_buf());
+        let mut show_hidden = false;
+        let mut selected = 0usize;
+        let mut scroll = 0usize;
+        let mut click = PanelClick::default();
+
+        loop {
+            let children = crate::folders::list_subdirs(&current, show_hidden).unwrap_or_default();
+            let recent_list = recent.available(root);
+            let mut entries: Vec<(String, FolderEntry)> = Vec::new();
+            entries.push((
+                tr!("✓  Выбрать эту папку", "✓  Choose this folder").into(),
+                FolderEntry::ChooseCurrent,
+            ));
+            if current.parent().is_some() {
+                entries.push((
+                    tr!(".. На уровень выше", ".. Parent folder").into(),
+                    FolderEntry::Parent,
+                ));
+            }
+            if !recent_list.is_empty() {
+                entries.push((
+                    trf!(
+                        "◷  Недавние папки ({})",
+                        "◷  Recent folders ({})",
+                        recent_list.len()
+                    ),
+                    FolderEntry::Recent,
+                ));
+            }
+            entries.push((
+                tr!("✎  Ввести путь вручную…", "✎  Enter path…").into(),
+                FolderEntry::EnterPath,
+            ));
+            entries.push((
+                tr!("+  Создать папку…", "+  New folder…").into(),
+                FolderEntry::CreateFolder,
+            ));
+            entries.push((
+                if show_hidden {
+                    tr!("◌  Скрытые папки: показаны", "◌  Hidden folders: shown").into()
+                } else {
+                    tr!("◌  Скрытые папки: скрыты", "◌  Hidden folders: hidden").into()
+                },
+                FolderEntry::ToggleHidden,
+            ));
+            for child in children {
+                let name = child.to_string_lossy();
+                entries.push((format!("▸  {name}/"), FolderEntry::Child(child)));
+            }
+            selected = selected.min(entries.len().saturating_sub(1));
+            let visible = self.panel_visible_cap()?;
+            if selected < scroll {
+                scroll = selected;
+            } else if selected >= scroll + visible {
+                scroll = selected + 1 - visible;
+            }
+            scroll = scroll.min(entries.len().saturating_sub(visible));
+
+            let lines: Vec<Line> = entries
+                .iter()
+                .enumerate()
+                .map(|(idx, (label, _))| {
+                    let mut row = Line::new();
+                    if idx == selected {
+                        row.push(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
+                        row.push(label, Style::brand().with_bg(render::CHIP_BG).bold());
+                    } else {
+                        row.push("   ", Style::plain());
+                        row.push(label, Style::fg(render::FG));
+                    }
+                    row
+                })
+                .collect();
+
+            let path_display = crate::folders::display(&current);
+            let title_budget = self.panel_inner_width()?.saturating_sub(16).max(12);
+            let title = trf!(
+                "Папка · {}",
+                "Folder · {}",
+                render::tail(&path_display, title_budget)
+            );
+            let panel = self.draw_panel(
+                &title,
+                tr!(
+                    "↑↓ выбор · Enter открыть · Backspace вверх · Esc отмена",
+                    "↑↓ select · Enter open · Backspace up · Esc cancel"
+                ),
+                &lines,
+                scroll,
+                None,
+            )?;
+
+            let mut activate: Option<usize> = None;
+            match self.read_panel_event(&panel)? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(None);
+                        }
+                        KeyCode::Up => selected = selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            selected = (selected + 1).min(entries.len().saturating_sub(1));
+                        }
+                        KeyCode::Home => selected = 0,
+                        KeyCode::End => selected = entries.len().saturating_sub(1),
+                        KeyCode::PageUp => {
+                            selected = selected.saturating_sub(panel.visible.max(1));
+                        }
+                        KeyCode::PageDown => {
+                            selected = (selected + panel.visible.max(1))
+                                .min(entries.len().saturating_sub(1));
+                        }
+                        KeyCode::Backspace | KeyCode::Left => {
+                            if let Some(parent) = current.parent() {
+                                current = parent.to_path_buf();
+                                selected = 0;
+                                scroll = 0;
+                            }
+                        }
+                        KeyCode::Enter | KeyCode::Right => activate = Some(selected),
+                        _ => {}
+                    }
+                }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => {
+                        selected = (selected + 1).min(entries.len().saturating_sub(1));
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row)
+                            && row < entries.len()
+                        {
+                            selected = row;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Close | PanelTarget::Outside) => return Ok(None),
+                            Some(PanelTarget::Row(row)) if row < entries.len() => {
+                                activate = Some(row);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
+                _ => {}
+            }
+
+            if let Some(idx) = activate
+                && let Some((_, entry)) = entries.get(idx)
+            {
+                match entry {
+                    FolderEntry::ChooseCurrent => {
+                        if let Err(error) = crate::folders::is_selectable(&current) {
+                            self.notice(&error.to_string());
+                        } else {
+                            return Ok(Some(current));
+                        }
+                    }
+                    FolderEntry::Parent => {
+                        if let Some(parent) = current.parent() {
+                            current = parent.to_path_buf();
+                            selected = 0;
+                            scroll = 0;
+                        }
+                    }
+                    FolderEntry::Recent => {
+                        let opts: Vec<String> = recent_list
+                            .iter()
+                            .map(|p| crate::folders::display(p))
+                            .collect();
+                        if let Some(pick) =
+                            self.choose(tr!("Недавние папки", "Recent folders"), &opts)?
+                            && let Some(chosen) = recent_list.get(pick)
+                        {
+                            return Ok(Some(chosen.clone()));
+                        }
+                    }
+                    FolderEntry::EnterPath => {
+                        if let Some(raw) =
+                            self.ask_text(tr!("Путь к папке", "Folder path"), false)?
+                        {
+                            match crate::folders::resolve_directory(&current, &raw) {
+                                Ok(path) => return Ok(Some(path)),
+                                Err(error) => {
+                                    self.report(
+                                        tr!("Папка проекта", "Project folder"),
+                                        &error.to_string(),
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    FolderEntry::CreateFolder => {
+                        if let Some(name) =
+                            self.ask_text(tr!("Имя новой папки", "New folder name"), false)?
+                        {
+                            match crate::folders::create_child(&current, &name) {
+                                Ok(created) => {
+                                    current = created;
+                                    selected = 0;
+                                    scroll = 0;
+                                }
+                                Err(error) => {
+                                    self.report(
+                                        tr!("Создать папку", "Create folder"),
+                                        &error.to_string(),
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    FolderEntry::ToggleHidden => {
+                        show_hidden = !show_hidden;
+                    }
+                    FolderEntry::Child(name) => {
+                        let next = current.join(name);
+                        if std::fs::read_dir(&next).is_ok() {
+                            current = next;
+                            selected = 0;
+                            scroll = 0;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Sets the context window of the active model, used by every ctx readout.
@@ -938,6 +1241,8 @@ impl Screen {
         self.selection = None;
         self.viewport = None;
         self.panel_frame = None;
+        self.hovered_id = None;
+        self.panel_hover = None;
         self.background.clear();
         self.change_log.clear();
     }
@@ -961,6 +1266,41 @@ impl Screen {
             steps: plan.step_summaries(),
             changes: self.change_log.entries(),
         };
+    }
+
+    pub(super) fn tasks_panel(&mut self) -> Result<()> {
+        let body = if self.overview.steps.is_empty() {
+            tr!(
+                "В этом чате пока нет плана. Используй /plan, чтобы составить пошаговый план.",
+                "This chat has no plan yet. Use /plan to create a step-by-step plan."
+            )
+            .to_owned()
+        } else {
+            let done = self.overview.steps.iter().filter(|s| s.done).count();
+            let total = self.overview.steps.len();
+            let mut lines = Vec::new();
+            if !self.overview.goal.is_empty() {
+                lines.push(self.overview.goal.clone());
+                lines.push(String::new());
+            }
+            lines.push(trf!(
+                "Выполнено: {done} из {total}",
+                "Completed: {done} of {total}"
+            ));
+            lines.push(String::new());
+            for s in &self.overview.steps {
+                let mark = if s.done {
+                    "✓"
+                } else if s.active {
+                    "◉"
+                } else {
+                    "○"
+                };
+                lines.push(format!("{mark}  {}", s.title));
+            }
+            lines.join("\n")
+        };
+        self.report(tr!("Задачи", "Tasks"), &body)
     }
 
     pub(super) fn toggle_overview(&mut self, model: &str, directory: &Path) -> Result<()> {
@@ -988,25 +1328,7 @@ impl Screen {
             &options,
         )? {
             match pick {
-                0 => {
-                    let body = if self.overview.steps.is_empty() {
-                        tr!("В этом чате пока нет плана.", "This chat has no plan yet.").to_owned()
-                    } else {
-                        let mut lines = vec![self.overview.goal.clone(), String::new()];
-                        for s in &self.overview.steps {
-                            let mark = if s.done {
-                                "✓"
-                            } else if s.active {
-                                "◉"
-                            } else {
-                                "○"
-                            };
-                            lines.push(format!("{mark} {}", s.title));
-                        }
-                        lines.join("\n")
-                    };
-                    self.report(tr!("Задачи", "Tasks"), &body)?;
-                }
+                0 => self.tasks_panel()?,
                 1 => {
                     let diff = self.change_log.preview();
                     self.report(tr!("Изменения", "Changes"), &diff)?;
@@ -1099,6 +1421,18 @@ impl Screen {
             }
             let event = event::read()?;
             if ignored_event(&event) {
+                continue;
+            }
+            if let Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column,
+                row,
+                ..
+            }) = event
+            {
+                if self.update_hover(column, row) {
+                    redraw = true;
+                }
                 continue;
             }
             redraw = true;
@@ -1486,6 +1820,16 @@ impl Screen {
         self.draw(history, Some((output, reasoning)), model, directory)?;
         if event::poll(Duration::from_millis(40))? {
             let ev = event::read()?;
+            if let Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column,
+                row,
+                ..
+            }) = ev
+            {
+                let _ = self.update_hover(column, row);
+                return Ok(StreamControl::Continue);
+            }
             let items = self.menu(directory);
             self.focus = if self.picker.open || !items.is_empty() {
                 input::Focus::Picker
@@ -2599,7 +2943,14 @@ impl Screen {
             if top.width() + badge_w + 3 <= usize::from(ed.w) {
                 top.push(frame.line, border_style);
                 let badge_x = ed.x + top.width() as u16;
-                top.push(badge, Style::brand().with_bg(render::CHIP_BG).bold());
+                top.push(
+                    badge,
+                    if self.is_hovered(1050) {
+                        Style::fg(render::BG).with_bg(render::BRAND).bold()
+                    } else {
+                        Style::brand().with_bg(render::CHIP_BG).bold()
+                    },
+                );
                 self.hits.push(
                     layout::Rect::new(badge_x, ed.y, badge_w as u16, 1),
                     1050,
@@ -2638,9 +2989,14 @@ impl Screen {
             let mut row = Line::of(frame.side, border_style);
             let is_primary = screen_row == first_text_row;
             if is_primary {
-                row.push(" ", input_bg);
-                row.push("+", focus_input);
-                row.push(" ", input_bg);
+                let add_hov = self.is_hovered(1001);
+                if add_hov {
+                    row.push(" + ", Style::fg(render::BG).with_bg(render::BRAND).bold());
+                } else {
+                    row.push(" ", input_bg);
+                    row.push("+", focus_input);
+                    row.push(" ", input_bg);
+                }
                 self.hits.push(
                     layout::Rect::new(ed.x + 1, screen_row, 3, 1),
                     1001,
@@ -2679,7 +3035,8 @@ impl Screen {
                             }
                         }
                         super::draft::InlineKind::ChipBody { part, stop } => {
-                            let style = if stop == inline.caret_stop {
+                            let body_id = 2000 + part as u64 * 2;
+                            let style = if stop == inline.caret_stop || self.is_hovered(body_id) {
                                 Style::fg(render::BG).with_bg(render::BRAND)
                             } else {
                                 Style::brand().with_bg(render::CHIP_BG)
@@ -2692,12 +3049,18 @@ impl Screen {
                                     span.width as u16,
                                     1,
                                 ),
-                                2000 + part as u64 * 2,
+                                body_id,
                                 input::HitTarget::ChipInspect(part),
                             );
                         }
                         super::draft::InlineKind::ChipClose { part, .. } => {
-                            row.push(span.text.as_str(), Style::dim().with_bg(render::CHIP_BG));
+                            let close_id = 2000 + part as u64 * 2 + 1;
+                            let style = if self.is_hovered(close_id) {
+                                Style::fg(render::BG).with_bg(render::WARN).bold()
+                            } else {
+                                Style::dim().with_bg(render::CHIP_BG)
+                            };
+                            row.push(span.text.as_str(), style);
                             self.hits.push(
                                 layout::Rect::new(
                                     content_x + span.col as u16,
@@ -2705,7 +3068,7 @@ impl Screen {
                                     span.width as u16,
                                     1,
                                 ),
-                                2000 + part as u64 * 2 + 1,
+                                close_id,
                                 input::HitTarget::ChipRemove(part),
                             );
                         }
@@ -2725,16 +3088,28 @@ impl Screen {
             row.pad_to(target_before_submit, input_bg);
 
             if is_primary {
-                row.push(" ", input_bg);
-                row.push(
-                    "↵",
-                    if can_submit {
-                        focus_input
-                    } else {
-                        Style::fg(render::LINE).with_bg(render::INPUT_BG)
-                    },
-                );
-                row.push(" ", input_bg);
+                let sub_hov = self.is_hovered(1002);
+                if sub_hov {
+                    row.push(
+                        " ↵ ",
+                        if can_submit {
+                            Style::fg(render::BG).with_bg(render::BRAND).bold()
+                        } else {
+                            Style::fg(render::FG).with_bg(render::CHIP_BG)
+                        },
+                    );
+                } else {
+                    row.push(" ", input_bg);
+                    row.push(
+                        "↵",
+                        if can_submit {
+                            focus_input
+                        } else {
+                            Style::fg(render::LINE).with_bg(render::INPUT_BG)
+                        },
+                    );
+                    row.push(" ", input_bg);
+                }
                 self.hits.push(
                     layout::Rect::new(ed.right().saturating_sub(4), screen_row, 3, 1),
                     1002,
@@ -2820,8 +3195,16 @@ impl Screen {
         let mut settings_line = Line::of(frame.side, border_style);
         settings_line.push(" ".repeat(left_pad), set_bg);
         let model_x = ed.x + 1 + left_pad as u16;
-        settings_line.push(&model_name, set_model);
-        settings_line.push(" ▾", set_dim);
+        let model_hov = self.is_hovered(1010);
+        if model_hov {
+            settings_line.push(
+                format!("{model_name} ▾"),
+                Style::brand().with_bg(render::CHIP_BG).bold(),
+            );
+        } else {
+            settings_line.push(&model_name, set_model);
+            settings_line.push(" ▾", set_dim);
+        }
         self.hits.push(
             layout::Rect::new(model_x, layout.settings.y, model_w as u16, 1),
             1010,
@@ -2833,7 +3216,15 @@ impl Screen {
                 Style::fg(render::LINE).with_bg(render::SETTINGS_BG),
             );
             let reason_x = model_x + model_w as u16 + 5;
-            settings_line.push(&reason_text, set_focus);
+            let reason_hov = self.is_hovered(1011);
+            settings_line.push(
+                &reason_text,
+                if reason_hov {
+                    Style::brand().with_bg(render::CHIP_BG).bold()
+                } else {
+                    set_focus
+                },
+            );
             self.hits.push(
                 layout::Rect::new(reason_x, layout.settings.y, reason_w as u16, 1),
                 1011,
@@ -2864,7 +3255,15 @@ impl Screen {
         }
         settings_line.pad_to(target_before_badge, set_bg);
         let badge_x = ed.x + target_before_badge as u16;
-        settings_line.push(&badge_text, badge_style);
+        let badge_hov = self.is_hovered(1012);
+        settings_line.push(
+            &badge_text,
+            if badge_hov {
+                Style::fg(render::BG).with_bg(render::BRAND).bold()
+            } else {
+                badge_style
+            },
+        );
         self.hits.push(
             layout::Rect::new(badge_x, layout.settings.y, badge_w as u16, 1),
             1012,
@@ -2909,7 +3308,14 @@ impl Screen {
             }
             foot.push(&counter, Style::dim());
             let close_x = ed.x + foot.width() as u16;
-            foot.push(close, Style::brand().bold());
+            foot.push(
+                close,
+                if self.is_hovered(1040) {
+                    Style::fg(render::BG).with_bg(render::BRAND).bold()
+                } else {
+                    Style::brand().bold()
+                },
+            );
             self.hits.push(
                 layout::Rect::new(close_x, bottom_y, close.width() as u16, 1),
                 1040,
@@ -2964,7 +3370,14 @@ impl Screen {
         if before_cancel > 1 {
             top.push(frame.line.repeat(before_cancel - 1), border_style);
             let cancel_x = ed.x + top.width() as u16;
-            top.push(cancel_label, Style::dim());
+            top.push(
+                cancel_label,
+                if self.is_hovered(5099) {
+                    Style::fg(render::BG).with_bg(render::WARN).bold()
+                } else {
+                    Style::dim()
+                },
+            );
             self.hits.push(
                 layout::Rect::new(cancel_x, ed.y, cancel_w as u16, 1),
                 5099,
@@ -3082,7 +3495,14 @@ impl Screen {
         }
         header.pad_to(close_start, Style::plain());
         let close_x = ed.x + 1 + header.width() as u16;
-        header.push(" × ", Style::dim());
+        header.push(
+            " × ",
+            if self.is_hovered(5098) {
+                Style::fg(render::BG).with_bg(render::BRAND).bold()
+            } else {
+                Style::dim()
+            },
+        );
         extra_hits.push((0, close_x, 3, 5098, input::HitTarget::QuestionCollapse));
         content_rows.push((header, None));
 
@@ -3173,7 +3593,7 @@ impl Screen {
             } else {
                 tr!(" К вопросу ↵ ", " Next gap ↵ ")
             };
-            let btn_style = if complete && q.summary_row == total {
+            let btn_style = if self.is_hovered(5199) || (complete && q.summary_row == total) {
                 Style::fg(render::BG).with_bg(render::BRAND).bold()
             } else if complete {
                 Style::brand().with_bg(render::CHIP_BG).bold()
@@ -3631,6 +4051,10 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => {
+                    if matches!(mouse.kind, MouseEventKind::Moved) {
+                        let _ = self.update_hover(mouse.column, mouse.row);
+                        continue;
+                    }
                     if let Some(target) = self.chat_mouse(mouse, 0) {
                         match target {
                             input::HitTarget::QuestionsBadge => {
@@ -3729,6 +4153,7 @@ impl Screen {
         let width = usize::from(terminal_width);
         let height = usize::from(terminal_height);
         self.panel_frame = None;
+        self.panel_hover = None;
         self.viewport = None;
         self.header_rect = None;
         self.last_model = model.to_owned();
@@ -3849,7 +4274,14 @@ impl Screen {
             let mut tabs = Line::of(" ", bar_bg);
             if first > 0 {
                 let lx = frame.tabs.x + tabs.width() as u16;
-                tabs.push(" ‹ ", Style::dim().with_bg(render::SURFACE));
+                tabs.push(
+                    " ‹ ",
+                    if self.is_hovered(6900) {
+                        Style::brand().with_bg(render::CHIP_BG).bold()
+                    } else {
+                        Style::dim().with_bg(render::SURFACE)
+                    },
+                );
                 self.hits.push(
                     layout::Rect::new(lx, frame.tabs.y, 3, 1),
                     6900,
@@ -3857,7 +4289,11 @@ impl Screen {
                 );
             }
             for (j, item) in items.iter().enumerate().take(last).skip(first) {
-                let bg = if item.active {
+                let tab_hit_id = 6000 + j as u64 * 2;
+                let close_hit_id = tab_hit_id + 1;
+                let tab_hov = self.is_hovered(tab_hit_id);
+                let close_hov = self.is_hovered(close_hit_id);
+                let bg = if item.active || tab_hov {
                     render::CHIP_BG
                 } else {
                     render::SURFACE
@@ -3882,9 +4318,11 @@ impl Screen {
                     Style::fg(render::WARN).with_bg(bg).bold()
                 } else if !mark.is_empty() {
                     let s = Style::brand().with_bg(bg);
-                    if item.active { s.bold() } else { s }
+                    if item.active || tab_hov { s.bold() } else { s }
                 } else if item.active {
                     Style::fg(render::FG).with_bg(bg).bold()
+                } else if tab_hov {
+                    Style::fg(render::FG).with_bg(bg)
                 } else {
                     Style::dim().with_bg(bg)
                 };
@@ -3894,26 +4332,35 @@ impl Screen {
                 tabs.extend(cell);
                 self.hits.push(
                     layout::Rect::new(tab_x, frame.tabs.y, body_w as u16, 1),
-                    6000 + j as u64 * 2,
+                    tab_hit_id,
                     input::HitTarget::Tab(j),
                 );
 
                 let close_x = frame.tabs.x + tabs.width() as u16;
-                let close_style = if item.active {
-                    Style::brand().with_bg(bg)
+                let close_style = if close_hov {
+                    Style::fg(render::BG).with_bg(render::BRAND).bold()
+                } else if item.active {
+                    Style::brand().with_bg(render::CHIP_BG)
                 } else {
-                    Style::dim().with_bg(bg)
+                    Style::dim().with_bg(render::SURFACE)
                 };
                 tabs.push(" × ", close_style);
                 self.hits.push(
                     layout::Rect::new(close_x, frame.tabs.y, 3, 1),
-                    6000 + j as u64 * 2 + 1,
+                    close_hit_id,
                     input::HitTarget::CloseTab(j),
                 );
             }
             if last < items.len() {
                 let rx = frame.tabs.x + tabs.width() as u16;
-                tabs.push(" › ", Style::dim().with_bg(render::SURFACE));
+                tabs.push(
+                    " › ",
+                    if self.is_hovered(6901) {
+                        Style::brand().with_bg(render::CHIP_BG).bold()
+                    } else {
+                        Style::dim().with_bg(render::SURFACE)
+                    },
+                );
                 self.hits.push(
                     layout::Rect::new(rx, frame.tabs.y, 3, 1),
                     6901,
@@ -3923,7 +4370,14 @@ impl Screen {
             if tabs.width() + 4 <= tab_w {
                 tabs.push(" ", bar_bg);
                 let plus_x = frame.tabs.x + tabs.width() as u16;
-                tabs.push(" + ", Style::brand().with_bg(render::SURFACE).bold());
+                tabs.push(
+                    " + ",
+                    if self.is_hovered(6902) {
+                        Style::fg(render::BG).with_bg(render::BRAND).bold()
+                    } else {
+                        Style::brand().with_bg(render::SURFACE).bold()
+                    },
+                );
                 self.hits.push(
                     layout::Rect::new(plus_x, frame.tabs.y, 3, 1),
                     6902,
@@ -3933,7 +4387,14 @@ impl Screen {
             if self.tab_bar_has_closed && tabs.width() + 4 <= tab_w {
                 tabs.push(" ", bar_bg);
                 let restore_x = frame.tabs.x + tabs.width() as u16;
-                tabs.push(" ↶ ", Style::dim().with_bg(render::SURFACE));
+                tabs.push(
+                    " ↶ ",
+                    if self.is_hovered(6903) {
+                        Style::fg(render::BG).with_bg(render::BRAND).bold()
+                    } else {
+                        Style::dim().with_bg(render::SURFACE)
+                    },
+                );
                 self.hits.push(
                     layout::Rect::new(restore_x, frame.tabs.y, 3, 1),
                     6903,
@@ -3948,7 +4409,14 @@ impl Screen {
             if !right_label.is_empty() && tabs.width() + right_label.width() + 2 <= tab_w {
                 let right_start = tab_w.saturating_sub(right_label.width() + 1);
                 tabs.pad_to(right_start, bar_bg);
-                tabs.push(right_label, Style::brand().with_bg(render::SURFACE));
+                tabs.push(
+                    right_label,
+                    if self.is_hovered(1020) {
+                        Style::brand().with_bg(render::CHIP_BG).bold()
+                    } else {
+                        Style::brand().with_bg(render::SURFACE)
+                    },
+                );
                 self.hits.push(
                     layout::Rect::new(
                         frame.tabs.x + right_start as u16,
@@ -4166,7 +4634,12 @@ impl Screen {
             }
             if self.scroll > 0 {
                 let label = tr!(" ↓ К концу ", " ↓ Latest ");
-                let pill = Line::of(label, Style::brand().with_bg(render::CHIP_BG).bold());
+                let pill_style = if self.is_hovered(0x50_0000_0000) {
+                    Style::fg(render::BG).with_bg(render::BRAND).bold()
+                } else {
+                    Style::brand().with_bg(render::CHIP_BG).bold()
+                };
+                let pill = Line::of(label, pill_style);
                 let used = pill.width().min(hist_w);
                 let pill_x = hist_x + hist_w.saturating_sub(used);
                 let pill_y = hist_y + hist_h.saturating_sub(1);
@@ -4180,10 +4653,13 @@ impl Screen {
         }
 
         if let Some(y) = notice_y {
+            let notice_hov = self.probe_status.is_none() && self.is_hovered(1028);
             let mut line = Line::of(
                 notice,
                 if self.probe_status.is_some() {
                     Style::fg(render::WARN)
+                } else if notice_hov {
+                    Style::fg(render::FG).with_bg(render::CHIP_BG)
                 } else {
                     Style::dim()
                 },
@@ -4218,6 +4694,7 @@ impl Screen {
                 rail,
                 &self.overview,
                 pct,
+                self.hovered_id,
                 &mut self.hits,
             )?;
         }
@@ -4251,8 +4728,10 @@ impl Screen {
                         .take(visible)
                         .enumerate()
                     {
+                        let hit_id = 3000 + index as u64;
                         let selected = index == self.picker.selected;
-                        let row_bg = if selected {
+                        let hovered = self.is_hovered(hit_id);
+                        let row_bg = if selected || hovered {
                             render::CHIP_BG
                         } else {
                             render::SURFACE
@@ -4271,20 +4750,35 @@ impl Screen {
                             format!("{:<15}", entry.key),
                             if selected {
                                 Style::brand().with_bg(row_bg).bold()
+                            } else if hovered {
+                                Style::brand().with_bg(row_bg)
                             } else {
                                 Style::fg(render::FG).with_bg(row_bg)
                             },
                         );
-                        let hint_budget = text_w.saturating_sub(line.width());
+                        let shortcut_str = entry.shortcut.unwrap_or("");
+                        let shortcut_reserve = if shortcut_str.is_empty() || text_w < 46 {
+                            0
+                        } else {
+                            shortcut_str.width() + 2
+                        };
+                        let hint_budget = text_w.saturating_sub(line.width() + shortcut_reserve);
                         if hint_budget > 0 {
                             line.push(
                                 clip(entry.hint, hint_budget),
-                                if selected {
+                                if selected || hovered {
                                     Style::fg(render::FG).with_bg(row_bg)
                                 } else {
                                     Style::dim().with_bg(row_bg)
                                 },
                             );
+                        }
+                        if shortcut_reserve > 0 {
+                            let target_sc = text_w.saturating_sub(shortcut_str.width() + 1);
+                            if line.width() < target_sc {
+                                line.pad_to(target_sc, bg);
+                            }
+                            line.push(shortcut_str, Style::dim().with_bg(row_bg));
                         }
                         line.pad_to(text_w, bg);
                         if let Some(thumb_row) = thumb {
@@ -4305,7 +4799,7 @@ impl Screen {
                         )?;
                         self.hits.push(
                             layout::Rect::new(picker_rect.x, y, picker_rect.w, 1),
-                            3000 + index as u64,
+                            hit_id,
                             input::HitTarget::PickerItem(index),
                         );
                     }
@@ -4319,8 +4813,10 @@ impl Screen {
                     .take(visible)
                     .enumerate()
                 {
+                    let hit_id = 3000 + index as u64;
                     let selected = index == self.selected;
-                    let row_bg = if selected {
+                    let hovered = self.is_hovered(hit_id);
+                    let row_bg = if selected || hovered {
                         render::CHIP_BG
                     } else {
                         render::SURFACE
@@ -4458,9 +4954,17 @@ impl Screen {
                 } else {
                     let show_ctx_in_hints = frame.rail.is_none();
                     let ctx_reserve = if show_ctx_in_hints { 11 } else { 2 };
+                    let hovered_id = self.hovered_id;
+                    let hint_style = |id: u64| {
+                        if hovered_id == Some(id) {
+                            Style::brand().with_bg(render::CHIP_BG).bold()
+                        } else {
+                            Style::dim()
+                        }
+                    };
                     let cmd_label = tr!("/ Команды", "/ Commands");
                     let cmd_x = frame.hints.x + 1;
-                    hints.push(cmd_label, Style::dim());
+                    hints.push(cmd_label, hint_style(1030));
                     self.hits.push(
                         layout::Rect::new(cmd_x, frame.hints.y, cmd_label.width() as u16, 1),
                         1030,
@@ -4474,7 +4978,7 @@ impl Screen {
                     if hints.width() + 3 + ov_label.width() + ctx_reserve <= hint_w {
                         hints.push("   ", Style::plain());
                         let ov_x = frame.hints.x + hints.width() as u16;
-                        hints.push(ov_label, Style::dim());
+                        hints.push(ov_label, hint_style(1031));
                         self.hits.push(
                             layout::Rect::new(ov_x, frame.hints.y, ov_label.width() as u16, 1),
                             1031,
@@ -4497,7 +5001,7 @@ impl Screen {
                         if hints.width() + 3 + extra.width() + ctx_reserve <= hint_w {
                             hints.push("   ", Style::plain());
                             let ex_x = frame.hints.x + hints.width() as u16;
-                            hints.push(extra, Style::dim());
+                            hints.push(extra, hint_style(id));
                             self.hits.push(
                                 layout::Rect::new(ex_x, frame.hints.y, extra.width() as u16, 1),
                                 id,
@@ -4517,7 +5021,16 @@ impl Screen {
                     if hints.width() + ind_w < hint_w {
                         let ind_start = hint_w.saturating_sub(ind_w);
                         hints.pad_to(ind_start, Style::plain());
-                        hints.extend(indicator);
+                        if self.is_hovered(1034) {
+                            for span in indicator.spans() {
+                                hints.push(
+                                    span.text.as_str(),
+                                    Style::brand().with_bg(render::CHIP_BG).bold(),
+                                );
+                            }
+                        } else {
+                            hints.extend(indicator);
+                        }
                         self.hits.push(
                             layout::Rect::new(
                                 frame.hints.x + ind_start as u16,
@@ -4900,7 +5413,7 @@ impl Screen {
                 None,
             )?;
             scroll = scroll.min(body.len().saturating_sub(panel.visible));
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
                     match key.code {
@@ -4918,6 +5431,9 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
                     MouseEventKind::ScrollDown => scroll = scroll.saturating_add(3),
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -5129,7 +5645,14 @@ impl Screen {
         }
         title_row.pad_to(close_start, Style::plain());
         let close_x = left + title_row.width();
-        title_row.push(" × ", Style::dim());
+        title_row.push(
+            " × ",
+            if self.panel_hover == Some(PanelTarget::Close) {
+                Style::fg(render::BG).with_bg(render::BRAND).bold()
+            } else {
+                Style::dim()
+            },
+        );
         title_row.push(" ", Style::plain());
         title_row.push(frame.side, border);
         rows.push(title_row);
@@ -5141,7 +5664,7 @@ impl Screen {
             rows.push(gap);
         }
 
-        // Body rows on clean canvas BG (preserving explicit CHIP_BG on selected rows)
+        // Body rows on clean canvas BG (preserving CHIP_BG on selected rows, SURFACE on hover)
         for row in 0..visible {
             let mut line = Line::of(frame.side, border);
             line.push(" ", Style::plain());
@@ -5151,15 +5674,31 @@ impl Screen {
                     .first()
                     .and_then(|s| s.style.bg)
                     .filter(|bg| *bg == render::CHIP_BG);
+                let row_hovered = row_fill_bg.is_none()
+                    && self.panel_hover == Some(PanelTarget::Row(scroll + row));
                 let fill_style = match row_fill_bg {
                     Some(bg) => Style::plain().with_bg(bg),
+                    None if row_hovered => Style::plain().with_bg(render::SURFACE),
                     None => Style::plain(),
                 };
-                if source.width() > inner && inner > 1 {
-                    line.extend(source.truncate(inner - 1));
-                    line.push("…", Style::dim());
+                let clipped = if source.width() > inner && inner > 1 {
+                    let mut c = source.truncate(inner - 1);
+                    c.push("…", Style::dim());
+                    c
                 } else {
-                    line.extend(source.clone());
+                    source.clone()
+                };
+                if row_hovered {
+                    for span in clipped.spans() {
+                        let st = if span.style.bg.is_none() {
+                            span.style.with_bg(render::SURFACE)
+                        } else {
+                            span.style
+                        };
+                        line.push(span.text.as_str(), st);
+                    }
+                } else {
+                    line.extend(clipped);
                 }
                 line.pad_to(panel_width.saturating_sub(2), fill_style);
             } else {
@@ -5295,7 +5834,7 @@ impl Screen {
                 0,
                 None,
             )?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
                     match key.code {
@@ -5312,6 +5851,9 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::Down(MouseButton::Left) => {
                         let _ = click.down(&panel, mouse.column, mouse.row);
                     }
@@ -5383,7 +5925,7 @@ impl Screen {
                 0,
                 Some((0, shown_width)),
             )?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                     KeyCode::Esc => return Ok(None),
                     KeyCode::Enter if !input.trim().is_empty() => return Ok(Some(input)),
@@ -5400,6 +5942,9 @@ impl Screen {
                     _ => {}
                 },
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::Down(MouseButton::Left) => {
                         let _ = click.down(&panel, mouse.column, mouse.row);
                     }
@@ -5470,7 +6015,7 @@ impl Screen {
                 scroll,
                 None,
             )?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
                     match key.code {
@@ -5497,6 +6042,9 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
                     MouseEventKind::ScrollDown => selected = (selected + 1).min(options.len() - 1),
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -5730,8 +6278,14 @@ impl Screen {
                     redraw = true;
                 }
                 Event::Mouse(mouse) => {
-                    let _ = self.chat_mouse(mouse, 0);
-                    redraw = true;
+                    if matches!(mouse.kind, MouseEventKind::Moved) {
+                        if self.update_hover(mouse.column, mouse.row) {
+                            redraw = true;
+                        }
+                    } else {
+                        let _ = self.chat_mouse(mouse, 0);
+                        redraw = true;
+                    }
                 }
                 Event::Resize(_, _) => {
                     self.hits.invalidate();
@@ -5952,10 +6506,16 @@ impl Screen {
                     redraw = true;
                 }
                 Event::Mouse(mouse) => {
-                    if let Some(target) = self.chat_mouse(mouse, 0) {
-                        let _ = self.handle_hit(target, directory, model)?;
+                    if matches!(mouse.kind, MouseEventKind::Moved) {
+                        if self.update_hover(mouse.column, mouse.row) {
+                            redraw = true;
+                        }
+                    } else {
+                        if let Some(target) = self.chat_mouse(mouse, 0) {
+                            let _ = self.handle_hit(target, directory, model)?;
+                        }
+                        redraw = true;
                     }
-                    redraw = true;
                 }
                 Event::Resize(_, _) => {
                     self.hits.invalidate();
@@ -6188,7 +6748,7 @@ impl Screen {
                 }
                 Ok(false)
             };
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
                     match key.code {
@@ -6215,6 +6775,9 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => {
                         selected = (selected + modes.len() - 1) % modes.len();
                     }
@@ -6264,44 +6827,228 @@ impl Screen {
     }
 
     fn edit_permissions(&mut self) -> Result<()> {
-        let entries = [
-            trf!(
-                "Режим диалога · {}",
-                "Conversation · {}",
-                self.dialog_mode.label()
-            ),
-            format!("Access mode · {}", self.permission_mode.label()),
+        use super::permissions::Mode;
+        #[derive(Clone, Copy)]
+        enum PermChoice {
+            Dialog(DialogMode),
+            Access(Mode),
+        }
+        let choices = [
+            PermChoice::Dialog(DialogMode::Agent),
+            PermChoice::Dialog(DialogMode::Chat),
+            PermChoice::Access(Mode::Ask),
+            PermChoice::Access(Mode::Auto),
+            PermChoice::Access(Mode::Full),
         ];
-        match self.choose(tr!("Разрешения · F6", "Permissions · F6"), &entries)? {
-            Some(0) => {
-                let modes = DialogMode::ALL;
-                let choices = modes.map(|mode| {
-                    format!(
-                        "{} {}",
-                        if mode == self.dialog_mode { "●" } else { " " },
-                        mode.label()
-                    )
-                });
-                if let Some(index) = self.choose(
-                    tr!("Режим текущего диалога", "Current conversation mode"),
-                    &choices,
-                )? {
-                    self.dialog_mode = modes[index];
-                    if self.turn.is_some_and(|turn| turn.mode != self.dialog_mode) {
-                        self.notice(&trf!(
-                            "{} · со следующего сообщения.",
-                            "{} · applies to the next message.",
-                            self.dialog_mode.label()
-                        ));
-                    } else {
-                        self.notice(self.dialog_mode.label());
+        let mut selected = 2 + Mode::ALL
+            .iter()
+            .position(|&m| m == self.permission_mode)
+            .unwrap_or(1);
+        let mut click = PanelClick::default();
+        loop {
+            let inner_w = self.panel_inner_width()?;
+            let mut lines: Vec<Line> = Vec::new();
+            let mut row_to_choice: Vec<Option<usize>> = Vec::new();
+
+            lines.push(Line::of(
+                tr!("  Режим диалога", "  Conversation mode"),
+                Style::dim().bold(),
+            ));
+            row_to_choice.push(None);
+            for (idx, dialog) in DialogMode::ALL.iter().copied().enumerate() {
+                let on = idx == selected;
+                let active = dialog == self.dialog_mode;
+                let desc = match dialog {
+                    DialogMode::Agent => {
+                        tr!("Инструменты, файлы и команды", "Tools, files, and commands")
+                    }
+                    DialogMode::Chat => {
+                        tr!("Только переписка без инструментов", "Chat only, no tools")
+                    }
+                };
+                let mut row = Line::new();
+                if on {
+                    row.push(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
+                    row.push(
+                        if active { "●  " } else { "○  " },
+                        Style::brand().with_bg(render::CHIP_BG),
+                    );
+                    row.push(
+                        dialog.label(),
+                        Style::brand().with_bg(render::CHIP_BG).bold(),
+                    );
+                    row.push("  ·  ", Style::dim().with_bg(render::CHIP_BG));
+                    row.push(
+                        clip(desc, inner_w.saturating_sub(row.width())),
+                        Style::fg(render::FG).with_bg(render::CHIP_BG),
+                    );
+                } else {
+                    row.push("   ", Style::plain());
+                    row.push(if active { "●  " } else { "○  " }, Style::dim());
+                    row.push(dialog.label(), Style::fg(render::FG));
+                    row.push("  ·  ", Style::dim());
+                    row.push(
+                        clip(desc, inner_w.saturating_sub(row.width())),
+                        Style::dim(),
+                    );
+                }
+                lines.push(row);
+                row_to_choice.push(Some(idx));
+            }
+
+            lines.push(Line::new());
+            row_to_choice.push(None);
+            lines.push(Line::of(
+                tr!("  Режим доступа (F6)", "  Access mode (F6)"),
+                Style::dim().bold(),
+            ));
+            row_to_choice.push(None);
+            for (offset, mode) in Mode::ALL.iter().copied().enumerate() {
+                let idx = 2 + offset;
+                let on = idx == selected;
+                let active = mode == self.permission_mode;
+                let mut row = Line::new();
+                if on {
+                    row.push(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
+                    row.push(
+                        if active { "●  " } else { "○  " },
+                        Style::brand().with_bg(render::CHIP_BG),
+                    );
+                    row.push(mode.label(), Style::brand().with_bg(render::CHIP_BG).bold());
+                    row.push("  ·  ", Style::dim().with_bg(render::CHIP_BG));
+                    row.push(
+                        clip(
+                            mode.short_description(),
+                            inner_w.saturating_sub(row.width()),
+                        ),
+                        Style::fg(render::FG).with_bg(render::CHIP_BG),
+                    );
+                } else {
+                    row.push("   ", Style::plain());
+                    row.push(if active { "●  " } else { "○  " }, Style::dim());
+                    row.push(mode.label(), Style::fg(render::FG));
+                    row.push("  ·  ", Style::dim());
+                    row.push(
+                        clip(
+                            mode.short_description(),
+                            inner_w.saturating_sub(row.width()),
+                        ),
+                        Style::dim(),
+                    );
+                }
+                lines.push(row);
+                row_to_choice.push(Some(idx));
+            }
+
+            let panel = self.draw_panel(
+                tr!("Режим и доступ", "Mode & access"),
+                tr!(
+                    "↑↓ выбрать · Enter применить · Esc закрыть",
+                    "↑↓ select · Enter apply · Esc close"
+                ),
+                &lines,
+                0,
+                None,
+            )?;
+
+            let apply = |screen: &mut Self, pick: usize| -> Result<bool> {
+                match choices[pick] {
+                    PermChoice::Dialog(mode) => {
+                        screen.dialog_mode = mode;
+                        if screen
+                            .turn
+                            .is_some_and(|turn| turn.mode != screen.dialog_mode)
+                        {
+                            screen.notice(&trf!(
+                                "{} · со следующего сообщения.",
+                                "{} · applies to the next message.",
+                                screen.dialog_mode.label()
+                            ));
+                        } else {
+                            screen.notice.clear();
+                        }
+                        Ok(true)
+                    }
+                    PermChoice::Access(mode) => {
+                        if mode != Mode::Full {
+                            screen.permission_mode = mode;
+                            screen.notice.clear();
+                            return Ok(true);
+                        }
+                        let was_approval = std::mem::replace(&mut screen.approval_card, true);
+                        let approved = screen.review_card_with_default(
+                            mode.label(),
+                            mode.description(),
+                            false,
+                            false,
+                        );
+                        screen.approval_card = was_approval;
+                        if approved? {
+                            screen.permission_mode = mode;
+                            screen.notice.clear();
+                            return Ok(true);
+                        }
+                        Ok(false)
                     }
                 }
+            };
+
+            match self.read_panel_event(&panel)? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::Up => selected = (selected + choices.len() - 1) % choices.len(),
+                        KeyCode::Down => selected = (selected + 1) % choices.len(),
+                        KeyCode::Home => selected = 0,
+                        KeyCode::End => selected = choices.len() - 1,
+                        KeyCode::Enter => {
+                            let _ = apply(self, selected)?;
+                        }
+                        KeyCode::Esc => return Ok(()),
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::ScrollUp => {
+                        selected = (selected + choices.len() - 1) % choices.len();
+                    }
+                    MouseEventKind::ScrollDown => {
+                        selected = (selected + 1) % choices.len();
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row)
+                            && let Some(Some(idx)) = row_to_choice.get(row)
+                        {
+                            selected = *idx;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Close | PanelTarget::Outside) => return Ok(()),
+                            Some(PanelTarget::Row(row)) => {
+                                if let Some(Some(idx)) = row_to_choice.get(row) {
+                                    selected = *idx;
+                                    let _ = apply(self, *idx)?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
+                _ => {}
             }
-            Some(1) => self.access_menu_inner()?,
-            _ => {}
         }
-        Ok(())
     }
 
     pub(super) fn request_permission(
@@ -6383,7 +7130,7 @@ impl Screen {
                 selected.saturating_sub(1),
                 None,
             )?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                     KeyCode::Up => selected = selected.saturating_sub(1),
                     KeyCode::Down => selected = (selected + 1).min(theme::Theme::ALL.len() - 1),
@@ -6395,6 +7142,9 @@ impl Screen {
                     _ => {}
                 },
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
                     MouseEventKind::ScrollDown => {
                         selected = (selected + 1).min(theme::Theme::ALL.len() - 1);
@@ -6519,7 +7269,7 @@ impl Screen {
                 scroll,
                 None,
             )?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     match normalize_key(key).code {
                         KeyCode::Esc => return Ok(None),
@@ -6546,6 +7296,9 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
                     MouseEventKind::ScrollDown => {
                         scroll = (scroll + 3).min(lines.len().saturating_sub(panel.visible));
@@ -6698,7 +7451,7 @@ impl Screen {
                 0,
                 None,
             )?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     let key = normalize_key(key);
                     match key.code {
@@ -6728,6 +7481,9 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
                     MouseEventKind::ScrollDown => {
                         scroll = (scroll + 3).min(body_lines.len().saturating_sub(body_cap));
@@ -6824,7 +7580,7 @@ impl Screen {
                     preview_scroll,
                     None,
                 )?;
-                match read_ui_event()? {
+                match self.read_panel_event(&panel)? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
                         let key = normalize_key(key);
                         match key.code {
@@ -6844,6 +7600,9 @@ impl Screen {
                         }
                     }
                     Event::Mouse(mouse) => match mouse.kind {
+                        MouseEventKind::Moved => {
+                            self.update_panel_hover(&panel, mouse.column, mouse.row);
+                        }
                         MouseEventKind::ScrollUp => {
                             preview_scroll = preview_scroll.saturating_sub(3);
                         }
@@ -6921,7 +7680,7 @@ impl Screen {
                 None,
             )?;
             scroll = scroll.min(lines.len().saturating_sub(panel.visible));
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
                     match key.code {
@@ -6945,6 +7704,9 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
                     MouseEventKind::ScrollDown => {
                         selected = (selected + 1).min(catalog.skills.len() - 1);
@@ -7199,7 +7961,7 @@ impl Screen {
                 scroll = scroll.clamp(selected.saturating_add(1).saturating_sub(visible), selected);
             }
             let panel = self.draw_panel(title, footer, &body, scroll, None)?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
                     match mode {
@@ -7290,6 +8052,9 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => match mode {
                         Mode::Servers => selected = selected.saturating_sub(1),
                         Mode::Tools(_) => scroll = scroll.saturating_sub(3),
@@ -7432,10 +8197,7 @@ fn enter() -> io::Result<()> {
 fn ignored_event(event: &Event) -> bool {
     matches!(
         event,
-        Event::Mouse(MouseEvent {
-            kind: MouseEventKind::Moved,
-            ..
-        }) | Event::Key(KeyEvent {
+        Event::Key(KeyEvent {
             kind: KeyEventKind::Release,
             ..
         })
@@ -7894,6 +8656,8 @@ mod tests {
             tab_bar_scroll: 0,
             tab_bar_last_active: 0,
             tab_bar_manual_scroll: false,
+            hovered_id: None,
+            panel_hover: None,
             headless: None,
         }
     }

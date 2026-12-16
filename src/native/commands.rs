@@ -82,18 +82,14 @@ impl Agent<'_> {
                         }
                         #[cfg(not(windows))]
                         let _ = resume_desktop;
-                        self.profile.save()?;
+                        self.profile.save_background()?;
                     }
                     Err(error) => self.screen.notice(&format!("{error:#}")),
                 }
                 return Ok(Flow::Next);
             }
             ("/tasks", _) => {
-                self.history.push(Message {
-                    role: "event".into(),
-                    content: self.plan.render(),
-                    ..Default::default()
-                });
+                self.screen.tasks_panel()?;
                 return Ok(Flow::Next);
             }
             ("/creator", _) => {
@@ -126,7 +122,7 @@ impl Agent<'_> {
                 ) {
                     Ok(true) => {
                         save(self.profile.work.path(), &self.state)?;
-                        self.profile.save()?;
+                        self.profile.save_background()?;
                         self.registry = extensions::Registry::load(
                             self.root,
                             directory,
@@ -160,7 +156,7 @@ impl Agent<'_> {
                         self.wire.clear();
                         self.images.clear();
                         save(self.profile.work.path(), &self.state)?;
-                        self.profile.save()?;
+                        self.profile.save_background()?;
                     }
                     Err(error) => chat_error(
                         &mut self.history,
@@ -287,10 +283,11 @@ impl Agent<'_> {
                 return Ok(Flow::Next);
             }
             ("/agents", _) => {
-                self.screen.report(tr!("Встроенные саб-агенты", "Built-in subagents"), tr!(
-                    "Исследователь — изучает назначенную тему и указывает файлы и строки.\nРевьюер — независимо ищет дефекты в выбранной области.\n\nПо команде delegate можно запустить группу задач параллельно в пределах лимита из /setting после подтверждения. Доступ только на чтение к выбранному проекту; результаты отправляются активному провайдеру. Без shell, MCP, записи и вложенных агентов.",
-                    "Researcher — investigates the assigned question and cites files and lines.\nReviewer — independently looks for defects in the assigned scope.\n\nThe delegate tool can run a group of tasks in parallel up to the limit in /setting after confirmation. Workers get read-only access to the selected project; findings are sent to the active provider. No shell, MCP, writes, or nested agents."
-                ))?;
+                if settings::subagents_menu(&mut self.screen, &mut self.state, current_connection)?
+                {
+                    save(self.profile.work.path(), &self.state)?;
+                    self.profile.save_background()?;
+                }
                 return Ok(Flow::Next);
             }
             ("/theme", _) => {
@@ -303,7 +300,7 @@ impl Agent<'_> {
                 ) {
                     Ok(true) => {
                         save(self.profile.work.path(), &self.state)?;
-                        self.profile.save()?;
+                        self.profile.save_background()?;
                         self.screen
                             .redraw_language(&self.history, label, directory)?;
                     }
@@ -333,7 +330,7 @@ impl Agent<'_> {
                     self.state.sessions[idx].proposal = None;
                     self.state.sessions[idx].plan = self.plan.clone();
                     save(self.profile.work.path(), &self.state)?;
-                    self.profile.save()?;
+                    self.profile.save_background()?;
                 }
                 return Ok(Flow::Next);
             }
@@ -360,7 +357,7 @@ impl Agent<'_> {
                     let idx = self.sync_session_index();
                     self.state.sessions[idx].model = None;
                     save(self.profile.work.path(), &self.state)?;
-                    self.profile.save()?;
+                    self.profile.save_background()?;
                 }
                 self.screen.notice(tr!(
                     "Модель выбирается из конфига.",
@@ -419,10 +416,12 @@ impl Agent<'_> {
                         self.state.sessions[idx].model = self.choice.clone();
                     }
                     save(self.profile.work.path(), &self.state)?;
-                    self.profile.save()?;
-                    if cmd_key == "/model" {
+                    self.profile.save_background()?;
+                    if cmd_key == "/model" && changed {
                         self.screen
                             .notice(tr!("Список моделей сохранён.", "Models saved."));
+                    } else {
+                        self.screen.notice("");
                     }
                 }
                 return Ok(Flow::Next);
@@ -513,13 +512,9 @@ impl Agent<'_> {
                                                 self.state.sessions[idx].efforts =
                                                     self.efforts.clone();
                                                 save(self.profile.work.path(), &self.state)?;
-                                                self.profile.save()?;
+                                                self.profile.save_background()?;
                                             }
-                                            self.screen.notice(&trf!(
-                                                "Reasoning: {}",
-                                                "Reasoning: {}",
-                                                level.label()
-                                            ));
+                                            self.screen.notice("");
                                         }
                                         Err(error) => self.screen.notice(&error.to_string()),
                                     }
@@ -533,7 +528,7 @@ impl Agent<'_> {
                                         &resolved,
                                     )? {
                                         save(self.profile.work.path(), &self.state)?;
-                                        self.profile.save()?;
+                                        self.profile.save_background()?;
                                         self.screen.notice(tr!(
                                             "Доступные уровни рассуждений сохранены.",
                                             "Available reasoning levels saved."
@@ -561,7 +556,7 @@ impl Agent<'_> {
                                             let idx = self.sync_session_index();
                                             self.state.sessions[idx].efforts = self.efforts.clone();
                                             save(self.profile.work.path(), &self.state)?;
-                                            self.profile.save()?;
+                                            self.profile.save_background()?;
                                         }
                                         self.screen.notice(&trf!(
                                             "Reasoning: {}",
@@ -678,7 +673,7 @@ impl Agent<'_> {
                 self.screen
                     .tool_background(&self.history, label, directory)?;
                 save(self.profile.work.path(), &self.state)?;
-                self.profile.save()?;
+                self.profile.save_background()?;
                 return Ok(Flow::Next);
             }
             ("/sessions", _) => {
@@ -702,14 +697,25 @@ impl Agent<'_> {
                             .filter(|ch| !ch.is_control())
                             .take(72)
                             .collect();
-                        let mark = if tabs::session_id(session) == Some(self.session_id)
-                            && !self.temporary
-                        {
+                        let sid = tabs::session_id(session);
+                        let mark = if sid == Some(self.session_id) && !self.temporary {
                             "●"
+                        } else if sid.is_some_and(|id| self.tabs.order().contains(&id)) {
+                            "◌"
                         } else {
                             " "
                         };
-                        (i, format!("{mark} {name}"))
+                        let turns = session
+                            .messages
+                            .iter()
+                            .filter(|msg| msg.role == "user" && !msg.summary)
+                            .count();
+                        let count_tag = if turns > 0 {
+                            trf!("  ·  {turns} сообщ.", "  ·  {turns} msgs")
+                        } else {
+                            String::new()
+                        };
+                        (i, format!("{mark} {name}{count_tag}"))
                     })
                     .collect();
                 let names: Vec<_> = candidates.iter().map(|(_, name)| name.clone()).collect();
@@ -758,7 +764,7 @@ impl Agent<'_> {
                     self.state.sessions[idx].plan = self.plan.clone();
                     self.state.sessions[idx].proposal = None;
                     save(self.profile.work.path(), &self.state)?;
-                    self.profile.save()?;
+                    self.profile.save_background()?;
                 }
                 return Ok(Flow::Next);
             }
@@ -799,7 +805,7 @@ impl Agent<'_> {
                     let idx = self.sync_session_index();
                     self.state.sessions[idx].messages = self.history.clone();
                     save(self.profile.work.path(), &self.state)?;
-                    self.profile.save()?;
+                    self.profile.save_background()?;
                 }
                 return Ok(Flow::Next);
             }
@@ -841,65 +847,137 @@ impl Agent<'_> {
                     directory,
                     &self.state.settings.extensions,
                 );
-                let mut details = tools::names(tool_mode).join("\n");
-                for tool in self.registry.tools(tool_mode) {
-                    details.push_str(&format!("\n{} · {}", tool.name, tool.description));
+                let mut sections = vec![format!(
+                    "{}\n{}",
+                    tr!("Основные инструменты", "Core tools"),
+                    tools::names(tool_mode).join(" · ")
+                )];
+                let ext_tools = self.registry.tools(tool_mode);
+                if !ext_tools.is_empty() {
+                    let mut list = vec![tr!("Расширения", "Extensions").to_owned()];
+                    for tool in ext_tools {
+                        list.push(format!("• {} — {}", tool.name, tool.description));
+                    }
+                    sections.push(list.join("\n"));
                 }
                 for error in &self.registry.errors {
-                    details.push_str(&format!("\n{error}"));
+                    sections.push(format!("! {error}"));
                 }
-                if self.planning {
-                    self.screen.report(tr!("Инструменты", "Tools"), &details)?;
-                    return Ok(Flow::Next);
-                }
-                if self.browser.is_none() {
-                    details.push_str(tr!(
-                        "\n\nБраузер запустится по первому запросу, если включён.",
-                        "\n\nBrowser starts on first use when enabled."
+                if !self.planning {
+                    let mut status = vec![tr!("Состояние модулей", "Module status").to_owned()];
+                    status.push(if self.browser.is_some() {
+                        tr!("• Браузер: запущен", "• Browser: running").into()
+                    } else if self.browser_enabled {
+                        tr!(
+                            "• Браузер: готов (запустится по первому запросу)",
+                            "• Browser: ready (starts on first use)"
+                        )
+                        .into()
+                    } else {
+                        tr!(
+                            "• Браузер: выключен (/browser)",
+                            "• Browser: disabled (/browser)"
+                        )
+                        .into()
+                    });
+                    status.push(if self.state.web.enabled() {
+                        tr!(
+                            "• Веб-поиск: включён (/search)",
+                            "• Web search: enabled (/search)"
+                        )
+                        .into()
+                    } else {
+                        tr!(
+                            "• Веб-поиск: выключен (/search)",
+                            "• Web search: disabled (/search)"
+                        )
+                        .into()
+                    });
+                    status.push(if resolved_provider.as_ref().is_some_and(|p| p.vision) {
+                        tr!("• Изображения: поддерживаются", "• Vision: enabled").into()
+                    } else {
+                        tr!(
+                            "• Изображения: выключены (настройка в /model)",
+                            "• Vision: disabled (configure in /model)"
+                        )
+                        .into()
+                    });
+                    let mcp_count = self.hub.tools().len();
+                    status.push(trf!(
+                        "• MCP-инструменты: {mcp_count} (/mcp)",
+                        "• MCP tools: {mcp_count} (/mcp)"
                     ));
+                    sections.push(status.join("\n"));
                 }
-                if !self.state.web.enabled() {
-                    details.push_str(tr!(
-                        "\nВеб-поиск: выбери сервис в /search.",
-                        "\nWeb search: choose a service in /search."
-                    ));
-                }
-                if !resolved_provider
-                    .as_ref()
-                    .is_some_and(|provider| provider.vision)
-                {
-                    details.push_str(tr!(
-                        "\nСнимки: включи изображения в /model.",
-                        "\nScreenshots: enable images in /model."
-                    ));
-                }
-                self.screen.report(tr!("Инструменты", "Tools"), &details)?;
+                self.screen.report(
+                    tr!("Доступные инструменты", "Available tools"),
+                    &sections.join("\n\n"),
+                )?;
                 return Ok(Flow::Next);
             }
             ("/browser", _) => {
+                let status = if self.browser.is_some() {
+                    tr!("запущен", "running")
+                } else if self.browser_enabled {
+                    tr!("по запросу", "on demand")
+                } else {
+                    tr!("выключен", "disabled")
+                };
                 let options = [
-                    tr!("Запустить скрытый браузер", "Start hidden browser").into(),
-                    tr!("Отключить браузер", "Disable browser").into(),
+                    format!(
+                        "{} {}",
+                        if self.browser.is_some() { "●" } else { "○" },
+                        tr!("Запустить скрытый браузер", "Start hidden browser")
+                    ),
+                    format!(
+                        "{} {}",
+                        if self.browser.is_none() && self.browser_enabled {
+                            "●"
+                        } else {
+                            "○"
+                        },
+                        tr!("Включить запуск по запросу", "Enable on-demand browser")
+                    ),
+                    format!(
+                        "{} {}",
+                        if !self.browser_enabled { "●" } else { "○" },
+                        tr!("Отключить браузер", "Disable browser")
+                    ),
                 ];
-                match self.screen.choose(tr!("Браузер", "Browser"), &options)? {
-                    Some(0) if self.browser.is_none() => {
+                match self
+                    .screen
+                    .choose(&trf!("Браузер · {status}", "Browser · {status}"), &options)?
+                {
+                    Some(0) => {
                         self.browser_enabled = true;
-                        self.screen
-                            .busy(tr!("Запускаю браузер…", "Starting browser…"))?;
-                        match browser::Browser::start() {
-                            Ok(session) => {
-                                self.browser = Some(session);
-                                self.screen.notice(tr!("Браузер готов.", "Browser ready."));
-                            }
-                            Err(error) => {
-                                chat_error(&mut self.history, tr!("Браузер", "Browser"), error)
+                        if self.browser.is_none() {
+                            self.screen
+                                .busy(tr!("Запускаю браузер…", "Starting browser…"))?;
+                            match browser::Browser::start() {
+                                Ok(session) => {
+                                    self.browser = Some(session);
+                                    self.screen.notice(tr!("Браузер готов.", "Browser ready."));
+                                }
+                                Err(error) => {
+                                    chat_error(&mut self.history, tr!("Браузер", "Browser"), error)
+                                }
                             }
                         }
                     }
                     Some(1) => {
                         self.browser = None;
+                        self.browser_enabled = true;
+                        self.screen.notice(tr!(
+                            "Браузер запустится при первом запросе.",
+                            "Browser will start on first use."
+                        ));
+                    }
+                    Some(2) => {
+                        self.browser = None;
                         self.browser_enabled = false;
                         self.images.clear();
+                        self.screen
+                            .notice(tr!("Браузер выключен.", "Browser disabled."));
                     }
                     _ => {}
                 }
@@ -908,7 +986,7 @@ impl Agent<'_> {
             ("/search", "") => {
                 if search_menu(&mut self.screen, &mut self.state.web, &mut self.history)? {
                     save(self.profile.work.path(), &self.state)?;
-                    self.profile.save()?;
+                    self.profile.save_background()?;
                 }
                 return Ok(Flow::Next);
             }

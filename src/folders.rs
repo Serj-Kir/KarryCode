@@ -19,6 +19,18 @@ pub fn pick(start: &Path, root: &Path, recent: &RecentFolders) -> Result<Option<
     picker::run(screen, start, root, recent)
 }
 
+pub fn list_subdirs(path: &Path, show_hidden: bool) -> io::Result<Vec<OsString>> {
+    list(path, show_hidden)
+}
+
+pub fn create_child(parent: &Path, name: &str) -> Result<PathBuf> {
+    create_folder(parent, name)
+}
+
+pub fn is_selectable(path: &Path) -> Result<()> {
+    selectable(path)
+}
+
 pub fn resolve_directory(start: &Path, input: &str) -> Result<PathBuf> {
     let path = accessible(
         &start.join(

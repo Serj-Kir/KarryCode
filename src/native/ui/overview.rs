@@ -29,6 +29,7 @@ pub(in crate::native) fn draw_rail(
     rail: Rect,
     data: &OverviewData,
     context_percent: Option<u64>,
+    hovered_id: Option<u64>,
     hits: &mut HitMap,
 ) -> io::Result<()> {
     if rail.w < 12 || rail.h < 6 {
@@ -38,6 +39,8 @@ pub(in crate::native) fn draw_rail(
     let inner_x = rail.x + 3;
     let inner_w = w.saturating_sub(4);
     let surf = Style::plain().with_bg(render::SURFACE);
+    let hover_bg = Style::plain().with_bg(render::CHIP_BG);
+    let hover_brand = Style::brand().with_bg(render::CHIP_BG).bold();
     let fg = Style::fg(render::FG).with_bg(render::SURFACE);
     let dim = Style::dim().with_bg(render::SURFACE);
     let focus = Style::brand().with_bg(render::SURFACE);
@@ -59,13 +62,24 @@ pub(in crate::native) fn draw_rail(
 
     // Header row y = 0: "Обзор  ‹"
     let header_text = tr!("Обзор  ‹", "Overview  ‹");
-    let header_line = Line::of(header_text, fg.bold());
+    let header_hov = hovered_id == Some(4001);
+    let header_line = if header_hov {
+        let mut l = Line::of(format!(" {header_text} "), hover_brand);
+        l.pad_to(inner_w, hover_bg);
+        l
+    } else {
+        Line::of(header_text, fg.bold())
+    };
     put_line(
         out,
-        usize::from(inner_x),
+        usize::from(if header_hov {
+            inner_x.saturating_sub(1)
+        } else {
+            inner_x
+        }),
         usize::from(rail.y),
         &header_line,
-        inner_w,
+        if header_hov { inner_w + 1 } else { inner_w },
     )?;
     hits.push(
         Rect::new(rail.x, rail.y, rail.w, 1),
@@ -79,11 +93,22 @@ pub(in crate::native) fn draw_rail(
     if !data.steps.is_empty() && cursor_y + 2 < footer_top {
         let done = data.steps.iter().filter(|s| s.done).count();
         let total = data.steps.len();
-        let mut head = Line::of(tr!("Задачи", "Tasks"), fg.bold());
+        let tasks_hov = hovered_id.is_some_and(|id| (4010..=4049).contains(&id));
+        let mut head = Line::of(
+            tr!("Задачи", "Tasks"),
+            if tasks_hov { hover_brand } else { fg.bold() },
+        );
         let count_text = format!("{done} / {total}");
         let pad_to = inner_w.saturating_sub(count_text.width());
-        head.pad_to(pad_to, surf);
-        head.push(count_text, dim);
+        head.pad_to(pad_to, if tasks_hov { hover_bg } else { surf });
+        head.push(
+            count_text,
+            if tasks_hov {
+                Style::brand().with_bg(render::CHIP_BG)
+            } else {
+                dim
+            },
+        );
         put_line(
             out,
             usize::from(inner_x),
@@ -170,7 +195,14 @@ pub(in crate::native) fn draw_rail(
     }
 
     if !data.changes.is_empty() && cursor_y + 1 < footer_top {
-        let head = Line::of(tr!("Изменения", "Changes"), fg.bold());
+        let changes_hov = hovered_id.is_some_and(|id| (4050..=4069).contains(&id));
+        let mut head = Line::of(
+            tr!("Изменения", "Changes"),
+            if changes_hov { hover_brand } else { fg.bold() },
+        );
+        if changes_hov {
+            head.pad_to(inner_w, hover_bg);
+        }
         put_line(
             out,
             usize::from(inner_x),
@@ -222,18 +254,33 @@ pub(in crate::native) fn draw_rail(
         }
     } else if data.steps.is_empty() && cursor_y + 2 < footer_top {
         // Honest idle overview: show actual workspace folder, clickable to open /cd.
+        let folder_hov = hovered_id == Some(4070);
         put_line(
             out,
             usize::from(inner_x),
             usize::from(cursor_y),
-            &Line::of(tr!("Рабочая папка", "Workspace"), dim),
+            &Line::of(
+                tr!("Рабочая папка", "Workspace"),
+                if folder_hov {
+                    Style::brand().with_bg(render::SURFACE)
+                } else {
+                    dim
+                },
+            ),
             inner_w,
         )?;
+        let mut proj = Line::of(
+            clip(&data.project, inner_w),
+            if folder_hov { hover_brand } else { fg.bold() },
+        );
+        if folder_hov {
+            proj.pad_to(inner_w, hover_bg);
+        }
         put_line(
             out,
             usize::from(inner_x),
             usize::from(cursor_y + 2),
-            &Line::of(clip(&data.project, inner_w), fg.bold()),
+            &proj,
             inner_w,
         )?;
         hits.push(
@@ -245,11 +292,15 @@ pub(in crate::native) fn draw_rail(
 
     // Bottom Context readout + progress bar
     if footer_top >= rail.y + 2 {
+        let ctx_hov = hovered_id == Some(4090);
         let pct_label = context_percent.map_or("—".to_owned(), |p| format!("{}%", p.min(100)));
-        let mut ctx_line = Line::of(tr!("Контекст", "Context"), dim);
+        let mut ctx_line = Line::of(
+            tr!("Контекст", "Context"),
+            if ctx_hov { hover_brand } else { dim },
+        );
         let pad_to = inner_w.saturating_sub(pct_label.width());
-        ctx_line.pad_to(pad_to, surf);
-        ctx_line.push(pct_label, focus);
+        ctx_line.pad_to(pad_to, if ctx_hov { hover_bg } else { surf });
+        ctx_line.push(pct_label, if ctx_hov { hover_brand } else { focus });
         put_line(
             out,
             usize::from(inner_x),

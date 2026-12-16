@@ -168,6 +168,105 @@ pub(super) fn appearance_menu(
     }
 }
 
+pub(super) fn subagents_menu(
+    screen: &mut Screen,
+    state: &mut State,
+    connection: Option<u32>,
+) -> Result<bool> {
+    let mut changed = false;
+    loop {
+        let limit_label = trf!(
+            "Лимит саб-агентов · {} одновременно",
+            "Subagent limit · {} concurrent",
+            state.settings.subagents.min(MAX_SUBAGENTS)
+        );
+        let parallel_label = match connection {
+            Some(id) => {
+                let policy = state.settings.policy_label(id);
+                let effective = state.settings.delegate_limit(id);
+                trf!(
+                    "Параллельные запросы · {policy} · фактически {effective}",
+                    "Parallel requests · {policy} · effective {effective}"
+                )
+            }
+            None => tr!(
+                "Параллельные запросы · выбери подключение",
+                "Parallel requests · choose a connection"
+            )
+            .into(),
+        };
+        let options = [
+            limit_label,
+            parallel_label,
+            tr!(
+                "Исследователь · чтение проекта и ссылки на строки",
+                "Researcher · read-only codebase research & citations"
+            )
+            .into(),
+            tr!(
+                "Ревьюер · независимый поиск дефектов",
+                "Reviewer · independent defect review"
+            )
+            .into(),
+        ];
+        match screen.choose(tr!("Встроенные саб-агенты", "Built-in subagents"), &options)?
+        {
+            Some(0) => {
+                if let Some(value) = screen.ask_text(
+                    tr!(
+                        "Саб-агенты одновременно (0–30)",
+                        "Concurrent subagents (0–30)"
+                    ),
+                    false,
+                )? {
+                    match value.trim().parse::<u8>() {
+                        Ok(count) if count <= MAX_SUBAGENTS => {
+                            state.settings.subagents = count;
+                            changed = true;
+                        }
+                        _ => screen.report(
+                            tr!("Неверный лимит", "Invalid limit"),
+                            tr!(
+                                "Введи целое число от 0 до 30.",
+                                "Enter a whole number from 0 to 30."
+                            ),
+                        )?,
+                    }
+                }
+            }
+            Some(1) => {
+                let selected = match connection {
+                    Some(id) => Some(id),
+                    None if state.connections.is_empty() => {
+                        screen.report(
+                            tr!("Параллельные запросы", "Parallel requests"),
+                            tr!(
+                                "Сначала добавь подключение через /provider.",
+                                "Add a connection through /provider first."
+                            ),
+                        )?;
+                        None
+                    }
+                    None => super::models::choose_connection(screen, state)?,
+                };
+                if let Some(id) = selected {
+                    changed |= state.settings.edit_connection_limit(screen, id)?;
+                }
+            }
+            Some(2 | 3) => {
+                screen.report(
+                    tr!("Встроенные саб-агенты", "Built-in subagents"),
+                    tr!(
+                        "Исследователь — изучает назначенную тему и указывает файлы и строки.\nРевьюер — независимо ищет дефекты в выбранной области.\n\nПо команде delegate запускается группа задач параллельно в пределах лимита после подтверждения. Доступ только на чтение; без shell, MCP, записи и вложенных агентов.",
+                        "Researcher — investigates the assigned question and cites files and lines.\nReviewer — independently looks for defects in the assigned scope.\n\nThe delegate tool runs a group of tasks in parallel up to the configured limit after confirmation. Workers get read-only access; no shell, MCP, writes, or nested agents."
+                    ),
+                )?;
+            }
+            _ => return Ok(changed),
+        }
+    }
+}
+
 pub(super) fn menu(
     screen: &mut Screen,
     state: &mut State,

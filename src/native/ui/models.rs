@@ -1,6 +1,5 @@
 use super::{
-    Editor, Line, PanelClick, PanelTarget, Screen, Style, normalize_key, read_ui_event, render,
-    text_key,
+    Editor, Line, PanelClick, PanelTarget, Screen, Style, normalize_key, render, text_key,
 };
 use crate::native::{
     Reasoning, endpoint,
@@ -350,8 +349,11 @@ impl Screen {
                 0,
                 cursor,
             )?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => focus = (focus + fields.len() - 1) % fields.len(),
                     MouseEventKind::ScrollDown => focus = (focus + 1) % fields.len(),
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -547,7 +549,7 @@ impl Screen {
                 scroll,
                 None,
             )?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(event) if event.kind != KeyEventKind::Release => {
                     match normalize_key(event).code {
                         KeyCode::Up => selected = selected.saturating_sub(1),
@@ -580,6 +582,9 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
                     MouseEventKind::ScrollDown => {
                         selected = (selected + 1).min(entries.len().saturating_sub(1));
@@ -710,8 +715,11 @@ impl Screen {
                 scroll,
                 cursor.map(|(row, col)| (row + 1, col)),
             )?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => {
                         form.focus = (form.focus + ModelForm::FIELDS - 1) % ModelForm::FIELDS;
                     }
@@ -932,7 +940,7 @@ impl Screen {
                 )
             };
             let panel = self.draw_panel(title, hint, &lines, 0, None)?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     match normalize_key(key).code {
                         KeyCode::Up => selected = selected.saturating_sub(1),
@@ -965,6 +973,9 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
                     MouseEventKind::ScrollDown => {
                         selected = (selected + 1).min(levels.len().saturating_sub(1));
@@ -1209,8 +1220,11 @@ impl Screen {
                 0,
                 Some((0, badge.width() + caret)),
             )?;
-            match read_ui_event()? {
+            match self.read_panel_event(&panel)? {
                 Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
                     MouseEventKind::ScrollDown => {
                         selected = (selected + 1).min(matches.len().saturating_sub(1));

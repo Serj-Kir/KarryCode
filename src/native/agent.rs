@@ -334,6 +334,9 @@ impl<'a> Agent<'a> {
 
     fn main_loop(&mut self) -> Result<()> {
         loop {
+            if let Some(error) = self.profile.take_background_error() {
+                self.screen.notice(&error);
+            }
             let directory_copy = self.directory.clone();
             let directory = directory_copy.as_path();
             self.reload_models()?;
@@ -366,7 +369,7 @@ impl<'a> Agent<'a> {
                 self.index = idx;
                 self.state.sessions[idx].mode = self.screen.dialog_mode();
                 save(self.profile.work.path(), &self.state)?;
-                self.profile.save()?;
+                self.profile.save_background()?;
             }
             let label = if let Ok(Some(resolved)) = displayed_resolved {
                 let provider = resolved.provider;
@@ -1085,10 +1088,10 @@ impl<'a> Agent<'a> {
             self.state.sessions[idx].efforts = self.efforts.clone();
             self.state.sessions[idx].proposal = self.proposed_plan.clone();
             save(self.profile.work.path(), &self.state)?;
-            self.profile.save()?;
+            self.profile.save_background()?;
         } else if settings_changed && !self.recovery {
             save(self.profile.work.path(), &self.state)?;
-            self.profile.save()?;
+            self.profile.save_background()?;
         }
 
         Ok(())
@@ -1246,7 +1249,7 @@ fn refresh_models(
             *last_error = None;
             if changed {
                 save(profile.work.path(), state)?;
-                profile.save()?;
+                profile.save_background()?;
             }
         }
         Err(error) => {
