@@ -8,7 +8,7 @@ use crate::native::{
 };
 use anyhow::Result;
 use crossterm::{
-    event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
     terminal,
 };
 use unicode_width::UnicodeWidthStr;
@@ -338,7 +338,7 @@ impl Screen {
             if let Some(message) = &error {
                 lines.push(Line::of(format!(" ! {message}"), Style::fg(render::WARN)));
             }
-            self.draw_panel(
+            let panel = self.draw_panel(
                 if onboarding {
                     tr!("2/3 · Подключение", "2/3 · Connection")
                 } else if saved.is_some() {
@@ -362,6 +362,24 @@ impl Screen {
                 cursor,
             )?;
             match read_ui_event()? {
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => focus = (focus + fields.len() - 1) % fields.len(),
+                    MouseEventKind::ScrollDown => focus = (focus + 1) % fields.len(),
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some(row) = panel.hit(mouse.column, mouse.row)
+                            && row < fields.len()
+                        {
+                            if row == 1 && focus == 1 {
+                                protocol = protocol.next(false);
+                                key.clear();
+                                without_key = false;
+                            } else {
+                                focus = row;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
                 Event::Key(event) if event.kind != KeyEventKind::Release => {
                     let event = normalize_key(event);
                     match event.code {
@@ -481,12 +499,14 @@ impl Screen {
             let mut lines = Vec::new();
             let mut group = None;
             let mut focus = 0;
+            let mut row_entries: Vec<Option<usize>> = Vec::new();
             for (row, (connection, index, settings)) in entries.iter().enumerate() {
                 if group != Some(connection.id) {
                     lines.push(Line::of(
                         format!(" {}", connection.display_name(connections)),
                         Style::brand().bold(),
                     ));
+                    row_entries.push(None);
                     group = Some(connection.id);
                 }
                 if row == selected {
@@ -499,6 +519,7 @@ impl Screen {
                     format!("{} · {}", settings.name, settings.model)
                 };
                 lines.push(marked(&format!("{mark} {model}"), row == selected));
+                row_entries.push(Some(row));
             }
             if lines.is_empty() {
                 lines.push(Line::of(
@@ -517,42 +538,60 @@ impl Screen {
                 ));
             }
             scroll = scroll_to(focus, scroll, lines.len(), visible_rows()?);
-            self.draw_panel(
+            let panel = self.draw_panel(
                 tr!("Модели", "Models"),
                 tr!(" A добавить · F4 каталог · F5 авто · E правка · D удалить · T тест · Enter выбрать ",
                     " A add · F4 catalog · F5 auto · E edit · D delete · T test · Enter select "),
                 &lines, scroll, None,
             )?;
-            if let Event::Key(event) = read_ui_event()?
-                && event.kind != KeyEventKind::Release
-            {
-                match normalize_key(event).code {
-                    KeyCode::Up => selected = selected.saturating_sub(1),
-                    KeyCode::Down => selected = (selected + 1).min(entries.len().saturating_sub(1)),
-                    KeyCode::Home => selected = 0,
-                    KeyCode::End => selected = entries.len().saturating_sub(1),
-                    KeyCode::Char('a' | 'A' | 'ф' | 'Ф') => return Ok(ModelAction::Add),
-                    KeyCode::F(4) => return Ok(ModelAction::Catalog),
-                    KeyCode::Esc => return Ok(ModelAction::Close),
-                    code => {
-                        if let Some((_, index, _)) = entries.get(selected) {
-                            match code {
-                                KeyCode::Enter => return Ok(ModelAction::Activate(*index)),
-                                KeyCode::Char('e' | 'E' | 'у' | 'У') => {
-                                    return Ok(ModelAction::Edit(*index));
+            match read_ui_event()? {
+                Event::Key(event) if event.kind != KeyEventKind::Release => {
+                    match normalize_key(event).code {
+                        KeyCode::Up => selected = selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            selected = (selected + 1).min(entries.len().saturating_sub(1));
+                        }
+                        KeyCode::Home => selected = 0,
+                        KeyCode::End => selected = entries.len().saturating_sub(1),
+                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф') => return Ok(ModelAction::Add),
+                        KeyCode::F(4) => return Ok(ModelAction::Catalog),
+                        KeyCode::Esc => return Ok(ModelAction::Close),
+                        code => {
+                            if let Some((_, index, _)) = entries.get(selected) {
+                                match code {
+                                    KeyCode::Enter => return Ok(ModelAction::Activate(*index)),
+                                    KeyCode::Char('e' | 'E' | 'у' | 'У') => {
+                                        return Ok(ModelAction::Edit(*index));
+                                    }
+                                    KeyCode::Char('d' | 'D' | 'в' | 'В') => {
+                                        return Ok(ModelAction::Delete(*index));
+                                    }
+                                    KeyCode::Char('t' | 'T' | 'е' | 'Е') => {
+                                        return Ok(ModelAction::Test(*index));
+                                    }
+                                    KeyCode::F(5) => return Ok(ModelAction::Auto(*index)),
+                                    _ => {}
                                 }
-                                KeyCode::Char('d' | 'D' | 'в' | 'В') => {
-                                    return Ok(ModelAction::Delete(*index));
-                                }
-                                KeyCode::Char('t' | 'T' | 'е' | 'Е') => {
-                                    return Ok(ModelAction::Test(*index));
-                                }
-                                KeyCode::F(5) => return Ok(ModelAction::Auto(*index)),
-                                _ => {}
                             }
                         }
                     }
                 }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => {
+                        selected = (selected + 1).min(entries.len().saturating_sub(1));
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some(hit) = panel.hit(mouse.column, mouse.row)
+                            && let Some(Some(entry_row)) = row_entries.get(hit)
+                            && let Some((_, index, _)) = entries.get(*entry_row)
+                        {
+                            return Ok(ModelAction::Activate(*index));
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
             }
         }
     }
@@ -813,15 +852,50 @@ impl Screen {
                     " ↑↓ · Space toggle · Enter apply to draft · F2 API · Esc cancel "
                 )
             };
-            self.draw_panel(title, hint, &lines, 0, None)?;
-            if let Event::Key(key) = read_ui_event()?
-                && key.kind == KeyEventKind::Press
-            {
-                match normalize_key(key).code {
-                    KeyCode::Up => selected = selected.saturating_sub(1),
-                    KeyCode::Down => selected = (selected + 1).min(levels.len().saturating_sub(1)),
-                    KeyCode::Char(' ') | KeyCode::Tab => {
-                        if let Some(&level) = levels.get(selected) {
+            let panel = self.draw_panel(title, hint, &lines, 0, None)?;
+            match read_ui_event()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    match normalize_key(key).code {
+                        KeyCode::Up => selected = selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            selected = (selected + 1).min(levels.len().saturating_sub(1));
+                        }
+                        KeyCode::Char(' ') | KeyCode::Tab => {
+                            if let Some(&level) = levels.get(selected) {
+                                let was_enabled = enabled.contains(&level);
+                                let mut chosen = enabled;
+                                chosen.retain(|&item| {
+                                    item != Reasoning::ProviderDefault && item != level
+                                });
+                                if !was_enabled {
+                                    chosen.push(level);
+                                }
+                                draft.enabled_reasoning = Some(chosen);
+                            }
+                        }
+                        KeyCode::F(2) => self.edit_reasoning_mapping(&mut draft, connection)?,
+                        KeyCode::Enter => {
+                            if !enabled.contains(&draft.reasoning) {
+                                draft.reasoning = Reasoning::ProviderDefault;
+                            }
+                            *settings = draft;
+                            return Ok(true);
+                        }
+                        KeyCode::Esc => return Ok(false),
+                        _ => {}
+                    }
+                }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => {
+                        selected = (selected + 1).min(levels.len().saturating_sub(1));
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some(hit) = panel.hit(mouse.column, mouse.row)
+                            && let Some(offset) = hit.checked_sub(header_rows)
+                            && let Some(&level) = levels.get(scroll + offset)
+                        {
+                            selected = scroll + offset;
                             let was_enabled = enabled.contains(&level);
                             let mut chosen = enabled;
                             chosen.retain(|&item| {
@@ -833,17 +907,9 @@ impl Screen {
                             draft.enabled_reasoning = Some(chosen);
                         }
                     }
-                    KeyCode::F(2) => self.edit_reasoning_mapping(&mut draft, connection)?,
-                    KeyCode::Enter => {
-                        if !enabled.contains(&draft.reasoning) {
-                            draft.reasoning = Reasoning::ProviderDefault;
-                        }
-                        *settings = draft;
-                        return Ok(true);
-                    }
-                    KeyCode::Esc => return Ok(false),
                     _ => {}
-                }
+                },
+                _ => {}
             }
         }
     }

@@ -380,6 +380,7 @@ impl<'a> Agent<'a> {
                     no_model_label(&self.state).into()
                 }
             };
+            self.screen.sync_overview(&self.plan, directory);
             let Some(mut input) =
                 self.screen
                     .input(&self.history, &label, directory, self.diagnose)?

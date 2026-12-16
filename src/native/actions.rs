@@ -1005,8 +1005,17 @@ pub(super) fn review_changes(
     {
         return Ok(tr!("Изменения отменены.", "Changes canceled.").into());
     }
-    *undo = Some(batch.apply()?);
-    Ok(tr!("Изменения применены.", "Changes applied.").into())
+    let counts = batch.line_counts();
+    let applied = batch.apply()?;
+    screen.record_applied_batch(&applied);
+    *undo = Some(applied);
+    let total_plus: usize = counts.iter().map(|(_, p, _)| *p).sum();
+    let total_minus: usize = counts.iter().map(|(_, _, m)| *m).sum();
+    Ok(trf!(
+        "Изменения применены ({} файл., +{total_plus} -{total_minus}).",
+        "Changes applied ({} file(s), +{total_plus} -{total_minus}).",
+        counts.len()
+    ))
 }
 
 #[cfg(test)]

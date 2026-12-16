@@ -266,6 +266,7 @@ impl Agent<'_> {
                         self.preview = None;
                         self.proposed_plan = None;
                         self.batch_undo = None;
+                        self.screen.clear_change_log();
                         self.resume_turn = false;
                         self.images.clear();
                         self.history.push(Message {
@@ -313,6 +314,10 @@ impl Agent<'_> {
             }
             ("/header", _) => {
                 self.screen.toggle_header();
+                return Ok(Flow::Next);
+            }
+            ("/overview", _) => {
+                self.screen.toggle_overview(label, directory)?;
                 return Ok(Flow::Next);
             }
             ("/plan", _) if self.planning => {
@@ -374,9 +379,11 @@ impl Agent<'_> {
                         &change.preview(),
                     )? {
                         match change.apply() {
-                            Ok(_) => self
-                                .screen
-                                .notice(tr!("Изменения отменены.", "Changes reverted.")),
+                            Ok(redo) => {
+                                self.screen.record_applied_batch(&redo);
+                                self.screen
+                                    .notice(tr!("Изменения отменены.", "Changes reverted."));
+                            }
                             Err(error) => self.screen.notice(&error.to_string()),
                         }
                     } else {

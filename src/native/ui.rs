@@ -11,6 +11,7 @@ mod layout;
 #[cfg(test)]
 mod legacy_tests;
 mod models;
+mod overview;
 mod picker;
 mod render;
 mod selection;
@@ -506,6 +507,8 @@ pub struct Screen {
     focus: input::Focus,
     picker: picker::Picker,
     overview_wanted: bool,
+    overview: overview::OverviewData,
+    change_log: super::changes::ChangeLog,
     draft_layout: Option<(u16, u16, super::draft::InlineLayout)>,
     caret_pos: (u16, u16),
     frame_out: Vec<u8>,
@@ -610,7 +613,9 @@ impl Screen {
             hits: input::HitMap::default(),
             focus: input::Focus::Editor,
             picker: picker::Picker::default(),
-            overview_wanted: false,
+            overview_wanted: true,
+            overview: overview::OverviewData::default(),
+            change_log: crate::native::changes::ChangeLog::default(),
             draft_layout: None,
             caret_pos: (0, 0),
             frame_out: Vec::new(),
@@ -724,6 +729,83 @@ impl Screen {
         self.viewport = None;
         self.panel_frame = None;
         self.background.clear();
+        self.change_log.clear();
+    }
+
+    pub(super) fn record_applied_batch(&mut self, undo: &super::changes::Batch) {
+        self.change_log.record_applied(undo);
+    }
+
+    pub(super) fn clear_change_log(&mut self) {
+        self.change_log.clear();
+    }
+
+    pub(super) fn sync_overview(&mut self, plan: &super::work_plan::WorkPlan, directory: &Path) {
+        let project = directory
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| crate::folders::display(directory));
+        self.overview = overview::OverviewData {
+            project,
+            goal: plan.goal().to_owned(),
+            steps: plan.step_summaries(),
+            changes: self.change_log.entries(),
+        };
+    }
+
+    pub(super) fn toggle_overview(&mut self, model: &str, directory: &Path) -> Result<()> {
+        if self.headless.is_some() {
+            return Ok(());
+        }
+        let (cols, _) = terminal::size()?;
+        if overview::visible(true, cols) {
+            self.overview_wanted = !self.overview_wanted;
+            return Ok(());
+        }
+        // Narrow terminal (<100 cols): open temporary overview panel while preserving user preference.
+        let done = self.overview.steps.iter().filter(|s| s.done).count();
+        let total = self.overview.steps.len();
+        let ctx = self
+            .input_percentage()
+            .map_or("—".to_owned(), |p| format!("{}%", p.min(100)));
+        let options = vec![
+            trf!("Задачи  {done} / {total}", "Tasks  {done} / {total}"),
+            trf!("Изменения  {}", "Changes  {}", self.overview.changes.len()),
+            trf!("Контекст  {ctx}", "Context  {ctx}"),
+        ];
+        if let Some(pick) = self.choose(
+            &trf!("Обзор · {}", "Overview · {}", self.overview.project),
+            &options,
+        )? {
+            match pick {
+                0 => {
+                    let body = if self.overview.steps.is_empty() {
+                        tr!("В этом чате пока нет плана.", "This chat has no plan yet.").to_owned()
+                    } else {
+                        let mut lines = vec![self.overview.goal.clone(), String::new()];
+                        for s in &self.overview.steps {
+                            let mark = if s.done {
+                                "✓"
+                            } else if s.active {
+                                "◉"
+                            } else {
+                                "○"
+                            };
+                            lines.push(format!("{mark} {}", s.title));
+                        }
+                        lines.join("\n")
+                    };
+                    self.report(tr!("Задачи", "Tasks"), &body)?;
+                }
+                1 => {
+                    let diff = self.change_log.preview();
+                    self.report(tr!("Изменения", "Changes"), &diff)?;
+                }
+                2 => self.status_panel(model, directory)?,
+                _ => {}
+            }
+        }
+        Ok(())
     }
     pub fn notice(&mut self, text: &str) {
         if let Some(headless) = &mut self.headless {
@@ -833,8 +915,19 @@ impl Screen {
                         self.armed = false;
                         continue;
                     }
+                    input::UiAction::ToggleOverview => {
+                        self.toggle_overview(model, directory)?;
+                        continue;
+                    }
                     input::UiAction::OpenAccess => {
-                        return Ok(Some("/permissions".into()));
+                        self.access_menu()?;
+                        continue;
+                    }
+                    input::UiAction::OpenModel => {
+                        return Ok(Some("/model".into()));
+                    }
+                    input::UiAction::OpenReasoning => {
+                        return Ok(Some("/reasoning".into()));
                     }
                     input::UiAction::ToggleDetails => {
                         self.selection = None;
@@ -872,7 +965,8 @@ impl Screen {
                     let mut edited = false;
                     match key.code {
                         KeyCode::F(6) => {
-                            return Ok(Some("/permissions".into()));
+                            self.access_menu()?;
+                            continue;
                         }
                         _ if newline_key(key) => {
                             self.draft.insert("\n");
@@ -1145,8 +1239,19 @@ impl Screen {
                         self.selection = None;
                         return Ok(StreamControl::Continue);
                     }
+                    input::UiAction::ToggleOverview => {
+                        self.toggle_overview(model, directory)?;
+                        return Ok(StreamControl::Continue);
+                    }
                     input::UiAction::OpenAccess => {
-                        return Ok(StreamControl::Command("/permissions".into()));
+                        self.access_menu()?;
+                        return Ok(StreamControl::Continue);
+                    }
+                    input::UiAction::OpenModel => {
+                        return Ok(StreamControl::Command("/model".into()));
+                    }
+                    input::UiAction::OpenReasoning => {
+                        return Ok(StreamControl::Command("/reasoning".into()));
                     }
                     input::UiAction::ToggleDetails => {
                         self.selection = None;
@@ -1203,7 +1308,10 @@ impl Screen {
                         KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
                             self.paste_clipboard();
                         }
-                        KeyCode::F(6) => return Ok(StreamControl::Command("/permissions".into())),
+                        KeyCode::F(6) => {
+                            self.access_menu()?;
+                            return Ok(StreamControl::Continue);
+                        }
                         KeyCode::F(2) => {
                             self.selection = None;
                             self.details = !self.details;
@@ -1805,7 +1913,24 @@ impl Screen {
             }
             input::HitTarget::ModelButton => Ok(Some("/model".into())),
             input::HitTarget::ReasoningButton => Ok(Some("/reasoning".into())),
-            input::HitTarget::AccessButton => Ok(Some("/permissions".into())),
+            input::HitTarget::AccessButton => {
+                self.access_menu()?;
+                Ok(None)
+            }
+            input::HitTarget::OverviewToggle => {
+                self.toggle_overview(model, directory)?;
+                Ok(None)
+            }
+            input::HitTarget::OverviewTasks => Ok(Some("/tasks".into())),
+            input::HitTarget::OverviewChanges => {
+                let diff = self.change_log.preview();
+                self.report(tr!("Изменения", "Changes"), &diff)?;
+                Ok(None)
+            }
+            input::HitTarget::OverviewContext => {
+                self.status_panel(model, directory)?;
+                Ok(None)
+            }
             input::HitTarget::CommandsButton => {
                 self.picker.open_over_draft();
                 self.selection = None;
@@ -2484,6 +2609,18 @@ impl Screen {
         // Composer frame + inline draft + settings row
         self.draw_draft(&frame)?;
 
+        // Right overview rail on wide screens (>= 100 cols)
+        if let Some(rail) = frame.rail {
+            let pct = self.input_percentage();
+            overview::draw_rail(
+                &mut self.frame_out,
+                rail,
+                &self.overview,
+                pct,
+                &mut self.hits,
+            )?;
+        }
+
         // Picker or @ attachment list directly below composer
         if let Some(picker_rect) = frame.picker {
             let visible = usize::from(picker_rect.h);
@@ -2691,6 +2828,21 @@ impl Screen {
                         1030,
                         input::HitTarget::CommandsButton,
                     );
+                    let ov_label = if frame.rail.is_some() {
+                        tr!("F4 Лента", "F4 Feed")
+                    } else {
+                        tr!("F4 Обзор", "F4 Overview")
+                    };
+                    if hints.width() + 3 + ov_label.width() + 12 <= hint_w {
+                        hints.push("   ", Style::plain());
+                        let ov_x = frame.hints.x + hints.width() as u16;
+                        hints.push(ov_label, Style::dim());
+                        self.hits.push(
+                            layout::Rect::new(ov_x, frame.hints.y, ov_label.width() as u16, 1),
+                            1031,
+                            input::HitTarget::OverviewToggle,
+                        );
+                    }
                     let extras = [
                         tr!("F2 Подробности", "F2 Details"),
                         tr!("F6 Доступ", "F6 Access"),
@@ -3439,24 +3591,32 @@ impl Screen {
             .iter()
             .position(|option| option.starts_with('●'))
             .unwrap_or(0);
+        let mut press: Option<(u64, usize)> = None;
+        let mut epoch = 0u64;
         loop {
             let lines: Vec<_> = options
                 .iter()
                 .enumerate()
                 .map(|(index, option)| {
+                    let row_bg = if index == selected {
+                        render::CHIP_BG
+                    } else {
+                        render::SURFACE
+                    };
                     let mut row = Line::new();
                     if index == selected {
-                        row.push(" › ", Style::brand().bold());
+                        row.push(" › ", Style::brand().with_bg(row_bg).bold());
+                        row.push(option, Style::brand().with_bg(row_bg).bold());
                     } else {
-                        row.push("   ", Style::plain());
+                        row.push("   ", Style::plain().with_bg(row_bg));
+                        row.push(option, Style::fg(render::FG).with_bg(row_bg));
                     }
-                    row.push(option, Style::fg(render::FG));
                     row
                 })
                 .collect();
             let visible = usize::from(terminal::size()?.1).saturating_sub(5).max(1);
             let scroll = selected.saturating_add(1).saturating_sub(visible);
-            self.draw_panel(
+            let panel = self.draw_panel(
                 title,
                 tr!(
                     " ↑↓ — выбор · Enter — открыть · Esc — назад ",
@@ -3466,16 +3626,63 @@ impl Screen {
                 scroll,
                 None,
             )?;
-            if let Event::Key(key) = read_ui_event()?
-                && key.kind != KeyEventKind::Release
-            {
-                match key.code {
-                    KeyCode::Up => selected = selected.saturating_sub(1),
-                    KeyCode::Down => selected = (selected + 1).min(options.len() - 1),
-                    KeyCode::Enter => return Ok(Some(selected)),
-                    KeyCode::Esc => return Ok(None),
-                    _ => {}
+            match read_ui_event()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::Up => selected = selected.saturating_sub(1),
+                        KeyCode::Down => selected = (selected + 1).min(options.len() - 1),
+                        KeyCode::Home => selected = 0,
+                        KeyCode::End => selected = options.len() - 1,
+                        KeyCode::PageUp => selected = selected.saturating_sub(panel.visible.max(1)),
+                        KeyCode::PageDown => {
+                            selected = (selected + panel.visible.max(1)).min(options.len() - 1)
+                        }
+                        KeyCode::Char(c @ '1'..='9') => {
+                            let idx = (c as u8 - b'1') as usize;
+                            if idx < options.len() {
+                                return Ok(Some(idx));
+                            }
+                        }
+                        KeyCode::Enter => return Ok(Some(selected)),
+                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(None);
+                        }
+                        _ => {}
+                    }
                 }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => selected = (selected + 1).min(options.len() - 1),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        press = panel
+                            .hit(mouse.column, mouse.row)
+                            .filter(|&row| row < options.len())
+                            .map(|row| (epoch, row));
+                        if let Some((_, row)) = press {
+                            selected = row;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        press = None;
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some((e, row)) = press.take()
+                            && e == epoch
+                            && panel.hit(mouse.column, mouse.row) == Some(row)
+                            && row < options.len()
+                        {
+                            return Ok(Some(row));
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => {
+                    epoch = epoch.wrapping_add(1);
+                    press = None;
+                }
+                _ => {}
             }
         }
     }
@@ -3576,7 +3783,7 @@ impl Screen {
                             redraw = true;
                         }
                         KeyCode::F(6) => {
-                            self.permissions_menu()?;
+                            self.access_menu()?;
                             redraw = true;
                         }
                         KeyCode::F(2) => {
@@ -3769,7 +3976,7 @@ impl Screen {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 let key = normalize_key(key);
                 if key.code == KeyCode::F(6) {
-                    self.permissions_menu()?;
+                    self.access_menu()?;
                     self.busy(message)?;
                 }
                 return Ok(key.code == KeyCode::Esc
@@ -3804,6 +4011,177 @@ impl Screen {
         self.dialog_mode = DialogMode::Chat;
     }
 
+    /// Direct 3-row Access mode menu opened by F6 or clicking the mode badge.
+    /// Changing access mode never approves an already pending operation.
+    pub fn access_menu(&mut self) -> Result<()> {
+        if self.recovery {
+            self.localized_notice(
+                "Безопасный запуск работает в режиме «Только чат».",
+                "Recovery mode uses Chat only.",
+            );
+            return Ok(());
+        }
+        if self.headless.is_some() {
+            return Ok(());
+        }
+        let was_approval = std::mem::replace(&mut self.approval_card, true);
+        let result = self.access_menu_inner();
+        self.approval_card = was_approval;
+        result
+    }
+
+    fn access_menu_inner(&mut self) -> Result<()> {
+        use super::permissions::Mode;
+        let modes = Mode::ALL;
+        let mut selected = modes
+            .iter()
+            .position(|&m| m == self.permission_mode)
+            .unwrap_or(1);
+        let mut press: Option<(u64, usize)> = None;
+        let mut epoch = 0u64;
+        loop {
+            let (tw, th) = terminal::size()?;
+            let width = usize::from(tw)
+                .saturating_sub(8)
+                .clamp(36, 96)
+                .saturating_sub(4);
+            let show_desc = width >= 46 && th >= 16;
+            let mut lines = Vec::new();
+            let mut row_to_mode = Vec::new();
+            for (index, &mode) in modes.iter().enumerate() {
+                let on = index == selected;
+                let bg = if on { render::CHIP_BG } else { render::SURFACE };
+                let mut row = Line::new();
+                row.push(
+                    if on { " › " } else { "   " },
+                    if on {
+                        Style::brand().with_bg(bg).bold()
+                    } else {
+                        Style::plain().with_bg(bg)
+                    },
+                );
+                row.push(
+                    if mode == self.permission_mode {
+                        "●  "
+                    } else {
+                        "○  "
+                    },
+                    if on {
+                        Style::brand().with_bg(bg)
+                    } else {
+                        Style::dim().with_bg(bg)
+                    },
+                );
+                row.push(
+                    mode.label(),
+                    if on {
+                        Style::brand().with_bg(bg).bold()
+                    } else {
+                        Style::fg(render::FG).with_bg(bg)
+                    },
+                );
+                lines.push(row);
+                row_to_mode.push(index);
+                if show_desc {
+                    let mut desc = Line::of("      ", Style::plain().with_bg(render::SURFACE));
+                    desc.push(
+                        clip(mode.description(), width.saturating_sub(6)),
+                        Style::dim().with_bg(render::SURFACE),
+                    );
+                    lines.push(desc);
+                    row_to_mode.push(index);
+                }
+            }
+            let footer = if show_desc {
+                tr!(
+                    " ↑↓ выбрать · 1–3 быстро · Enter принять · Esc назад ",
+                    " ↑↓ select · 1–3 pick · Enter apply · Esc back "
+                )
+            } else {
+                modes[selected].description()
+            };
+            let panel = self.draw_panel("Access mode", footer, &lines, 0, None)?;
+            let apply_choice = |screen: &mut Self, mode: Mode| -> Result<bool> {
+                if mode != Mode::Full
+                    || screen.review_card_with_default(
+                        mode.label(),
+                        mode.description(),
+                        false,
+                        false,
+                    )?
+                {
+                    screen.permission_mode = mode;
+                    screen.notice(mode.label());
+                    return Ok(true);
+                }
+                Ok(false)
+            };
+            match read_ui_event()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::Up => selected = (selected + modes.len() - 1) % modes.len(),
+                        KeyCode::Down => selected = (selected + 1) % modes.len(),
+                        KeyCode::Home => selected = 0,
+                        KeyCode::End => selected = modes.len() - 1,
+                        KeyCode::Char(c @ '1'..='3') => {
+                            let idx = (c as u8 - b'1') as usize;
+                            if apply_choice(self, modes[idx])? {
+                                return Ok(());
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if apply_choice(self, modes[selected])? {
+                                return Ok(());
+                            }
+                        }
+                        KeyCode::Esc => return Ok(()),
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        selected = (selected + modes.len() - 1) % modes.len();
+                    }
+                    MouseEventKind::ScrollDown => {
+                        selected = (selected + 1) % modes.len();
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        press = panel
+                            .hit(mouse.column, mouse.row)
+                            .and_then(|row| row_to_mode.get(row).copied())
+                            .map(|idx| (epoch, idx));
+                        if let Some((_, idx)) = press {
+                            selected = idx;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => press = None,
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some((e, idx)) = press.take()
+                            && e == epoch
+                            && panel
+                                .hit(mouse.column, mouse.row)
+                                .and_then(|row| row_to_mode.get(row).copied())
+                                == Some(idx)
+                            && apply_choice(self, modes[idx])?
+                        {
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => {
+                    epoch = epoch.wrapping_add(1);
+                    press = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn permissions_menu(&mut self) -> Result<()> {
         if self.recovery {
             self.localized_notice(
@@ -3819,18 +4197,13 @@ impl Screen {
     }
 
     fn edit_permissions(&mut self) -> Result<()> {
-        use super::permissions::Mode;
         let entries = [
             trf!(
                 "Режим диалога · {}",
                 "Conversation · {}",
                 self.dialog_mode.label()
             ),
-            trf!(
-                "Подтверждение действий · {}",
-                "Action approvals · {}",
-                self.permission_mode.label()
-            ),
+            format!("Access mode · {}", self.permission_mode.label()),
         ];
         match self.choose(tr!("Разрешения · F6", "Permissions · F6"), &entries)? {
             Some(0) => {
@@ -3858,31 +4231,7 @@ impl Screen {
                     }
                 }
             }
-            Some(1) => {
-                let modes = Mode::ALL;
-                let choices = modes.map(|mode| {
-                    format!(
-                        "{} {}",
-                        if mode == self.permission_mode {
-                            "●"
-                        } else {
-                            " "
-                        },
-                        mode.label()
-                    )
-                });
-                if let Some(index) =
-                    self.choose(tr!("Подтверждение действий", "Action approvals"), &choices)?
-                {
-                    let mode = modes[index];
-                    if mode != Mode::Full
-                        || self.review_card(mode.label(), mode.description(), false)?
-                    {
-                        self.permission_mode = mode;
-                        self.notice(mode.label());
-                    }
-                }
-            }
+            Some(1) => self.access_menu_inner()?,
             _ => {}
         }
         Ok(())
@@ -3916,6 +4265,8 @@ impl Screen {
             .iter()
             .position(|&item| item == current)
             .unwrap_or_default();
+        let mut press: Option<(u64, usize)> = None;
+        let mut epoch = 0u64;
         loop {
             let rows: Vec<_> = theme::Theme::ALL
                 .iter()
@@ -3935,7 +4286,7 @@ impl Screen {
                     line
                 })
                 .collect();
-            self.draw_panel(
+            let panel = self.draw_panel(
                 tr!("Тема агента", "Agent theme"),
                 tr!(
                     " ↑↓ Выбор · Enter Применить · Esc Назад ",
@@ -3945,14 +4296,45 @@ impl Screen {
                 selected.saturating_sub(1),
                 None,
             )?;
-            if let Event::Key(key) = read_ui_event()? {
-                match key.code {
+            match read_ui_event()? {
+                Event::Key(key) => match key.code {
                     KeyCode::Up => selected = selected.saturating_sub(1),
                     KeyCode::Down => selected = (selected + 1).min(theme::Theme::ALL.len() - 1),
                     KeyCode::Enter => return Ok(Some(theme::Theme::ALL[selected])),
                     KeyCode::Esc => return Ok(None),
                     _ => {}
+                },
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => {
+                        selected = (selected + 1).min(theme::Theme::ALL.len() - 1);
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        press = panel
+                            .hit(mouse.column, mouse.row)
+                            .filter(|&row| row < theme::Theme::ALL.len())
+                            .map(|row| (epoch, row));
+                        if let Some((_, row)) = press {
+                            selected = row;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => press = None,
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some((e, row)) = press.take()
+                            && e == epoch
+                            && panel.hit(mouse.column, mouse.row) == Some(row)
+                            && row < theme::Theme::ALL.len()
+                        {
+                            return Ok(Some(theme::Theme::ALL[row]));
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => {
+                    epoch = epoch.wrapping_add(1);
+                    press = None;
                 }
+                _ => {}
             }
         }
     }
@@ -4022,6 +4404,8 @@ impl Screen {
     ) -> Result<Option<usize>> {
         let mut selected = 0usize;
         let mut scroll = 0usize;
+        let mut press: Option<(u64, usize)> = None;
+        let mut epoch = 0u64;
         loop {
             let width = usize::from(terminal::size()?.0)
                 .saturating_sub(8)
@@ -4033,12 +4417,17 @@ impl Screen {
                 .collect::<Vec<_>>();
             let action_start = lines.len();
             for (index, action) in actions.iter().enumerate() {
+                let bg = if index == selected {
+                    render::CHIP_BG
+                } else {
+                    render::SURFACE
+                };
                 lines.push(Line::of(
-                    format!("{} {action}", if index == selected { "›" } else { " " }),
+                    format!("{} {action}", if index == selected { " ›" } else { "  " }),
                     if index == selected {
-                        Style::brand().bold()
+                        Style::brand().with_bg(bg).bold()
                     } else {
-                        Style::dim()
+                        Style::dim().with_bg(bg)
                     },
                 ));
             }
@@ -4078,20 +4467,40 @@ impl Screen {
                         _ => {}
                     }
                 }
-                Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
-                    scroll = scroll.saturating_sub(3)
-                }
-                Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
-                    scroll = (scroll + 3).min(lines.len().saturating_sub(panel.visible))
-                }
-                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
-                    if let Some(row) = panel.hit(mouse.column, mouse.row)
-                        && let Some(index) = row
-                            .checked_sub(action_start)
-                            .filter(|index| *index < actions.len())
-                    {
-                        return Ok(Some(index));
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
+                    MouseEventKind::ScrollDown => {
+                        scroll = (scroll + 3).min(lines.len().saturating_sub(panel.visible));
                     }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        press = panel
+                            .hit(mouse.column, mouse.row)
+                            .and_then(|row| {
+                                row.checked_sub(action_start)
+                                    .filter(|index| *index < actions.len())
+                            })
+                            .map(|idx| (epoch, idx));
+                        if let Some((_, idx)) = press {
+                            selected = idx;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => press = None,
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some((e, idx)) = press.take()
+                            && e == epoch
+                            && panel
+                                .hit(mouse.column, mouse.row)
+                                .and_then(|row| row.checked_sub(action_start))
+                                == Some(idx)
+                        {
+                            return Ok(Some(idx));
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => {
+                    epoch = epoch.wrapping_add(1);
+                    press = None;
                 }
                 _ => {}
             }
@@ -4120,62 +4529,176 @@ impl Screen {
     }
 
     fn review_card(&mut self, title: &str, text: &str, permissions_shortcut: bool) -> Result<bool> {
+        self.review_card_with_default(title, text, permissions_shortcut, true)
+    }
+
+    /// Scrollable review/confirmation panel with explicit Back & Confirm actions.
+    /// Keeps action buttons visible at the bottom even on short terminals;
+    /// when `default_accept` is `false` (e.g. Full Access), initial focus stays on Back.
+    fn review_card_with_default(
+        &mut self,
+        title: &str,
+        text: &str,
+        permissions_shortcut: bool,
+        default_accept: bool,
+    ) -> Result<bool> {
         if let Some(headless) = &self.headless {
             headless.declined(title);
             return Ok(false);
-        }
-        let (terminal_width, _) = terminal::size()?;
-        let width = (usize::from(terminal_width).saturating_sub(8).clamp(36, 96)).saturating_sub(4);
-        let mut lines = Vec::new();
-        for paragraph in text.lines() {
-            if paragraph.trim().is_empty() {
-                lines.push(Line::new());
-                continue;
-            }
-            let mut line = Line::new();
-            line.push(paragraph, Style::fg(render::FG));
-            lines.extend(render::wrap(&line, width));
         }
         while event::poll(Duration::ZERO)? {
             let _ = event::read()?;
         }
         let mut scroll = 0usize;
+        // 0 = Back/Cancel, 1 = Confirm
+        let mut focus_accept = default_accept;
+        let mut press: Option<(u64, usize)> = None;
+        let mut epoch = 0u64;
         loop {
+            let (terminal_width, terminal_height) = terminal::size()?;
+            let width =
+                (usize::from(terminal_width).saturating_sub(8).clamp(36, 96)).saturating_sub(4);
+            let mut body_lines = Vec::new();
+            for paragraph in text.lines() {
+                if paragraph.trim().is_empty() {
+                    body_lines.push(Line::new());
+                    continue;
+                }
+                let mut line = Line::new();
+                line.push(paragraph, Style::fg(render::FG));
+                body_lines.extend(render::wrap(&line, width));
+            }
+            let max_visible = usize::from(terminal_height).saturating_sub(4).max(3);
+            let body_cap = max_visible.saturating_sub(2).max(1);
+            scroll = scroll.min(body_lines.len().saturating_sub(body_cap));
+            let mut lines: Vec<Line> = body_lines
+                .iter()
+                .skip(scroll)
+                .take(body_cap)
+                .cloned()
+                .collect();
+            let back_row = lines.len();
+            let back_bg = if !focus_accept {
+                render::CHIP_BG
+            } else {
+                render::SURFACE
+            };
+            let mut back_line = Line::of(
+                if !focus_accept { " › " } else { "   " },
+                if !focus_accept {
+                    Style::brand().with_bg(back_bg).bold()
+                } else {
+                    Style::plain().with_bg(back_bg)
+                },
+            );
+            back_line.push(
+                tr!("Назад", "Back"),
+                if !focus_accept {
+                    Style::brand().with_bg(back_bg).bold()
+                } else {
+                    Style::dim().with_bg(back_bg)
+                },
+            );
+            lines.push(back_line);
+
+            let accept_row = lines.len();
+            let acc_bg = if focus_accept {
+                render::CHIP_BG
+            } else {
+                render::SURFACE
+            };
+            let mut accept_line = Line::of(
+                if focus_accept { " › " } else { "   " },
+                if focus_accept {
+                    Style::brand().with_bg(acc_bg).bold()
+                } else {
+                    Style::plain().with_bg(acc_bg)
+                },
+            );
+            accept_line.push(
+                tr!("Подтвердить", "Confirm"),
+                if focus_accept {
+                    Style::brand().with_bg(acc_bg).bold()
+                } else {
+                    Style::fg(render::FG).with_bg(acc_bg)
+                },
+            );
+            lines.push(accept_line);
+
             let panel = self.draw_panel(
                 title,
                 if permissions_shortcut {
                     tr!(
-                        " Enter — подтвердить · Esc — отмена · F6 — разрешения · ↑↓ — прокрутка ",
-                        " Enter confirm · Esc cancel · F6 permissions · ↑↓ scroll "
+                        " Tab/←→ выбор · Enter · Esc отмена · F6 доступ · ↑↓ прокрутка ",
+                        " Tab/←→ switch · Enter · Esc cancel · F6 access · ↑↓ scroll "
                     )
                 } else {
                     tr!(
-                        " Enter — подтвердить · Esc — назад · ↑↓ — прокрутка ",
-                        " Enter confirm · Esc back · ↑↓ scroll "
+                        " Tab/←→ выбор · Enter · Esc назад · ↑↓ прокрутка ",
+                        " Tab/←→ switch · Enter · Esc back · ↑↓ scroll "
                     )
                 },
                 &lines,
-                scroll,
+                0,
                 None,
             )?;
             match read_ui_event()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     let key = normalize_key(key);
                     match key.code {
-                        KeyCode::Enter => return Ok(true),
-                        KeyCode::F(6) if permissions_shortcut => self.permissions_menu()?,
+                        KeyCode::Enter => return Ok(focus_accept),
+                        KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
+                            focus_accept = !focus_accept;
+                        }
+                        KeyCode::F(6) if permissions_shortcut => {
+                            // Changing Access mode never approves this pending operation.
+                            self.access_menu()?;
+                        }
                         KeyCode::Esc | KeyCode::Char('q') => return Ok(false),
                         KeyCode::Up => scroll = scroll.saturating_sub(1),
-                        KeyCode::Down => scroll = scroll.saturating_add(1),
+                        KeyCode::Down => {
+                            scroll = (scroll + 1).min(body_lines.len().saturating_sub(body_cap));
+                        }
                         KeyCode::PageUp => scroll = scroll.saturating_sub(10),
-                        KeyCode::PageDown => scroll = scroll.saturating_add(10),
+                        KeyCode::PageDown => {
+                            scroll = (scroll + 10).min(body_lines.len().saturating_sub(body_cap));
+                        }
                         KeyCode::Home => scroll = 0,
-                        KeyCode::End => scroll = lines.len().saturating_sub(panel.visible),
+                        KeyCode::End => scroll = body_lines.len().saturating_sub(body_cap),
                         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
                             return Ok(false);
                         }
                         _ => {}
                     }
+                }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
+                    MouseEventKind::ScrollDown => {
+                        scroll = (scroll + 3).min(body_lines.len().saturating_sub(body_cap));
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        press = panel
+                            .hit(mouse.column, mouse.row)
+                            .filter(|&row| row == back_row || row == accept_row)
+                            .map(|row| (epoch, row));
+                        if let Some((_, row)) = press {
+                            focus_accept = row == accept_row;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => press = None,
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some((e, row)) = press.take()
+                            && e == epoch
+                            && panel.hit(mouse.column, mouse.row) == Some(row)
+                        {
+                            return Ok(row == accept_row);
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => {
+                    epoch = epoch.wrapping_add(1);
+                    press = None;
                 }
                 _ => {}
             }
@@ -4354,6 +4877,23 @@ impl Screen {
                         _ => {}
                     }
                 }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => {
+                        selected = (selected + 1).min(catalog.skills.len() - 1);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let Some(hit_row) = panel.hit(mouse.column, mouse.row) {
+                            let idx = hit_row / 3;
+                            if idx < catalog.skills.len() {
+                                selected = idx;
+                                preview = Some(idx);
+                                preview_scroll = 0;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -5324,7 +5864,9 @@ mod tests {
             hits: input::HitMap::default(),
             focus: input::Focus::Editor,
             picker: picker::Picker::default(),
-            overview_wanted: false,
+            overview_wanted: true,
+            overview: overview::OverviewData::default(),
+            change_log: crate::native::changes::ChangeLog::default(),
             draft_layout: None,
             caret_pos: (0, 0),
             frame_out: Vec::new(),

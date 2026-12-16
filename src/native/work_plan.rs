@@ -37,6 +37,14 @@ struct Step {
     recheck: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) struct StepSummary {
+    pub title: String,
+    pub done: bool,
+    pub active: bool,
+    pub recheck: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct WorkPlan {
@@ -49,6 +57,22 @@ pub(super) struct WorkPlan {
 impl WorkPlan {
     pub fn is_empty(&self) -> bool {
         self.goal.is_empty()
+    }
+
+    pub fn goal(&self) -> &str {
+        &self.goal
+    }
+
+    pub fn step_summaries(&self) -> Vec<StepSummary> {
+        self.steps
+            .iter()
+            .map(|step| StepSummary {
+                title: step.title.clone(),
+                done: step.status == Status::Completed,
+                active: step.status == Status::InProgress,
+                recheck: step.recheck,
+            })
+            .collect()
     }
 
     pub fn approve(&mut self) {

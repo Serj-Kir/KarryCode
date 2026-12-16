@@ -95,9 +95,9 @@ impl Mode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Ask => tr!("Запрашивать разрешение", "Ask for approval"),
-            Self::Auto => tr!("Подтверждать за меня", "Approve for me"),
-            Self::Full => tr!("Полный доступ", "Full access"),
+            Self::Ask => "Ask",
+            Self::Auto => "Auto",
+            Self::Full => "Full Access",
         }
     }
 }

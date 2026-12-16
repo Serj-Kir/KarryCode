@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -235,6 +235,17 @@ impl Batch {
         Ok(Self { root, files })
     }
 
+    pub fn line_counts(&self) -> Vec<(PathBuf, usize, usize)> {
+        self.files
+            .iter()
+            .map(|file| {
+                let (added, removed) =
+                    diff_line_counts(file.before.as_deref(), file.after.as_deref());
+                (file.path.clone(), added, removed)
+            })
+            .collect()
+    }
+
     pub fn preview(&self) -> String {
         let mut result = String::new();
         for file in &self.files {
@@ -383,6 +394,127 @@ impl Batch {
     }
 }
 
+fn diff_line_counts(before: Option<&str>, after: Option<&str>) -> (usize, usize) {
+    let old = before.unwrap_or("");
+    let new = after.unwrap_or("");
+    if old == new {
+        return (0, 0);
+    }
+    let patch = diffy::create_patch(old, new);
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for hunk in patch.hunks() {
+        for line in hunk.lines() {
+            match line {
+                diffy::Line::Insert(_) => added += 1,
+                diffy::Line::Delete(_) => removed += 1,
+                diffy::Line::Context(_) => {}
+            }
+        }
+    }
+    (added, removed)
+}
+
+#[derive(Clone, Debug)]
+struct TrackedFile {
+    /// First applied baseline (`None` if base is unknown, `Some(None)` if file didn't exist).
+    first_base: Option<Option<String>>,
+    latest: Option<String>,
+}
+
+/// Tracks net applied KarryCode edits per file from first applied baseline to latest version.
+#[derive(Clone, Debug, Default)]
+pub(in crate::native) struct ChangeLog {
+    files: BTreeMap<PathBuf, TrackedFile>,
+}
+
+impl ChangeLog {
+    /// Records an undo batch returned by `Batch::apply()` (where `file.after` was the
+    /// pre-edit content and `file.before` is the newly applied content).
+    pub(in crate::native) fn record_applied(&mut self, undo_batch: &Batch) {
+        for file in &undo_batch.files {
+            let applied_before = file.after.clone();
+            let applied_after = file.before.clone();
+            let entry = self
+                .files
+                .entry(file.path.clone())
+                .or_insert_with(|| TrackedFile {
+                    first_base: Some(applied_before),
+                    latest: None,
+                });
+            entry.latest = applied_after;
+            if entry.first_base.as_ref() == Some(&entry.latest) {
+                self.files.remove(&file.path);
+            }
+        }
+    }
+
+    pub(in crate::native) fn clear(&mut self) {
+        self.files.clear();
+    }
+
+    pub(in crate::native) fn entries(&self) -> Vec<(PathBuf, Option<(usize, usize)>)> {
+        self.files
+            .iter()
+            .map(|(path, tracked)| {
+                let counts = tracked
+                    .first_base
+                    .as_ref()
+                    .map(|base| diff_line_counts(base.as_deref(), tracked.latest.as_deref()));
+                (path.clone(), counts)
+            })
+            .collect()
+    }
+
+    pub(in crate::native) fn preview(&self) -> String {
+        if self.files.is_empty() {
+            return tr!("Изменений пока нет.", "No changes yet.").to_owned();
+        }
+        let mut out = String::new();
+        for (path, tracked) in &self.files {
+            use std::fmt::Write as _;
+            let Some(base) = &tracked.first_base else {
+                let _ = writeln!(out, "~ {}", path.display());
+                continue;
+            };
+            let (plus, minus) = diff_line_counts(base.as_deref(), tracked.latest.as_deref());
+            let _ = writeln!(out, "{}  +{plus}  -{minus}", path.display());
+            let patch = diffy::create_patch(
+                base.as_deref().unwrap_or(""),
+                tracked.latest.as_deref().unwrap_or(""),
+            );
+            let mut shown = 0usize;
+            for hunk in patch.hunks() {
+                for line in hunk.lines() {
+                    if shown >= 40 {
+                        let _ = writeln!(out, "…");
+                        break;
+                    }
+                    match line {
+                        diffy::Line::Insert(text) => {
+                            let _ = write!(out, "+ {text}");
+                            if !text.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            shown += 1;
+                        }
+                        diffy::Line::Delete(text) => {
+                            let _ = write!(out, "- {text}");
+                            if !text.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            shown += 1;
+                        }
+                        diffy::Line::Context(_) => {}
+                    }
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,6 +573,32 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tui12_10_batch_line_counts_and_undo_tracking() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("app.rs"), "line1\nline2\nline3\n")?;
+        let batch = Batch::prepare(
+            root.path(),
+            vec![Change::Edit {
+                path: "app.rs".into(),
+                before: "line2".into(),
+                after: "line2_a\nline2_b".into(),
+            }],
+        )?;
+        assert_eq!(batch.line_counts(), vec![(PathBuf::from("app.rs"), 2, 1)]);
+
+        let undo = batch.apply()?;
+        let mut log = ChangeLog::default();
+        log.record_applied(&undo);
+        assert_eq!(log.entries(), vec![(PathBuf::from("app.rs"), Some((2, 1)))]);
+
+        // Undoing reverts net diff back to original baseline -> entry disappears!
+        let redo = undo.apply()?;
+        log.record_applied(&redo);
+        assert!(log.entries().is_empty());
         Ok(())
     }
 }
