@@ -103,6 +103,12 @@ fn progress_line(message: &Message) -> Option<String> {
                 .iter()
                 .find_map(|key| action[*key].as_str())
                 .or_else(|| action["edit"]["path"].as_str())
+                .or_else(|| {
+                    action["questions"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|q| q["title"].as_str().or_else(|| q["text"].as_str()))
+                })
                 .and_then(|detail| detail.lines().next())
                 .unwrap_or("")
                 .chars()

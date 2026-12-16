@@ -518,6 +518,7 @@ pub struct Screen {
     hits: input::HitMap,
     focus: input::Focus,
     picker: picker::Picker,
+    pending_questions: Option<(super::questions::Questions, bool)>,
     overview_wanted: bool,
     overview: overview::OverviewData,
     change_log: super::changes::ChangeLog,
@@ -632,6 +633,7 @@ impl Screen {
             hits: input::HitMap::default(),
             focus: input::Focus::Editor,
             picker: picker::Picker::default(),
+            pending_questions: None,
             overview_wanted: true,
             overview: overview::OverviewData::default(),
             change_log: crate::native::changes::ChangeLog::default(),
@@ -750,6 +752,7 @@ impl Screen {
         self.selected = 0;
         self.menu_closed = false;
         self.picker.close();
+        self.pending_questions = None;
         self.armed = false;
         self.cache = None;
         self.selection = None;
@@ -2217,6 +2220,25 @@ impl Screen {
                 Style::fg(render::BG).with_bg(render::BRAND).bold(),
             );
         }
+        if let Some((q, true)) = &self.pending_questions {
+            let badge = trf!(
+                " Вопросы {}/{} › ",
+                " Questions {}/{} › ",
+                q.answered_count(),
+                q.len()
+            );
+            let badge_w = badge.width();
+            if top.width() + badge_w + 3 <= usize::from(ed.w) {
+                top.push(frame.line, border_style);
+                let badge_x = ed.x + top.width() as u16;
+                top.push(badge, Style::brand().with_bg(render::CHIP_BG).bold());
+                self.hits.push(
+                    layout::Rect::new(badge_x, ed.y, badge_w as u16, 1),
+                    1050,
+                    input::HitTarget::QuestionsBadge,
+                );
+            }
+        }
         top.push(
             frame
                 .line
@@ -2544,6 +2566,787 @@ impl Screen {
         Ok(())
     }
 
+    fn draw_questions_panel(&mut self, layout: &layout::Layout) -> Result<()> {
+        let Some((q, false)) = self.pending_questions.clone() else {
+            return Ok(());
+        };
+        let ed = layout.editor;
+        if ed.w < 12 || ed.h < 5 {
+            return Ok(());
+        }
+        let border_style = Style::fg(render::LINE);
+        let frame = self
+            .appearance
+            .as_ref()
+            .map_or(super::appearance::Border::default(), |a| a.layout().border)
+            .frame();
+        let inner_w = usize::from(ed.w).saturating_sub(2);
+        let inner_h = usize::from(ed.h).saturating_sub(2);
+        let box_w = usize::from(ed.w);
+
+        // Top border with separate clickable Cancel button (never confused with Esc collapse)
+        let cancel_label = if box_w >= 46 {
+            tr!(" Отменить ", " Cancel ")
+        } else {
+            tr!(" Отм ", " Cancel ")
+        };
+        let cancel_w = cancel_label.width();
+        let mut top = Line::of(frame.tl, border_style);
+        let before_cancel = box_w.saturating_sub(cancel_w + 3);
+        if before_cancel > 1 {
+            top.push(frame.line.repeat(before_cancel - 1), border_style);
+            let cancel_x = ed.x + top.width() as u16;
+            top.push(cancel_label, Style::dim());
+            self.hits.push(
+                layout::Rect::new(cancel_x, ed.y, cancel_w as u16, 1),
+                5099,
+                input::HitTarget::QuestionCancel,
+            );
+            let rem = box_w.saturating_sub(top.width() + 1);
+            if rem > 0 {
+                top.push(frame.line.repeat(rem), border_style);
+            }
+        } else {
+            top.push(frame.line.repeat(inner_w), border_style);
+        }
+        top.push(frame.tr, border_style);
+        put_line(
+            &mut self.frame_out,
+            usize::from(ed.x),
+            usize::from(ed.y),
+            &top,
+            box_w,
+        )?;
+
+        type PanelHit = (u16, u16, u64, input::HitTarget);
+        let mut content_rows: Vec<(Line, Option<PanelHit>)> = Vec::new();
+        let mut extra_hits: Vec<(usize, u16, u16, u64, input::HitTarget)> = Vec::new();
+        let pad_left = 1usize;
+        let usable_w = inner_w.saturating_sub(pad_left + 1).max(4);
+        let total = q.len();
+        let shown_num = if q.is_summary() {
+            q.answered_count()
+        } else {
+            q.tab + 1
+        };
+
+        // Row 0: Counter + Tabs (or compact ‹ Title › on narrow screens) + × collapse
+        let mut header = Line::of(" ", Style::plain());
+        header.push(tr!("Вопросы", "Questions"), Style::fg(render::FG).bold());
+        header.push(format!(" {shown_num}/{total}"), Style::dim());
+        let close_w = 3usize; // " × "
+        let tab_budget = usable_w.saturating_sub(header.width() + close_w + 2);
+        let summary_label = tr!("Итог", "Summary");
+        if box_w >= 61 && tab_budget >= 16 {
+            header.push(" │ ", Style::fg(render::LINE));
+            let per_tab = ((usable_w.saturating_sub(header.width() + close_w + 1)) / (total + 1))
+                .saturating_sub(2)
+                .clamp(4, 16);
+            for k in 0..=total {
+                let is_active = q.tab == k;
+                let base_name = if k < total {
+                    q.items()[k].title.as_str()
+                } else {
+                    summary_label
+                };
+                let prefix = if k < total && q.answer_of(k).is_some() && !is_active {
+                    "✓ "
+                } else {
+                    ""
+                };
+                let label = format!(
+                    " {prefix}{} ",
+                    clip(base_name, per_tab.saturating_sub(prefix.width()).max(2))
+                );
+                let lw = label.width();
+                if header.width() + lw + close_w > inner_w {
+                    break;
+                }
+                let hit_x = ed.x + 1 + header.width() as u16;
+                let style = if is_active {
+                    Style::brand().with_bg(render::CHIP_BG).bold()
+                } else {
+                    Style::dim()
+                };
+                header.push(label, style);
+                extra_hits.push((
+                    0,
+                    hit_x,
+                    lw as u16,
+                    5000 + k as u64,
+                    input::HitTarget::QuestionTab(k),
+                ));
+                if header.width() + 1 + close_w <= inner_w {
+                    header.push(" ", Style::plain());
+                }
+            }
+        } else if tab_budget >= 6 {
+            header.push(" ", Style::plain());
+            let prev_x = ed.x + 1 + header.width() as u16;
+            header.push("‹", Style::brand().bold());
+            extra_hits.push((0, prev_x, 1, 5090, input::HitTarget::QuestionPrev));
+            header.push(" ", Style::plain());
+            let cur_title = if q.is_summary() {
+                summary_label
+            } else {
+                q.items()[q.tab].title.as_str()
+            };
+            let title_budget = inner_w.saturating_sub(header.width() + close_w + 4).max(3);
+            let badge = format!(" {} ", clip(cur_title, title_budget));
+            let badge_w = badge.width();
+            let badge_x = ed.x + 1 + header.width() as u16;
+            header.push(badge, Style::brand().with_bg(render::CHIP_BG).bold());
+            extra_hits.push((
+                0,
+                badge_x,
+                badge_w as u16,
+                5091,
+                input::HitTarget::QuestionNext,
+            ));
+            header.push(" ", Style::plain());
+            let next_x = ed.x + 1 + header.width() as u16;
+            header.push("›", Style::brand().bold());
+            extra_hits.push((0, next_x, 1, 5092, input::HitTarget::QuestionNext));
+        }
+        let close_start = inner_w.saturating_sub(close_w);
+        if header.width() > close_start {
+            header = header.truncate(close_start);
+        }
+        header.pad_to(close_start, Style::plain());
+        let close_x = ed.x + 1 + header.width() as u16;
+        header.push(" × ", Style::dim());
+        extra_hits.push((0, close_x, 3, 5098, input::HitTarget::QuestionCollapse));
+        content_rows.push((header, None));
+
+        let body_budget = inner_h.saturating_sub(1);
+        let compact = body_budget < 8;
+
+        if q.is_summary() {
+            if !compact && body_budget > total + 3 {
+                content_rows.push((Line::new(), None));
+            }
+            let mut sub = Line::of(" ", Style::plain());
+            sub.push(
+                clip(tr!("Проверь ответы", "Review answers"), usable_w),
+                Style::fg(render::FG).bold(),
+            );
+            content_rows.push((sub, None));
+
+            let list_budget = inner_h.saturating_sub(content_rows.len() + 1).max(1);
+            let focus_idx = q.summary_row.min(total.saturating_sub(1));
+            let win_start = focus_idx.saturating_sub(list_budget.saturating_sub(1));
+            for (k, item) in q
+                .items()
+                .iter()
+                .enumerate()
+                .skip(win_start)
+                .take(list_budget)
+            {
+                let selected = q.summary_row == k;
+                let row_bg = selected.then_some(render::CHIP_BG);
+                let title_col_w = (usable_w / 3).clamp(8, 18);
+                let mut row = Line::of(" ", Style::plain());
+                let mark = if selected { "› " } else { "  " };
+                let num_title = format!("{mark}{}. {}", k + 1, item.title);
+                let mut left_part = Line::of(
+                    clip(&num_title, title_col_w),
+                    match row_bg {
+                        Some(bg) => Style::brand().with_bg(bg).bold(),
+                        None => Style::dim(),
+                    },
+                );
+                left_part.pad_to(
+                    title_col_w + 1,
+                    match row_bg {
+                        Some(bg) => Style::plain().with_bg(bg),
+                        None => Style::plain(),
+                    },
+                );
+                row.extend(left_part);
+                let ans_budget = usable_w
+                    .saturating_sub(row.width().saturating_sub(1))
+                    .max(4);
+                match q.answer_of(k) {
+                    Some(ans) => row.push(
+                        clip(ans, ans_budget),
+                        match row_bg {
+                            Some(bg) => Style::fg(render::FG).with_bg(bg),
+                            None => Style::fg(render::FG),
+                        },
+                    ),
+                    None => row.push(
+                        clip(tr!("Выбрать…", "Choose…"), ans_budget),
+                        match row_bg {
+                            Some(bg) => Style::fg(render::DEL).with_bg(bg),
+                            None => Style::fg(render::DEL),
+                        },
+                    ),
+                }
+                if let Some(bg) = row_bg {
+                    row.pad_to(inner_w.saturating_sub(1), Style::plain().with_bg(bg));
+                }
+                content_rows.push((
+                    row,
+                    Some((
+                        ed.x + 1,
+                        inner_w as u16,
+                        5100 + k as u64,
+                        input::HitTarget::QuestionTab(k),
+                    )),
+                ));
+            }
+            while content_rows.len() + 1 < inner_h {
+                content_rows.push((Line::new(), None));
+            }
+            // Bottom action row inside box: Confirm / Go to gap
+            let complete = q.is_complete();
+            let btn_label = if complete {
+                tr!(" Подтвердить ↵ ", " Confirm ↵ ")
+            } else {
+                tr!(" К вопросу ↵ ", " Next gap ↵ ")
+            };
+            let btn_style = if complete && q.summary_row == total {
+                Style::fg(render::BG).with_bg(render::BRAND).bold()
+            } else if complete {
+                Style::brand().with_bg(render::CHIP_BG).bold()
+            } else {
+                Style::fg(render::WARN).with_bg(render::CHIP_BG).bold()
+            };
+            let mut foot_row = Line::of(" ", Style::plain());
+            let btn_x = ed.x + 2;
+            let btn_w = btn_label.width();
+            foot_row.push(btn_label, btn_style);
+            let helper = tr!("  Нажми строку для правки", "  Click a row to edit");
+            if foot_row.width() + helper.width() <= inner_w {
+                foot_row.push(helper, Style::dim());
+            }
+            let row_idx = content_rows.len();
+            extra_hits.push((
+                row_idx,
+                btn_x,
+                btn_w as u16,
+                5199,
+                input::HitTarget::QuestionConfirm,
+            ));
+            content_rows.push((foot_row, None));
+        } else {
+            let q_idx = q.tab;
+            let item = &q.items()[q_idx];
+            let selected = q.selected_row(q_idx);
+            if !compact {
+                content_rows.push((Line::new(), None));
+            }
+            let mut q_line = Line::of(" ", Style::plain());
+            q_line.push(clip(&item.text, usable_w), Style::fg(render::FG).bold());
+            content_rows.push((q_line, None));
+            if !compact && inner_h.saturating_sub(content_rows.len()) > item.options.len() + 2 {
+                content_rows.push((Line::new(), None));
+            }
+
+            let rows_left = inner_h.saturating_sub(content_rows.len()).max(1);
+            let total_opts = item.options.len() + 1;
+            let show_desc = !compact && rows_left >= total_opts * 2;
+            let visible_opts = if show_desc {
+                total_opts
+            } else {
+                rows_left.min(total_opts)
+            };
+            let win_start = selected.saturating_sub(visible_opts.saturating_sub(1));
+            for k in win_start..(win_start + visible_opts).min(total_opts) {
+                let opt = item.options.get(k);
+                let is_sel = k == selected;
+                let row_bg = is_sel.then_some(render::CHIP_BG);
+                let mut line = Line::of(" ", Style::plain());
+                let prefix = format!("{} {}  ", if is_sel { "›" } else { " " }, k + 1);
+                let label_style = match row_bg {
+                    Some(bg) => Style::brand().with_bg(bg).bold(),
+                    None => Style::fg(render::FG),
+                };
+                line.push(&prefix, label_style);
+                let rec_tag = if opt.is_some_and(|o| o.recommended) {
+                    if box_w >= 48 {
+                        tr!("  рекомендую", "  recommended")
+                    } else {
+                        " ★"
+                    }
+                } else {
+                    ""
+                };
+                let body_budget = usable_w
+                    .saturating_sub(prefix.width() + rec_tag.width())
+                    .max(4);
+                if let Some(opt) = opt {
+                    line.push(clip(&opt.label, body_budget), label_style);
+                    if !rec_tag.is_empty() {
+                        line.push(
+                            rec_tag,
+                            match row_bg {
+                                Some(bg) => Style::fg(render::ADD).with_bg(bg),
+                                None => Style::fg(render::ADD),
+                            },
+                        );
+                    }
+                } else {
+                    let custom_lbl = tr!("Свой ответ", "Custom answer");
+                    let draft = q.custom_draft(q_idx);
+                    if is_sel {
+                        line.push(custom_lbl, label_style);
+                        let rem = body_budget.saturating_sub(custom_lbl.width() + 2);
+                        if rem >= 2 {
+                            line.push("  ", Style::plain().with_bg(render::CHIP_BG));
+                            let tail = tail_clip(draft, rem.saturating_sub(1));
+                            line.push(tail, Style::fg(render::INPUT_FG).with_bg(render::CHIP_BG));
+                            line.push("▏", Style::brand().with_bg(render::CHIP_BG).bold());
+                        }
+                    } else if !draft.is_empty() {
+                        let shown = format!("{custom_lbl}: {draft}");
+                        line.push(clip(&shown, body_budget), Style::dim());
+                    } else {
+                        line.push(clip(custom_lbl, body_budget), Style::dim());
+                    }
+                }
+                if let Some(bg) = row_bg {
+                    line.pad_to(inner_w.saturating_sub(1), Style::plain().with_bg(bg));
+                }
+                content_rows.push((
+                    line,
+                    Some((
+                        ed.x + 1,
+                        inner_w as u16,
+                        5200 + k as u64,
+                        input::HitTarget::QuestionOption(k),
+                    )),
+                ));
+                if show_desc
+                    && let Some(opt) = opt
+                    && !opt.description.is_empty()
+                {
+                    let mut d_line = Line::of("      ", Style::plain());
+                    d_line.push(
+                        clip(&opt.description, usable_w.saturating_sub(5)),
+                        Style::dim(),
+                    );
+                    content_rows.push((
+                        d_line,
+                        Some((
+                            ed.x + 1,
+                            inner_w as u16,
+                            5200 + k as u64,
+                            input::HitTarget::QuestionOption(k),
+                        )),
+                    ));
+                }
+            }
+        }
+
+        // Render inner rows inside box borders
+        for offset in 0..inner_h {
+            let y = ed.y + 1 + offset as u16;
+            let mut row_line = Line::of(frame.side, border_style);
+            if let Some((content, hit)) = content_rows.get(offset) {
+                let mut body = content.clone();
+                if body.width() > inner_w {
+                    body = body.truncate(inner_w);
+                }
+                body.pad_to(inner_w, Style::plain());
+                row_line.extend(body);
+                if let Some((hx, hw, hid, target)) = hit {
+                    self.hits
+                        .push(layout::Rect::new(*hx, y, *hw, 1), *hid, target.clone());
+                }
+            } else {
+                row_line.push(" ".repeat(inner_w), Style::plain());
+            }
+            row_line.push(frame.side, border_style);
+            put_line(
+                &mut self.frame_out,
+                usize::from(ed.x),
+                usize::from(y),
+                &row_line,
+                box_w,
+            )?;
+        }
+        for (row_idx, hx, hw, hid, target) in extra_hits {
+            if row_idx < inner_h {
+                let y = ed.y + 1 + row_idx as u16;
+                self.hits.push(layout::Rect::new(hx, y, hw, 1), hid, target);
+            }
+        }
+
+        // Bottom border
+        let bottom_y = ed.bottom().saturating_sub(1);
+        let mut foot = Line::of(frame.bl, border_style);
+        foot.push(frame.line.repeat(inner_w), border_style);
+        foot.push(frame.br, border_style);
+        put_line(
+            &mut self.frame_out,
+            usize::from(ed.x),
+            usize::from(bottom_y),
+            &foot,
+            box_w,
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn ask_questions(
+        &mut self,
+        history: &[Message],
+        model: &str,
+        directory: &Path,
+        questions: super::questions::Questions,
+    ) -> Result<serde_json::Value> {
+        if let Some(headless) = &self.headless {
+            let title = questions
+                .items()
+                .first()
+                .map_or("Questions", |q| q.title.as_str());
+            headless.declined(title);
+            return Ok(questions.cancel());
+        }
+        self.pending_questions = Some((questions, false));
+        loop {
+            self.draw(history, None, model, directory)?;
+            let ev = read_ui_event()?;
+            let collapsed = self.pending_questions.as_ref().is_some_and(|(_, c)| *c);
+            match ev {
+                Event::Resize(_, _) => {
+                    self.hits.invalidate();
+                    self.selection = None;
+                }
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::F(4) => {
+                            self.toggle_overview(model, directory)?;
+                            continue;
+                        }
+                        KeyCode::F(6) => {
+                            self.access_menu()?;
+                            continue;
+                        }
+                        KeyCode::F(2) => {
+                            self.selection = None;
+                            self.toggle_latest_details();
+                            continue;
+                        }
+                        KeyCode::F(3) => {
+                            self.selection = None;
+                            self.toggle_latest_tools();
+                            continue;
+                        }
+                        KeyCode::Char('r' | 'R' | 'к' | 'К')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
+                            self.selection = None;
+                            self.toggle_latest_reasoning();
+                            continue;
+                        }
+                        KeyCode::F(9) => {
+                            if let Some((_, c)) = &mut self.pending_questions {
+                                *c = false;
+                            }
+                            continue;
+                        }
+                        KeyCode::PageUp => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_add(10);
+                            continue;
+                        }
+                        KeyCode::PageDown => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_sub(10);
+                            continue;
+                        }
+                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_add(5);
+                            continue;
+                        }
+                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_sub(5);
+                            continue;
+                        }
+                        _ => {}
+                    }
+
+                    if collapsed {
+                        // Draft editing works freely while collapsed, but input is held without sending!
+                        match key.code {
+                            KeyCode::Esc => {
+                                if self.history_focus.take().is_none() {
+                                    let _ = self.selection.take();
+                                }
+                            }
+                            KeyCode::Enter => {
+                                if self.draft.is_empty() {
+                                    if let Some((_, c)) = &mut self.pending_questions {
+                                        *c = false;
+                                    }
+                                } else {
+                                    self.notice(tr!(
+                                        "Сначала ответь на вопросы (F9). Черновик сохранён.",
+                                        "Answer the questions first (F9). Your draft is saved."
+                                    ));
+                                }
+                            }
+                            _ if newline_key(key) => self.draft.insert("\n"),
+                            #[cfg(windows)]
+                            KeyCode::F(7) => self.paste_clipboard(),
+                            #[cfg(windows)]
+                            KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
+                                self.paste_clipboard();
+                            }
+                            KeyCode::Left => self.draft.left(),
+                            KeyCode::Right => self.draft.right(),
+                            KeyCode::Home => self.draft.home(),
+                            KeyCode::End => self.draft.end(),
+                            KeyCode::Backspace => self.draft.backspace(),
+                            KeyCode::Delete => self.draft.delete(),
+                            KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
+                                self.draft.home();
+                            }
+                            KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
+                                self.draft.end();
+                            }
+                            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                                self.draft.kill_to_start();
+                            }
+                            KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
+                                self.draft.kill_to_end();
+                            }
+                            KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
+                                self.draft.kill_word();
+                            }
+                            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                                let _ = self.copy_selection();
+                            }
+                            KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
+                                let mut buf = [0u8; 4];
+                                self.draft.insert(ch.encode_utf8(&mut buf));
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // Expanded Questions / Summary panel key handling
+                    let Some((q, c)) = &mut self.pending_questions else {
+                        break;
+                    };
+                    match key.code {
+                        KeyCode::Esc => {
+                            *c = true;
+                        }
+                        KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => {
+                            let cancelled = q.cancel();
+                            self.pending_questions = None;
+                            return Ok(cancelled);
+                        }
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            if !self.copy_selection()
+                                && let Some((_, col)) = &mut self.pending_questions
+                            {
+                                *col = true;
+                            }
+                        }
+                        KeyCode::Tab => {
+                            q.step_tab(1);
+                        }
+                        KeyCode::BackTab => {
+                            q.step_tab(-1);
+                        }
+                        _ if q.is_summary() => {
+                            let total = q.len();
+                            match key.code {
+                                KeyCode::Up => {
+                                    q.summary_row = (q.summary_row + total) % (total + 1);
+                                }
+                                KeyCode::Down => {
+                                    q.summary_row = (q.summary_row + 1) % (total + 1);
+                                }
+                                KeyCode::Left => q.step_tab(-1),
+                                KeyCode::Right => q.step_tab(1),
+                                KeyCode::Char(d @ '1'..='9') if text_key(key) => {
+                                    let idx = usize::from(d as u8 - b'1');
+                                    if idx < total {
+                                        q.edit_from_summary(idx);
+                                    }
+                                }
+                                KeyCode::Enter => {
+                                    if q.summary_row < total {
+                                        let idx = q.summary_row;
+                                        q.edit_from_summary(idx);
+                                    } else if let Ok(payload) = q.confirm() {
+                                        self.pending_questions = None;
+                                        self.notice.clear();
+                                        return Ok(payload);
+                                    } else if let Some(gap) = q.first_unanswered() {
+                                        q.switch_tab(gap);
+                                        self.notice(tr!(
+                                            "Ответь на все вопросы перед подтверждением.",
+                                            "Answer all questions before confirming."
+                                        ));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {
+                            let q_idx = q.tab;
+                            let rows = q.row_count(q_idx);
+                            let sel = q.selected_row(q_idx);
+                            let custom_idx = q.custom_index(q_idx);
+                            match key.code {
+                                KeyCode::Up => {
+                                    q.set_selected_row(q_idx, (sel + rows - 1) % rows);
+                                }
+                                KeyCode::Down => {
+                                    q.set_selected_row(q_idx, (sel + 1) % rows);
+                                }
+                                KeyCode::Left if sel != custom_idx => q.step_tab(-1),
+                                KeyCode::Right if sel != custom_idx => q.step_tab(1),
+                                KeyCode::Backspace if sel == custom_idx => {
+                                    q.pop_custom_char(q_idx);
+                                }
+                                KeyCode::Char('u')
+                                    if sel == custom_idx
+                                        && key.modifiers == KeyModifiers::CONTROL =>
+                                {
+                                    q.clear_custom_draft(q_idx);
+                                }
+                                KeyCode::Char(d @ '1'..='9')
+                                    if sel != custom_idx && text_key(key) =>
+                                {
+                                    let opt = usize::from(d as u8 - b'1');
+                                    if opt < custom_idx {
+                                        q.choose_row(q_idx, opt);
+                                        self.notice.clear();
+                                    } else if opt == custom_idx {
+                                        q.set_selected_row(q_idx, custom_idx);
+                                    }
+                                }
+                                KeyCode::Char(ch)
+                                    if sel == custom_idx && text_key(key) && !ch.is_control() =>
+                                {
+                                    q.push_custom_char(q_idx, ch);
+                                }
+                                KeyCode::Enter => {
+                                    if q.choose_row(q_idx, sel) {
+                                        self.notice.clear();
+                                    } else {
+                                        self.notice(tr!(
+                                            "Введи непустой ответ.",
+                                            "Enter a non-empty answer."
+                                        ));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Event::Paste(text) => {
+                    if collapsed {
+                        self.paste_prompt(&text);
+                    } else if let Some((q, false)) = &mut self.pending_questions
+                        && !q.is_summary()
+                    {
+                        let q_idx = q.tab;
+                        if q.selected_row(q_idx) == q.custom_index(q_idx) {
+                            for ch in text.chars() {
+                                if !ch.is_control() {
+                                    q.push_custom_char(q_idx, ch);
+                                }
+                            }
+                        }
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    if let Some(target) = self.chat_mouse(mouse, 0) {
+                        match target {
+                            input::HitTarget::QuestionsBadge => {
+                                if let Some((_, c)) = &mut self.pending_questions {
+                                    *c = false;
+                                }
+                            }
+                            input::HitTarget::QuestionCollapse => {
+                                if let Some((_, c)) = &mut self.pending_questions {
+                                    *c = true;
+                                }
+                            }
+                            input::HitTarget::QuestionCancel => {
+                                if let Some((q, _)) = self.pending_questions.take() {
+                                    return Ok(q.cancel());
+                                }
+                            }
+                            input::HitTarget::QuestionPrev => {
+                                if let Some((q, false)) = &mut self.pending_questions {
+                                    q.step_tab(-1);
+                                }
+                            }
+                            input::HitTarget::QuestionNext => {
+                                if let Some((q, false)) = &mut self.pending_questions {
+                                    q.step_tab(1);
+                                }
+                            }
+                            input::HitTarget::QuestionTab(k) => {
+                                if let Some((q, false)) = &mut self.pending_questions {
+                                    if q.is_summary() && k < q.len() {
+                                        q.edit_from_summary(k);
+                                    } else {
+                                        q.switch_tab(k);
+                                    }
+                                }
+                            }
+                            input::HitTarget::QuestionOption(opt) => {
+                                if let Some((q, false)) = &mut self.pending_questions
+                                    && !q.is_summary()
+                                {
+                                    let q_idx = q.tab;
+                                    let custom_idx = q.custom_index(q_idx);
+                                    if opt == custom_idx {
+                                        if q.selected_row(q_idx) == custom_idx
+                                            && !q.custom_draft(q_idx).trim().is_empty()
+                                        {
+                                            q.choose_row(q_idx, opt);
+                                            self.notice.clear();
+                                        } else {
+                                            q.set_selected_row(q_idx, custom_idx);
+                                        }
+                                    } else {
+                                        q.choose_row(q_idx, opt);
+                                        self.notice.clear();
+                                    }
+                                }
+                            }
+                            input::HitTarget::QuestionConfirm => {
+                                if let Some((q, false)) = &mut self.pending_questions {
+                                    if let Ok(payload) = q.confirm() {
+                                        self.pending_questions = None;
+                                        self.notice.clear();
+                                        return Ok(payload);
+                                    } else if let Some(gap) = q.first_unanswered() {
+                                        q.switch_tab(gap);
+                                        self.notice(tr!(
+                                            "Ответь на все вопросы перед подтверждением.",
+                                            "Answer all questions before confirming."
+                                        ));
+                                    }
+                                }
+                            }
+                            other => {
+                                let _ = self.handle_hit(other, directory, model)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(serde_json::json!({"cancelled": true}))
+    }
+
     fn draw(
         &mut self,
         history: &[Message],
@@ -2589,39 +3392,55 @@ impl Screen {
             return Ok(());
         }
 
-        let picker_entries = if self.picker.open {
+        let questions_expanded = self
+            .pending_questions
+            .as_ref()
+            .is_some_and(|(_, collapsed)| !*collapsed);
+        let picker_entries = if self.picker.open && !questions_expanded {
             self.picker.matches(self.picker_scope(streaming))
         } else {
             Vec::new()
         };
-        let menu = if self.picker.open {
+        let menu = if self.picker.open || questions_expanded {
             Vec::new()
         } else {
             self.menu(directory)
         };
-        let choices = if self.picker.open {
+        let choices = if questions_expanded {
+            0
+        } else if self.picker.open {
             self.picker.sync(terminal_height, picker_entries.len())
         } else if menu.is_empty() {
             0
         } else {
             picker::height(terminal_height, menu.len())
         };
-        let approx = layout::compute(
-            terminal_width,
-            terminal_height,
-            self.overview_wanted,
-            1,
-            choices,
-        );
-        let content_w = usize::from(approx.text.w).saturating_sub(6).max(4);
-        let wrapped_lines = self.draft.wrapped_line_count(content_w);
-        let frame = layout::compute(
-            terminal_width,
-            terminal_height,
-            self.overview_wanted,
-            wrapped_lines,
-            choices,
-        );
+        let frame = if let Some((q, false)) = &self.pending_questions {
+            let wanted_h = wanted_questions_height(q, terminal_height);
+            layout::compute_panel_box(
+                terminal_width,
+                terminal_height,
+                self.overview_wanted,
+                wanted_h,
+            )
+        } else {
+            let approx = layout::compute(
+                terminal_width,
+                terminal_height,
+                self.overview_wanted,
+                1,
+                choices,
+            );
+            let content_w = usize::from(approx.text.w).saturating_sub(6).max(4);
+            let wrapped_lines = self.draft.wrapped_line_count(content_w);
+            layout::compute(
+                terminal_width,
+                terminal_height,
+                self.overview_wanted,
+                wrapped_lines,
+                choices,
+            )
+        };
         let frame_changed = self.layout != frame;
         self.layout = frame;
         self.hits.begin_frame(frame_changed);
@@ -2893,8 +3712,12 @@ impl Screen {
             put_line(&mut self.frame_out, hist_x, y, &line, hist_w)?;
         }
 
-        // Composer frame + inline draft + settings row
-        self.draw_draft(&frame)?;
+        // Composer frame (or inline Questions / Summary panel when active & expanded)
+        if questions_expanded {
+            self.draw_questions_panel(&frame)?;
+        } else {
+            self.draw_draft(&frame)?;
+        }
 
         // Right overview rail on wide screens (>= 100 cols)
         if let Some(rail) = frame.rail {
@@ -3060,7 +3883,42 @@ impl Screen {
             let hint_w = usize::from(frame.hints.w);
             let mut hints = Line::new();
             hints.push(" ", Style::plain());
-            if self.picker.open {
+            if let Some((q, false)) = &self.pending_questions {
+                let help = if q.is_summary() {
+                    if hint_w >= 54 {
+                        tr!(
+                            "↑↓ строка   Enter править/подтвердить   Esc свернуть",
+                            "↑↓ row   Enter edit/confirm   Esc minimize"
+                        )
+                    } else {
+                        tr!("↑↓  Enter  Esc", "↑↓  Enter  Esc")
+                    }
+                } else if q.selected_row(q.tab) == q.custom_index(q.tab) {
+                    if hint_w >= 54 {
+                        tr!(
+                            "Введи ответ и Enter   Tab вкладка   Esc свернуть",
+                            "Type answer + Enter   Tab next   Esc minimize"
+                        )
+                    } else {
+                        tr!("Введи + Enter   Esc", "Type + Enter   Esc")
+                    }
+                } else if hint_w >= 62 {
+                    tr!(
+                        "↑↓ выбрать   1–9 ответить   Tab вкладка   Esc свернуть",
+                        "↑↓ pick   1–9 answer   Tab next   Esc minimize"
+                    )
+                } else {
+                    tr!("↑↓ выбор  Tab  Esc", "↑↓ pick  Tab  Esc")
+                };
+                hints.push(clip(help, hint_w.saturating_sub(2)), Style::dim());
+                put_line(
+                    &mut self.frame_out,
+                    usize::from(frame.hints.x),
+                    usize::from(frame.hints.y),
+                    &hints,
+                    hint_w,
+                )?;
+            } else if self.picker.open {
                 let help = if hint_w >= 44 {
                     tr!(
                         "↑↓ выбор   Enter открыть   Esc назад",
@@ -3159,12 +4017,16 @@ impl Screen {
             }
         }
 
-        queue!(
-            self.frame_out,
-            MoveTo(self.caret_pos.0, self.caret_pos.1),
-            Show,
-            EndSynchronizedUpdate
-        )?;
+        if questions_expanded {
+            queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
+        } else {
+            queue!(
+                self.frame_out,
+                MoveTo(self.caret_pos.0, self.caret_pos.1),
+                Show,
+                EndSynchronizedUpdate
+            )?;
+        }
         let mut stdout = io::stdout().lock();
         stdout.write_all(&self.frame_out)?;
         stdout.flush()?;
@@ -5926,6 +6788,36 @@ fn clip(text: &str, width: usize) -> String {
     out
 }
 
+fn tail_clip(text: &str, width: usize) -> String {
+    let mut chars: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for ch in text.chars().rev() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > width {
+            break;
+        }
+        chars.push(ch);
+        used += w;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn wanted_questions_height(q: &super::questions::Questions, terminal_height: u16) -> u16 {
+    let body = if q.is_summary() {
+        q.len() + 5
+    } else {
+        let item = &q.items()[q.tab];
+        let has_desc = item.options.iter().any(|o| !o.description.is_empty());
+        let opt_rows = if has_desc && terminal_height >= 22 {
+            (item.options.len() + 1) * 2
+        } else {
+            item.options.len() + 1
+        };
+        opt_rows + 5
+    };
+    (body as u16 + 2).clamp(7, 15)
+}
+
 fn history_hit_id(target: &input::HitTarget) -> u64 {
     match target {
         input::HitTarget::DetailsToggle(k) => 0x10_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
@@ -6041,6 +6933,13 @@ fn help_lines(entries: &[super::catalog::Entry]) -> Vec<Line> {
         tr!(
             "открыть режимы доступа (Ask / Auto / Full Access)",
             "open Access mode (Ask / Auto / Full Access)"
+        ),
+    ));
+    lines.push(row(
+        "F9",
+        tr!(
+            "вернуть свёрнутую панель вопросов",
+            "reopen a minimized questions panel"
         ),
     ));
     lines.push(row("Alt+M", tr!("выбрать модель", "choose model")));
@@ -6212,6 +7111,7 @@ mod tests {
             hits: input::HitMap::default(),
             focus: input::Focus::Editor,
             picker: picker::Picker::default(),
+            pending_questions: None,
             overview_wanted: true,
             overview: overview::OverviewData::default(),
             change_log: crate::native::changes::ChangeLog::default(),
@@ -6531,5 +7431,47 @@ mod tests {
         let screen = Screen::headless("check".into());
         assert!(screen.is_headless());
         assert!(!TERMINAL_ACTIVE.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn tui12_14_headless_declines_questions_and_narrow_panel_draws() -> Result<()> {
+        let q = crate::native::questions::Questions::parse(&serde_json::json!({"questions":[
+            {
+                "title": "Очень длинный заголовок вопроса для узкого терминала 40x14",
+                "text": "Выбери сборку для локального прогона",
+                "options": [
+                    {"label": "Релиз", "description": "Быстро работает", "recommended": true},
+                    {"label": "Отладка", "description": "Быстрее собирается"}
+                ]
+            },
+            {
+                "title": "Платформа",
+                "text": "Какая ОС?",
+                "options": [{"label": "Windows"}, {"label": "Linux"}]
+            }
+        ]}))?;
+        let mut headless = Screen::headless("task".into());
+        let resp = headless.ask_questions(&[], "m", Path::new("."), q.clone())?;
+        assert_eq!(resp, serde_json::json!({"cancelled": true}));
+
+        // Exercise draw_questions_panel on both 40x14 and 120x30 (question tab + summary tab)
+        let mut screen = test_screen();
+        let mut q_summary = q.clone();
+        q_summary.switch_tab(q_summary.len());
+        for (cols, rows, state) in [
+            (40u16, 14u16, q.clone()),
+            (120u16, 30u16, q),
+            (40u16, 14u16, q_summary.clone()),
+            (120u16, 30u16, q_summary),
+        ] {
+            let wanted = wanted_questions_height(&state, rows);
+            let layout = layout::compute_panel_box(cols, rows, true, wanted);
+            screen.pending_questions = Some((state, false));
+            screen.frame_out.clear();
+            screen.hits.begin_frame(true);
+            screen.draw_questions_panel(&layout)?;
+            assert!(!screen.frame_out.is_empty());
+        }
+        Ok(())
     }
 }

@@ -286,36 +286,50 @@ impl Agent<'_> {
                     result
                 }
                 "ask_user" => {
-                    let options: Vec<String> = action["options"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .take(5)
-                        .map(|value| value.chars().take(180).collect())
-                        .collect();
-                    let question = field(&action, "text");
-                    let question = if question.trim().is_empty() {
-                        tr!("Вопрос агента", "Agent question")
+                    if questions::Questions::has_group(&action) {
+                        questions::Questions::parse(&action).and_then(|group| {
+                            let answer = self.screen.ask_questions(
+                                &self.history,
+                                label,
+                                directory,
+                                group,
+                            )?;
+                            Ok(answer.to_string())
+                        })
                     } else {
-                        question
-                    };
-                    let selected_option = if options.is_empty() {
-                        Some(0)
-                    } else {
-                        let mut menu = options.clone();
-                        menu.push(tr!("Свой ответ", "Custom answer").into());
-                        self.screen.choose(question, &menu)?
-                    };
-                    match selected_option {
-                        Some(option_index) if option_index < options.len() => {
-                            Ok(options[option_index].clone())
+                        let options: Vec<String> = action["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .take(5)
+                            .map(|value| value.chars().take(180).collect())
+                            .collect();
+                        let question = field(&action, "text");
+                        let question = if question.trim().is_empty() {
+                            tr!("Вопрос агента", "Agent question")
+                        } else {
+                            question
+                        };
+                        let selected_option = if options.is_empty() {
+                            Some(0)
+                        } else {
+                            let mut menu = options.clone();
+                            menu.push(tr!("Свой ответ", "Custom answer").into());
+                            self.screen.choose(question, &menu)?
+                        };
+                        match selected_option {
+                            Some(option_index) if option_index < options.len() => {
+                                Ok(options[option_index].clone())
+                            }
+                            Some(_) => Ok(self
+                                .screen
+                                .ask_text(question, false)?
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "User canceled the question".into())),
+                            None => Ok("User canceled the question".into()),
                         }
-                        Some(_) => Ok(self
-                            .screen
-                            .ask_text(question, false)?
-                            .unwrap_or_else(|| "User canceled the question".into())),
-                        None => Ok("User canceled the question".into()),
                     }
                 }
                 "create_file" | "apply_changes" if !self.diagnose => {

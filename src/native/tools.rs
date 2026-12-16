@@ -88,7 +88,11 @@ pub(super) fn actions(mode: RequestMode) -> Vec<&'static str> {
         return permissions::WORKER_ACTIONS.to_vec();
     }
     if planning {
-        return permissions::PLAN_ACTIONS.to_vec();
+        let mut actions = permissions::PLAN_ACTIONS.to_vec();
+        if headless {
+            actions.retain(|name| *name != "ask_user");
+        }
+        return actions;
     }
     let mut actions = vec![
         "read",
@@ -293,10 +297,37 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             object(json!({"name":text,"path":text}), &["name"]),
         ),
         "ask_user" => (
-            "Ask the user a question, optionally with answer options.",
+            "Ask the user either one question (text + optional string options) OR a grouped questionnaire (questions array). Do not mix both formats.",
             object(
-                json!({"text":text,"options":{"type":"array","items":text,"maxItems":5}}),
-                &["text"],
+                json!({
+                    "text": text,
+                    "options": {"type": "array", "items": text, "maxItems": 5},
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 12,
+                        "items": object(
+                            json!({
+                                "title": text,
+                                "text": text,
+                                "options": {
+                                    "type": "array",
+                                    "maxItems": 8,
+                                    "items": object(
+                                        json!({
+                                            "label": text,
+                                            "description": text,
+                                            "recommended": {"type": "boolean"}
+                                        }),
+                                        &["label"],
+                                    )
+                                }
+                            }),
+                            &["title", "text"],
+                        )
+                    }
+                }),
+                &[],
             ),
         ),
         "web_search" => (
@@ -666,5 +697,38 @@ mod tests {
         assert!(decode("read", "[1]").is_none());
         assert!(decode("read", r#"{"path":"#).is_none());
         assert!(known("run") && known(LEGACY_TOOL) && !known("teleport"));
+    }
+
+    #[test]
+    fn tui12_14_ask_user_schema_and_headless_omission() {
+        let (_, schema) = definition("ask_user", RequestMode::default());
+        let q_props = &schema["properties"]["questions"]["items"]["properties"];
+        assert!(q_props.get("title").is_some());
+        assert!(q_props.get("text").is_some());
+        let opt_props = &q_props["options"]["items"]["properties"];
+        assert!(opt_props.get("label").is_some());
+        assert!(opt_props.get("description").is_some());
+        assert!(opt_props.get("recommended").is_some());
+
+        // Legacy fields preserved
+        assert!(schema["properties"].get("text").is_some());
+        assert!(schema["properties"].get("options").is_some());
+
+        // Never offered in -p headless mode (normal or planning)
+        assert!(
+            !names(RequestMode {
+                headless: true,
+                ..Default::default()
+            })
+            .contains(&"ask_user")
+        );
+        assert!(
+            !names(RequestMode {
+                headless: true,
+                planning: true,
+                ..Default::default()
+            })
+            .contains(&"ask_user")
+        );
     }
 }

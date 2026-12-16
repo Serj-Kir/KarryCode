@@ -38,6 +38,7 @@ mod project;
 mod project_tools;
 mod prompts;
 mod provider;
+mod questions;
 mod sandbox;
 mod settings;
 mod skills;

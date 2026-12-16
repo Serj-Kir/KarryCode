@@ -156,6 +156,43 @@ pub(in crate::native) fn compute(
     }
 }
 
+/// Computes layout when an inline bottom panel (e.g., grouped Questions / Summary)
+/// replaces the composer box while keeping top tabs, history, hints, and wide rail aligned.
+pub(in crate::native) fn compute_panel_box(
+    cols: u16,
+    rows: u16,
+    overview: bool,
+    wanted_h: u16,
+) -> Layout {
+    let base = compute(cols, rows, overview, 1, 0);
+    let body_h = rows.saturating_sub(base.hints.h);
+    let tabs_h = base.tabs.h;
+    let avail_h = body_h.saturating_sub(tabs_h);
+    let min_history = if avail_h >= 14 { 3 } else { 1 };
+    let max_panel_h = avail_h.saturating_sub(min_history).max(5);
+    let panel_h = wanted_h.clamp(5, max_panel_h).min(avail_h.max(1));
+    let panel_y = body_h.saturating_sub(panel_h);
+    let editor = Rect::new(base.editor.x, panel_y, base.editor.w, panel_h);
+    let inner = Rect::new(
+        editor.x.saturating_add(1),
+        editor.y.saturating_add(1),
+        editor.w.saturating_sub(2),
+        editor.h.saturating_sub(2),
+    );
+    let hist_h = editor.y.saturating_sub(tabs_h);
+    let history = Rect::new(base.history.x, tabs_h, base.history.w, hist_h);
+    Layout {
+        history,
+        editor,
+        text: inner,
+        divider_row: editor.bottom().saturating_sub(1),
+        settings: Rect::default(),
+        caret_row: inner.y,
+        picker: None,
+        ..base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,5 +238,20 @@ mod tests {
         assert_eq!(compute(120, 30, false, 1, 0).editor.xywh(), (1, 22, 118, 7));
         assert!(compute(99, 24, true, 1, 0).rail.is_none());
         assert!(compute(100, 24, true, 1, 0).rail.is_some());
+    }
+
+    #[test]
+    fn tui12_14_questions_panel_fits_40x14_and_120x30() {
+        for (cols, rows, overview) in [(40, 14, true), (80, 24, false), (120, 30, true)] {
+            let l = compute_panel_box(cols, rows, overview, 12);
+            assert!(l.editor.right() < cols);
+            assert!(l.editor.bottom() <= l.hints.y);
+            assert!(l.tabs.bottom() <= l.history.y);
+            assert!(l.history.bottom() <= l.editor.y);
+            assert!(l.editor.h >= 5);
+            if let Some(rail) = l.rail {
+                assert!(l.editor.right() <= rail.x);
+            }
+        }
     }
 }
