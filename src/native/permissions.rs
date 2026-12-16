@@ -26,38 +26,7 @@ pub(super) fn plan_allows_action(action: &Value) -> bool {
 
 pub(super) fn plan_allows_command(command: &str) -> bool {
     !command.starts_with('/')
-        || matches!(
-            command,
-            "/plan"
-                | "/plan cancel"
-                | "/code"
-                | "/help"
-                | "/header"
-                | "/theme"
-                | "/agents"
-                | "/tools"
-                | "/tasks"
-                | "/config"
-                | "/setting"
-                | "/cd"
-                | "/status"
-                | "/continue"
-                | "/quit"
-                | "/exit"
-                | "/model"
-                | "/model default"
-                | "/models"
-                | "/provider"
-                | "/providers"
-                | "/reasoning"
-                | "/new"
-                | "/sessions"
-                | "/temporary"
-                | "/clear"
-                | "/compact"
-        )
-        || command.starts_with("/reasoning ")
-        || command.starts_with("/cd ")
+        || super::catalog::route(command, super::catalog::Scope::plan()).is_some()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

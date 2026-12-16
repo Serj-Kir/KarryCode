@@ -15,6 +15,7 @@ mod actions;
 mod agent;
 mod appearance;
 mod browser;
+mod catalog;
 mod changes;
 mod commands;
 mod compact;

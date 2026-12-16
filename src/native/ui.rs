@@ -6,12 +6,12 @@
 //! interaction: history, `/` menu, F2 tool details, scrollback and the
 //! suspend/resume handshake used while a reviewed edit or a task runs.
 
+#[cfg(test)]
+mod legacy_tests;
 mod models;
 mod render;
 mod selection;
 pub(super) mod theme;
-#[cfg(test)]
-mod legacy_tests;
 
 use super::{Message, permissions::DialogMode};
 use anyhow::Result;
@@ -47,175 +47,38 @@ const INPUT_LIMIT: usize = 64 * 1024;
 const PASTE_LIMIT: usize = 192 * 1024;
 
 /// Commands offered by the slash menu. Descriptions are localized.
-fn commands() -> [(&'static str, &'static str); 35] {
-    [
-        ("/theme", tr!("Оформление агента", "Agent appearance")),
-        (
-            "/agents",
-            tr!("Встроенные саб-агенты", "Built-in subagents"),
-        ),
-        (
-            "/continue",
-            tr!(
-                "Продолжить прерванный запрос",
-                "Resume an interrupted request"
-            ),
-        ),
-        (
-            "/header",
-            tr!("Скрыть или показать шапку", "Toggle the header"),
-        ),
-        ("/project", tr!("Создать проект", "Create project")),
-        ("/browser", tr!("Скрытый браузер", "Hidden browser")),
-        ("/cd", tr!("Сменить папку проекта", "Change project folder")),
-        ("/setting", tr!("Настройки агента", "Agent settings")),
-        ("/tools", tr!("Доступные инструменты", "Available tools")),
-        ("/tasks", tr!("План и ход работы", "Plan and task progress")),
-        ("/config", tr!("Конфиги моделей", "Model configuration")),
-        ("/creator", tr!("Создавать расширения", "Author extensions")),
-        (
-            "/extensions",
-            tr!("Управлять расширениями", "Manage extensions"),
-        ),
-        ("/panels", tr!("Пользовательские панели", "Custom panels")),
-        ("/search", tr!("Поиск в интернете", "Search the web")),
-        (
-            "/permissions",
-            tr!(
-                "Режим диалога и разрешения",
-                "Conversation mode and permissions"
-            ),
-        ),
-        (
-            "/provider",
-            tr!("Подключения к провайдерам", "Provider connections"),
-        ),
-        (
-            "/model",
-            tr!(
-                "Модели: добавить, изменить, подключить",
-                "Models: add, edit, connect"
-            ),
-        ),
-        (
-            "/skills",
-            tr!(
-                "Скиллы: список и инструкции",
-                "Skills: list and instructions"
-            ),
-        ),
-        (
-            "/mcp",
-            tr!(
-                "MCP-серверы: статус, инструменты, импорт",
-                "MCP servers: status, tools, import"
-            ),
-        ),
-        (
-            "/plan",
-            tr!(
-                "Подготовить план без правок",
-                "Prepare a plan without editing"
-            ),
-        ),
-        (
-            "/diagnose",
-            tr!(
-                "Чтение проекта и поиск причины",
-                "Read the project and investigate"
-            ),
-        ),
-        (
-            "/code",
-            tr!(
-                "Правки и команды после подтверждения",
-                "Reviewed edits and approved commands"
-            ),
-        ),
-        (
-            "/sessions",
-            tr!(
-                "Сохранённые диалоги этого проекта",
-                "Saved conversations for this project"
-            ),
-        ),
-        (
-            "/new",
-            tr!(
-                "Начать новый сохраняемый диалог",
-                "Start a new saved conversation"
-            ),
-        ),
-        (
-            "/temporary",
-            tr!(
-                "Диалог без сохранения истории",
-                "Chat without saving history"
-            ),
-        ),
-        (
-            "/clear",
-            tr!("Удалить текущую историю", "Delete the current history"),
-        ),
-        (
-            "/compact",
-            tr!(
-                "Сжать старую часть диалога в сводку",
-                "Summarize older messages to free context"
-            ),
-        ),
-        (
-            "/undo",
-            tr!("Отменить последнюю правку", "Revert the last applied edit"),
-        ),
-        (
-            "/status",
-            tr!(
-                "Модель, токены, скорость, время сеанса",
-                "Model, tokens, speed, session time"
-            ),
-        ),
-        (
-            "/reasoning",
-            tr!("Уровень рассуждений модели", "Model reasoning level"),
-        ),
-        (
-            "/init",
-            tr!(
-                "Создать AGENTS.md по структуре проекта",
-                "Create AGENTS.md from the project layout"
-            ),
-        ),
-        ("/help", tr!("Команды и клавиши", "Commands and keys")),
-        ("/quit", tr!("Вернуться в меню", "Return to the launcher")),
-        ("/exit", tr!("Выйти в главное меню", "Exit to the launcher")),
-    ]
+#[cfg(test)]
+fn commands() -> Vec<(&'static str, &'static str)> {
+    super::catalog::find("", super::catalog::Scope::normal())
+        .into_iter()
+        .map(|entry| (entry.key, entry.hint))
+        .collect()
 }
 
 #[cfg(test)]
 pub(super) fn resolves(name: &str) -> bool {
-    let trimmed = name.trim();
-    if !trimmed.starts_with('/') || trimmed.starts_with("/__") {
-        return false;
-    }
-    let head = trimmed.split_whitespace().next().unwrap_or("");
-    let normalized = head.to_ascii_lowercase();
-    commands().iter().any(|(cmd, _)| *cmd == normalized)
-        || matches!(
-            normalized.as_str(),
-            "/providers" | "/models" | "/web" | "/settings"
-        )
+    super::catalog::parse(name).is_some()
 }
 
 /// Slash menu contents for the current buffer.
+#[cfg(test)]
 fn menu_items(text: &str, closed: bool, navigating: bool) -> Vec<(&'static str, &'static str)> {
-    let typed = text.split_whitespace().last().unwrap_or("").to_lowercase();
+    menu_items_in_scope(text, closed, navigating, super::catalog::Scope::normal())
+}
+
+fn menu_items_in_scope(
+    text: &str,
+    closed: bool,
+    navigating: bool,
+    scope: super::catalog::Scope,
+) -> Vec<(&'static str, &'static str)> {
+    let typed = text.split_whitespace().last().unwrap_or("");
     if closed || navigating || !typed.starts_with('/') || text.ends_with(char::is_whitespace) {
         return Vec::new();
     }
-    commands()
+    super::catalog::find(typed, scope)
         .into_iter()
-        .filter(|(name, _)| name.starts_with(&typed))
+        .map(|entry| (entry.key, entry.hint))
         .collect()
 }
 
@@ -878,16 +741,24 @@ impl Screen {
     }
 
     pub fn help(&mut self) -> Result<()> {
+        let scope = super::catalog::Scope::for_screen(
+            self.recovery,
+            self.planning,
+            super::catalog::Source::Help,
+        );
+        let entries = super::catalog::find("", scope);
         let lines = if self.recovery {
-            commands()
+            entries
                 .into_iter()
-                .filter(|(name, _)| super::agent::recovery_allows(name))
-                .map(|(name, description)| {
-                    Line::of(format!("{name:<12} {description}"), Style::fg(render::FG))
+                .map(|entry| {
+                    Line::of(
+                        format!("{:<12} {}", entry.key, entry.hint),
+                        Style::fg(render::FG),
+                    )
                 })
                 .collect()
         } else {
-            help_lines()
+            help_lines(&entries)
         };
         self.overlay(tr!("Команды и клавиши", "Commands and keys"), lines)
     }
@@ -905,7 +776,7 @@ impl Screen {
         self.diagnose = diagnose;
         if std::mem::take(&mut self.submit_queued) {
             let line = std::mem::take(&mut self.queued);
-            if line == "/status" {
+            if super::catalog::parse(&line).is_some_and(|(key, _)| key == "/status") {
                 self.status_panel(model, directory)?;
             } else {
                 return Ok(Some(line));
@@ -946,7 +817,9 @@ impl Screen {
                                     .replace_tail(token.chars().count(), &format!("{name} "));
                                 self.menu_closed = true;
                             } else if let Some(command) = self.complete(name) {
-                                if command == "/status" {
+                                if super::catalog::parse(&command)
+                                    .is_some_and(|(key, _)| key == "/status")
+                                {
                                     self.status_panel(model, directory)?;
                                 } else {
                                     return Ok(Some(command));
@@ -965,7 +838,8 @@ impl Screen {
                             if line.trim().is_empty() && self.pastes.is_empty() {
                                 continue;
                             }
-                            if line == "/status" {
+                            if super::catalog::parse(&line).is_some_and(|(key, _)| key == "/status")
+                            {
                                 let _ = self.submit(&line);
                                 self.status_panel(model, directory)?;
                                 continue;
@@ -1376,9 +1250,13 @@ impl Screen {
         if self.editor.buffer.contains(&'\n') {
             return Vec::new();
         }
-        menu_items(&prefix, false, false)
+        let scope = super::catalog::Scope::for_screen(
+            self.recovery,
+            self.planning,
+            super::catalog::Source::Input,
+        );
+        menu_items_in_scope(&prefix, false, false, scope)
             .into_iter()
-            .filter(|(name, _)| !self.recovery || super::agent::recovery_allows(name))
             .map(|(name, description)| (name.to_owned(), description))
             .collect()
     }
@@ -2009,7 +1887,7 @@ impl Screen {
         line
     }
 
-    fn status_panel(&mut self, model: &str, directory: &Path) -> Result<()> {
+    pub(super) fn status_panel(&mut self, model: &str, directory: &Path) -> Result<()> {
         let show_limit = |limit| {
             if limit == 0 {
                 "—".into()
@@ -3868,7 +3746,7 @@ fn summary_lines(content: &str, width: usize, details: bool) -> Vec<Line> {
     lines
 }
 
-fn help_lines() -> Vec<Line> {
+fn help_lines(entries: &[super::catalog::Entry]) -> Vec<Line> {
     let mut lines = Vec::new();
     let heading = |text: &str| Line::of(text, Style::brand().bold());
     let row = |name: &str, description: &str| {
@@ -3881,8 +3759,8 @@ fn help_lines() -> Vec<Line> {
         "Подключение и работа",
         "Connection and workflow"
     )));
-    for (name, description) in commands() {
-        lines.push(row(name, description));
+    for entry in entries {
+        lines.push(row(entry.key, entry.hint));
     }
     lines.push(Line::new());
     lines.push(heading(tr!("Файлы и клавиши", "Files and keys")));

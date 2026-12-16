@@ -372,7 +372,9 @@ impl<'a> Agent<'a> {
             else {
                 break;
             };
-            if !self.recovery && (input.trim() == "/panels" || input.starts_with("/panels ")) {
+            if !self.recovery
+                && let Some(("/panels", requested)) = catalog::parse(&input)
+            {
                 if self.planning {
                     self.screen.notice(tr!(
                         "Панели недоступны в /plan.",
@@ -383,7 +385,7 @@ impl<'a> Agent<'a> {
                 match appearance::panel(
                     &mut self.screen,
                     &self.packs,
-                    input.strip_prefix("/panels").unwrap_or("").trim(),
+                    requested,
                     &self.plan,
                     self.last_check.as_deref(),
                 ) {
@@ -439,14 +441,24 @@ impl<'a> Agent<'a> {
             } else {
                 input.trim_end()
             };
-            if self.recovery && !recovery_allows(command) {
+            let is_desktop_stop = {
+                #[cfg(windows)]
+                {
+                    command == desktop::STOP_COMMAND
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if !is_desktop_stop && self.recovery && !recovery_allows(command) {
                 self.screen.notice(tr!(
                     "Команда выключена в безопасном запуске.",
                     "Command disabled in recovery mode."
                 ));
                 continue;
             }
-            if self.planning && !permissions::plan_allows_command(command) {
+            if !is_desktop_stop && self.planning && !permissions::plan_allows_command(command) {
                 self.screen.notice(tr!(
                     "Команда недоступна в /plan.",
                     "Command unavailable in /plan."
@@ -493,7 +505,7 @@ impl<'a> Agent<'a> {
                     continue;
                 }
             };
-            let continuing = command == "/continue";
+            let continuing = catalog::parse(command).is_some_and(|(key, _)| key == "/continue");
             let route = (
                 turn_provider.connection.id,
                 turn_provider.connection.protocol,
@@ -661,11 +673,7 @@ impl<'a> Agent<'a> {
 }
 
 pub(super) fn recovery_allows(command: &str) -> bool {
-    !command.starts_with('/')
-        || matches!(
-            command,
-            "/help" | "/status" | "/clear" | "/continue" | "/exit" | "/quit"
-        )
+    !command.starts_with('/') || catalog::route(command, catalog::Scope::recovery()).is_some()
 }
 
 fn load_start_state(work: &Path, recovery: bool) -> Result<(State, Option<anyhow::Error>)> {

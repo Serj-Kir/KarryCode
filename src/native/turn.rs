@@ -136,6 +136,15 @@ impl Agent<'_> {
                         canceled.store(true, Ordering::Relaxed);
                         break;
                     }
+                    #[cfg(windows)]
+                    ui::StreamControl::Command(command) if command == desktop::STOP_COMMAND => {
+                        self.desktop = None;
+                        self.desktop_access.stop();
+                        self.screen.desktop_active(false);
+                        self.images.clear();
+                        self.screen
+                            .notice(tr!("Управление остановлено.", "Window control stopped."));
+                    }
                     ui::StreamControl::Command(command)
                         if self.recovery && !recovery_allows(&command) =>
                     {
@@ -152,16 +161,23 @@ impl Agent<'_> {
                             "Command unavailable in /plan."
                         ));
                     }
-                    ui::StreamControl::Command(command) => match command.as_str() {
-                        "/permissions" => self.screen.permissions_menu()?,
-                        "/help" => self.screen.help()?,
-                        "/model" | "/models" | "/provider" | "/providers" => {
+                    ui::StreamControl::Command(command) => match catalog::route(
+                        &command,
+                        catalog::Scope::for_screen(
+                            self.recovery,
+                            self.planning,
+                            catalog::Source::Streaming,
+                        ),
+                    ) {
+                        Some(("/permissions", "")) => self.screen.permissions_menu()?,
+                        Some(("/help", "")) => self.screen.help()?,
+                        Some((key @ ("/model" | "/provider"), "")) => {
                             let old_choice = self.choice.clone();
                             if edit_agent_settings(
                                 &mut self.screen,
                                 &mut self.state,
                                 &mut self.history,
-                                &command,
+                                key,
                                 &mut self.model_files,
                                 &mut self.choice,
                             )? || old_choice != self.choice
@@ -173,7 +189,7 @@ impl Agent<'_> {
                                 ));
                             }
                         }
-                        "/reasoning" => {
+                        Some(("/reasoning", "")) => {
                             if let Some(level) = choose_reasoning(
                                 &mut self.screen,
                                 &self.state,
@@ -188,10 +204,8 @@ impl Agent<'_> {
                                 );
                             }
                         }
-                        value if value.starts_with("/reasoning ") => {
-                            if let Some(level) =
-                                Reasoning::parse(value.trim_start_matches("/reasoning ").trim())
-                            {
+                        Some(("/reasoning", value)) => {
+                            if let Some(level) = Reasoning::parse(value) {
                                 settings_changed |= live_reasoning(
                                     &mut self.screen,
                                     &mut self.state,
@@ -206,16 +220,7 @@ impl Agent<'_> {
                                 ));
                             }
                         }
-                        #[cfg(windows)]
-                        desktop::STOP_COMMAND => {
-                            self.desktop = None;
-                            self.desktop_access.stop();
-                            self.screen.desktop_active(false);
-                            self.images.clear();
-                            self.screen
-                                .notice(tr!("Управление остановлено.", "Window control stopped."));
-                        }
-                        "/search" | "/web" => {
+                        Some(("/search", "")) => {
                             if search_menu(
                                 &mut self.screen,
                                 &mut self.state.web,
@@ -225,16 +230,16 @@ impl Agent<'_> {
                                 self.profile.save()?;
                             }
                         }
-                        command if command.starts_with("/search ") => {
+                        Some(("/search", query)) => {
                             show_web_search(
                                 &mut self.screen,
                                 &self.state.web,
                                 &mut self.history,
-                                command.trim_start_matches("/search ").trim(),
+                                query,
                             )?;
                         }
-                        other => {
-                            self.screen.stage_input(other.into());
+                        _ => {
+                            self.screen.stage_input(command);
                             self.screen.notice(tr!(
                                 "Команда откроется после ответа.",
                                 "The command will open after the reply."

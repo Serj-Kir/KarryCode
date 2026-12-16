@@ -351,7 +351,12 @@ impl Widget {
                 command: Some(command),
                 tool: None,
                 arguments: None,
-            } => label(name, 60) && COMMANDS.contains(&command.as_str()),
+            } => {
+                label(name, 60)
+                    && COMMANDS.contains(&command.as_str())
+                    && super::catalog::route(command, super::catalog::Scope::panel(COMMANDS))
+                        .is_some()
+            }
             Self::Button {
                 label: name,
                 command: None,

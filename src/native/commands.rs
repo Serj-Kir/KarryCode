@@ -19,8 +19,35 @@ impl Agent<'_> {
         let directory = directory_copy.as_path();
         let preferences = self.preferences();
         let mut implementation = None;
-        match command {
-            "/setting" => {
+        #[cfg(windows)]
+        if command == desktop::STOP_COMMAND {
+            self.desktop = None;
+            self.desktop_access.stop();
+            self.images.clear();
+            self.screen.desktop_active(false);
+            self.screen
+                .notice(tr!("Управление остановлено.", "Window control stopped."));
+            return Ok(Flow::Next);
+        }
+        if command.starts_with("/skill ") {
+            return Ok(Flow::Turn(None));
+        }
+        let (cmd_key, cmd_arg) = if command.starts_with('/') {
+            match catalog::parse(command) {
+                Some(parsed) => parsed,
+                None => {
+                    self.screen.notice(tr!(
+                        "Неизвестная команда. /help — справка.",
+                        "Unknown command. /help lists commands."
+                    ));
+                    return Ok(Flow::Next);
+                }
+            }
+        } else {
+            ("", "")
+        };
+        match (cmd_key, cmd_arg) {
+            ("/setting", _) => {
                 #[cfg(windows)]
                 let paused = self.desktop_access.paused();
                 #[cfg(not(windows))]
@@ -61,7 +88,7 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/tasks" => {
+            ("/tasks", _) => {
                 self.history.push(Message {
                     role: "event".into(),
                     content: self.plan.render(),
@@ -69,7 +96,7 @@ impl Agent<'_> {
                 });
                 return Ok(Flow::Next);
             }
-            "/creator" => {
+            ("/creator", _) => {
                 if self.diagnose || self.screen.dialog_mode() == DialogMode::Chat {
                     self.screen.notice(tr!(
                         "Для Creator выбери режим агента и /code.",
@@ -89,7 +116,7 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/extensions" => {
+            ("/extensions", _) => {
                 match extensions::menu(
                     &mut self.screen,
                     self.root,
@@ -125,7 +152,7 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/config" => {
+            ("/config", _) => {
                 let revision =
                     model_config::accept_project(&mut self.screen, &mut self.state, directory);
                 match revision {
@@ -172,8 +199,7 @@ impl Agent<'_> {
                 )?;
                 return Ok(Flow::Next);
             }
-            command if command == "/cd" || command.starts_with("/cd ") => {
-                let target = command.strip_prefix("/cd").unwrap_or_default().trim();
+            ("/cd", target) => {
                 let selected = if target.is_empty() {
                     self.screen
                         .pick_directory(directory, self.root, &self.profile.recent)
@@ -260,14 +286,14 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/agents" => {
+            ("/agents", _) => {
                 self.screen.report(tr!("Встроенные саб-агенты", "Built-in subagents"), tr!(
                     "Исследователь — изучает назначенную тему и указывает файлы и строки.\nРевьюер — независимо ищет дефекты в выбранной области.\n\nПо команде delegate можно запустить группу задач параллельно в пределах лимита из /setting после подтверждения. Доступ только на чтение к выбранному проекту; результаты отправляются активному провайдеру. Без shell, MCP, записи и вложенных агентов.",
                     "Researcher — investigates the assigned question and cites files and lines.\nReviewer — independently looks for defects in the assigned scope.\n\nThe delegate tool can run a group of tasks in parallel up to the limit in /setting after confirmation. Workers get read-only access to the selected project; findings are sent to the active provider. No shell, MCP, writes, or nested agents."
                 ))?;
                 return Ok(Flow::Next);
             }
-            "/theme" => {
+            ("/theme", _) => {
                 match settings::appearance_menu(
                     &mut self.screen,
                     &mut self.state.settings,
@@ -286,11 +312,11 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/header" => {
+            ("/header", _) => {
                 self.screen.toggle_header();
                 return Ok(Flow::Next);
             }
-            "/plan" | "/plan cancel" if self.planning => {
+            ("/plan", _) if self.planning => {
                 self.proposed_plan = None;
                 self.plan.cancel_draft();
                 self.planning = false;
@@ -306,7 +332,12 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/plan" => {
+            ("/plan", arg) if arg.eq_ignore_ascii_case("cancel") => {
+                self.screen
+                    .notice(tr!("Нет активного плана.", "No active plan."));
+                return Ok(Flow::Next);
+            }
+            ("/plan", _) => {
                 self.proposed_plan = None;
                 self.resume_turn = false;
                 self.images.clear();
@@ -316,7 +347,7 @@ impl Agent<'_> {
                 self.screen.notice("");
                 return Ok(Flow::Next);
             }
-            "/model default" => {
+            ("/model", arg) if arg.eq_ignore_ascii_case("default") => {
                 self.choice = None;
                 self.wire.clear();
                 self.images.clear();
@@ -331,8 +362,8 @@ impl Agent<'_> {
                 ));
                 return Ok(Flow::Next);
             }
-            "/quit" | "/exit" => return Ok(Flow::Quit),
-            "/undo" => {
+            ("/exit", _) => return Ok(Flow::Quit),
+            ("/undo", _) => {
                 if self.diagnose {
                     self.screen.notice(tr!(
                         "Переключись в /code для отмены правок.",
@@ -355,18 +386,18 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/help" => {
+            ("/help", _) => {
                 self.screen.help()?;
                 return Ok(Flow::Next);
             }
-            "/model" | "/models" | "/provider" | "/providers" => {
+            ("/model" | "/provider", _) => {
                 let before = self.state.active_provider(DialogMode::Agent);
                 let old_choice = self.choice.clone();
                 let changed = edit_agent_settings(
                     &mut self.screen,
                     &mut self.state,
                     &mut self.history,
-                    command,
+                    cmd_key,
                     &mut self.model_files,
                     &mut self.choice,
                 )?;
@@ -380,14 +411,14 @@ impl Agent<'_> {
                     }
                     save(self.profile.work.path(), &self.state)?;
                     self.profile.save()?;
-                    if matches!(command, "/model" | "/models") {
+                    if cmd_key == "/model" {
                         self.screen
                             .notice(tr!("Список моделей сохранён.", "Models saved."));
                     }
                 }
                 return Ok(Flow::Next);
             }
-            "/skills" => {
+            ("/skills", _) => {
                 self.skills = skills::discover(directory, self.root);
                 self.registry.skills(&mut self.skills);
                 let options = [
@@ -418,7 +449,7 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/mcp" => {
+            ("/mcp", _) => {
                 loop {
                     let statuses = self.hub.statuses().to_vec();
                     let tools = self.hub.tools();
@@ -457,7 +488,7 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/reasoning" => {
+            ("/reasoning", "") => {
                 if let Some(level) =
                     choose_reasoning(&mut self.screen, &self.state, self.choice.as_ref())?
                 {
@@ -481,8 +512,7 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            command if command.starts_with("/reasoning ") => {
-                let value = command.trim_start_matches("/reasoning ").trim();
+            ("/reasoning", value) => {
                 match Reasoning::parse(value) {
                     Some(level) => {
                         match change_reasoning(
@@ -510,7 +540,7 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/init" => {
+            ("/init", _) => {
                 match init_document(directory) {
                     Ok(Some((path, content))) => {
                         if self
@@ -535,11 +565,11 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/diagnose" => {
+            ("/diagnose", _) => {
                 self.diagnose = true;
                 return Ok(Flow::Next);
             }
-            "/code" => {
+            ("/code", _) => {
                 if self.planning {
                     let Some(proposal) = self.proposed_plan.as_deref() else {
                         self.screen.notice(tr!(
@@ -587,7 +617,7 @@ impl Agent<'_> {
                     return Ok(Flow::Next);
                 }
             }
-            "/new" => {
+            ("/new", _) => {
                 let (project, portable) = project_location(&self.bundle, directory);
                 self.state.sessions.push(Session {
                     project,
@@ -621,7 +651,7 @@ impl Agent<'_> {
                 self.profile.save()?;
                 return Ok(Flow::Next);
             }
-            "/sessions" => {
+            ("/sessions", _) => {
                 let (project, portable) = project_location(&self.bundle, directory);
                 let candidates: Vec<_> = self
                     .state
@@ -681,7 +711,7 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/temporary" => {
+            ("/temporary", _) => {
                 self.temporary = true;
                 self.history.clear();
                 self.wire.clear();
@@ -706,7 +736,7 @@ impl Agent<'_> {
                 ));
                 return Ok(Flow::Next);
             }
-            "/clear" => {
+            ("/clear", _) => {
                 self.history.clear();
                 self.wire.clear();
                 self.images.clear();
@@ -733,7 +763,7 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/compact" => {
+            ("/compact", _) => {
                 let Ok(Some(provider)) = self.project_models.resolve(
                     &self.state,
                     directory,
@@ -775,11 +805,11 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/permissions" => {
+            ("/permissions", _) => {
                 self.screen.permissions_menu()?;
                 return Ok(Flow::Next);
             }
-            "/tools" => {
+            ("/tools", _) => {
                 if self.screen.dialog_mode() == DialogMode::Chat {
                     self.screen.report(tr!("Инструменты", "Tools"), tr!(
                         "В режиме «Только чат» инструменты модели выключены. Режим меняется в /permissions.",
@@ -847,17 +877,7 @@ impl Agent<'_> {
                 self.screen.report(tr!("Инструменты", "Tools"), &details)?;
                 return Ok(Flow::Next);
             }
-            #[cfg(windows)]
-            desktop::STOP_COMMAND => {
-                self.desktop = None;
-                self.desktop_access.stop();
-                self.images.clear();
-                self.screen.desktop_active(false);
-                self.screen
-                    .notice(tr!("Управление остановлено.", "Window control stopped."));
-                return Ok(Flow::Next);
-            }
-            "/browser" => {
+            ("/browser", _) => {
                 let options = [
                     tr!("Запустить скрытый браузер", "Start hidden browser").into(),
                     tr!("Отключить браузер", "Disable browser").into(),
@@ -886,23 +906,18 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/web" | "/search" => {
+            ("/search", "") => {
                 if search_menu(&mut self.screen, &mut self.state.web, &mut self.history)? {
                     save(self.profile.work.path(), &self.state)?;
                     self.profile.save()?;
                 }
                 return Ok(Flow::Next);
             }
-            text if text.starts_with("/search ") => {
-                show_web_search(
-                    &mut self.screen,
-                    &self.state.web,
-                    &mut self.history,
-                    text.trim_start_matches("/search ").trim(),
-                )?;
+            ("/search", query) => {
+                show_web_search(&mut self.screen, &self.state.web, &mut self.history, query)?;
                 return Ok(Flow::Next);
             }
-            "/project" => {
+            ("/project", _) => {
                 let choices = vec![
                     "Web".into(),
                     "Python".into(),
@@ -943,21 +958,24 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            "/continue" if self.resume_turn => {}
-            "/continue" => {
+            ("/continue", _) if self.resume_turn => {}
+            ("/continue", _) => {
                 self.screen
                     .notice(tr!("Нет запроса для продолжения.", "No request to resume."));
                 return Ok(Flow::Next);
             }
-            command if command.starts_with("/skill ") => {}
-            command if command.starts_with('/') => {
+            ("/status", _) => {
+                self.screen.status_panel(label, directory)?;
+                return Ok(Flow::Next);
+            }
+            ("", _) => {}
+            _ => {
                 self.screen.notice(tr!(
                     "Неизвестная команда. /help — справка.",
                     "Unknown command. /help lists commands."
                 ));
                 return Ok(Flow::Next);
             }
-            _ => {}
         }
 
         Ok(Flow::Turn(implementation))
