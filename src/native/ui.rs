@@ -1455,6 +1455,27 @@ impl Screen {
 
     #[cfg(windows)]
     fn paste_clipboard(&mut self) {
+        match selection::paste_image() {
+            Ok(Some((label, decoded))) => {
+                self.draft.insert_part(Part::Image(super::draft::ImagePart {
+                    label,
+                    path: None,
+                    decoded: Some(decoded),
+                }));
+                self.selection = None;
+                self.selected = 0;
+                self.menu_closed = false;
+                self.armed = false;
+                self.nav = None;
+                self.notice.clear();
+                return;
+            }
+            Err(error) => {
+                self.notice(&error.to_string());
+                return;
+            }
+            Ok(None) => {}
+        }
         match selection::paste() {
             Ok(Some(text)) => {
                 self.paste_prompt(&text);
@@ -1465,11 +1486,24 @@ impl Screen {
                 self.nav = None;
             }
             Ok(None) => self.notice(tr!(
-                "В буфере обмена нет текста.",
-                "There is no text on the clipboard."
+                "В буфере обмена нет текста или изображения.",
+                "There is no text or image on the clipboard."
             )),
             Err(error) => self.notice(&error.to_string()),
         }
+    }
+
+    pub(super) fn vision_unsupported_menu(&mut self, labels: &[String]) -> Result<Option<usize>> {
+        let joined = labels.join(", ");
+        let options = [
+            tr!("Выбрать другую модель", "Choose another model").into(),
+            trf!("Убрать изображения ({joined})", "Remove images ({joined})"),
+            tr!("Вернуться к черновику", "Back to draft").into(),
+        ];
+        self.choose(
+            tr!("Модель принимает только текст", "Model accepts text only"),
+            &options,
+        )
     }
 
     pub(super) fn begin_turn(&mut self, started: Instant) {
@@ -1690,7 +1724,18 @@ impl Screen {
                             self.menu_closed = true;
                         }
                         Ok(super::files::Kind::Image) => {
-                            self.draft.replace_tail_part(remove, Part::File(clean));
+                            let label = Path::new(&clean)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| clean.clone());
+                            self.draft.replace_tail_part(
+                                remove,
+                                Part::Image(super::draft::ImagePart {
+                                    label,
+                                    path: Some(clean),
+                                    decoded: None,
+                                }),
+                            );
                             self.menu_closed = true;
                         }
                         Err(error) => {

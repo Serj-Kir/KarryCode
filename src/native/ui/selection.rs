@@ -338,6 +338,62 @@ pub(super) fn copy(text: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
+pub(super) fn paste_image() -> Result<Option<(String, super::super::media::DecodedImage)>> {
+    use windows_sys::Win32::System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW},
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+        Ole::CF_DIB,
+    };
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Ok(None);
+        }
+        let result = (|| {
+            let png_fmt = RegisterClipboardFormatW(windows_sys::w!("PNG"));
+            if png_fmt != 0 {
+                let memory = GetClipboardData(png_fmt);
+                if !memory.is_null() {
+                    let size = GlobalSize(memory);
+                    ensure!(
+                        size <= super::super::media::MAX_INPUT_BYTES,
+                        tr!(
+                            "Изображение в буфере обмена превышает 8 МиБ.",
+                            "Clipboard image exceeds 8 MiB."
+                        )
+                    );
+                    let src = GlobalLock(memory).cast::<u8>();
+                    ensure!(!src.is_null(), "Clipboard memory is unavailable");
+                    let bytes = std::slice::from_raw_parts(src, size).to_vec();
+                    GlobalUnlock(memory);
+                    let decoded = super::super::media::decode_detailed(&bytes)?;
+                    return Ok(Some(("clipboard.png".to_owned(), decoded)));
+                }
+            }
+            let memory = GetClipboardData(u32::from(CF_DIB));
+            if !memory.is_null() {
+                let size = GlobalSize(memory);
+                ensure!(
+                    size <= super::super::media::MAX_INPUT_BYTES * 4,
+                    tr!(
+                        "Изображение в буфере обмена превышает допустимый размер.",
+                        "Clipboard image exceeds the size limit."
+                    )
+                );
+                let src = GlobalLock(memory).cast::<u8>();
+                ensure!(!src.is_null(), "Clipboard memory is unavailable");
+                let bytes = std::slice::from_raw_parts(src, size).to_vec();
+                GlobalUnlock(memory);
+                let decoded = super::super::media::decode_dib(&bytes)?;
+                return Ok(Some(("clipboard.png".to_owned(), decoded)));
+            }
+            Ok(None)
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn paste() -> Result<Option<String>> {
     use windows_sys::Win32::System::{
         DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},

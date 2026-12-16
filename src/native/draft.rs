@@ -1,4 +1,4 @@
-use super::files;
+use super::{files, media, models::Protocol, provider::Visual};
 use anyhow::{Result, ensure};
 use serde_json::json;
 use std::path::Path;
@@ -9,13 +9,11 @@ pub(in crate::native) const MESSAGE_LIMIT: usize = 512 * 1024;
 const PASTE_BYTES: usize = 2048;
 const PASTE_LINES: usize = 8;
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::native) struct ImagePart {
     pub label: String,
     pub path: Option<String>,
-    pub mime: Option<String>,
-    pub data: Option<String>,
+    pub decoded: Option<media::DecodedImage>,
 }
 
 #[allow(dead_code)]
@@ -321,6 +319,11 @@ impl Draft {
         }
         self.normalize();
         true
+    }
+
+    pub(in crate::native) fn remove_images(&mut self) {
+        self.parts.retain(|part| !matches!(part, Part::Image(_)));
+        self.normalize();
     }
 
     pub(in crate::native) fn clear(&mut self) {
@@ -716,19 +719,60 @@ impl InlineLayout {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::native) enum PreparedPart {
     Text(String),
-    Image(ImagePart),
+    Image {
+        label: String,
+        visual: Visual,
+        input_bytes: usize,
+    },
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::native) struct Prepared {
     pub content: String,
     pub display: Option<String>,
     pub parts: Vec<PreparedPart>,
+}
+
+impl Prepared {
+    pub(in crate::native) fn has_images(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| matches!(part, PreparedPart::Image { .. }))
+    }
+
+    pub(in crate::native) fn image_labels(&self) -> Vec<String> {
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                PreparedPart::Image { label, .. } => Some(label.clone()),
+                PreparedPart::Text(_) => None,
+            })
+            .collect()
+    }
+
+    pub(in crate::native) fn validate_images_for(&self, protocol: Protocol) -> Result<()> {
+        let limit = media::provider_byte_limit(protocol);
+        for part in &self.parts {
+            if let PreparedPart::Image {
+                label, input_bytes, ..
+            } = part
+            {
+                ensure!(
+                    *input_bytes <= limit,
+                    trf!(
+                        "Изображение «{label}» ({}) превышает лимит провайдера ({}).",
+                        "Image '{label}' ({}) exceeds the provider limit ({}).",
+                        human_bytes(*input_bytes as u64),
+                        human_bytes(limit as u64)
+                    )
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Exact serialized UTF-8 byte length of a JSON string's payload (after escaping quotes, backslashes, newlines, etc.).
@@ -741,6 +785,8 @@ pub(in crate::native) fn prepare(root: &Path, draft: &Draft, tools: bool) -> Res
     let mut display = String::new();
     let mut parts: Vec<PreparedPart> = Vec::new();
     let mut has_compact_display = false;
+    let mut total_image_bytes = 0usize;
+    let mut total_image_pixels = 0u64;
 
     let push_text = |output: &mut String, parts: &mut Vec<PreparedPart>, chunk: &str| {
         if chunk.is_empty() {
@@ -799,10 +845,34 @@ pub(in crate::native) fn prepare(root: &Path, draft: &Draft, tools: bool) -> Res
                     }
                     has_compact_display = true;
                 }
-                files::Kind::Image => anyhow::bail!(tr!(
-                    "Изображение нельзя отправить как текстовый файл.",
-                    "Images cannot be attached as text files."
-                )),
+                files::Kind::Image => {
+                    let bytes = files::read_image_bytes(root, path)?;
+                    let decoded = media::decode_detailed(&bytes)?;
+                    total_image_bytes = total_image_bytes.saturating_add(decoded.input_bytes);
+                    total_image_pixels = total_image_pixels.saturating_add(decoded.pixels());
+                    ensure!(
+                        total_image_bytes <= media::MAX_INPUT_BYTES,
+                        tr!(
+                            "Суммарный размер изображений превышает 8 МиБ.",
+                            "Combined image size exceeds 8 MiB."
+                        )
+                    );
+                    ensure!(
+                        total_image_pixels <= media::MAX_TOTAL_PIXELS,
+                        tr!(
+                            "Суммарное разрешение изображений превышает 16 млн пикселей.",
+                            "Combined image resolution exceeds 16M pixels."
+                        )
+                    );
+                    output.push_str(&format!("[{path}]"));
+                    parts.push(PreparedPart::Image {
+                        label: path.clone(),
+                        visual: decoded.visual,
+                        input_bytes: decoded.input_bytes,
+                    });
+                    display.push_str(&format!("[{path}]"));
+                    has_compact_display = true;
+                }
             },
             Part::Reference { path, .. } => match files::inspect(root, path)? {
                 files::Kind::Directory => anyhow::bail!(tr!(
@@ -835,7 +905,39 @@ pub(in crate::native) fn prepare(root: &Path, draft: &Draft, tools: bool) -> Res
                 }
             },
             Part::Image(image) => {
-                parts.push(PreparedPart::Image(image.clone()));
+                let decoded = if let Some(ready) = &image.decoded {
+                    ready.clone()
+                } else if let Some(path) = &image.path {
+                    let bytes = files::read_image_bytes(root, path)?;
+                    media::decode_detailed(&bytes)?
+                } else {
+                    anyhow::bail!(tr!(
+                        "Байты изображения не найдены в памяти. Приложи файл повторно.",
+                        "Image bytes are not in memory. Please re-attach the image."
+                    ));
+                };
+                total_image_bytes = total_image_bytes.saturating_add(decoded.input_bytes);
+                total_image_pixels = total_image_pixels.saturating_add(decoded.pixels());
+                ensure!(
+                    total_image_bytes <= media::MAX_INPUT_BYTES,
+                    tr!(
+                        "Суммарный размер изображений превышает 8 МиБ.",
+                        "Combined image size exceeds 8 MiB."
+                    )
+                );
+                ensure!(
+                    total_image_pixels <= media::MAX_TOTAL_PIXELS,
+                    tr!(
+                        "Суммарное разрешение изображений превышает 16 млн пикселей.",
+                        "Combined image resolution exceeds 16M pixels."
+                    )
+                );
+                output.push_str(&format!("[{}]", image.label));
+                parts.push(PreparedPart::Image {
+                    label: image.label.clone(),
+                    visual: decoded.visual,
+                    input_bytes: decoded.input_bytes,
+                });
                 display.push_str(&format!("[{}]", image.label));
                 has_compact_display = true;
             }

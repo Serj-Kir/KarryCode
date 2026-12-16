@@ -2,6 +2,13 @@ use super::commands::{Flow, no_model_label, project_location};
 use super::files::attach_files;
 use super::*;
 
+struct UserSubmission {
+    content: String,
+    display: Option<String>,
+    parts: Vec<draft::PreparedPart>,
+    draft: Option<draft::Draft>,
+}
+
 pub(super) struct Agent<'a> {
     pub(super) hub: mcp::Hub,
     pub(super) skills: skills::Catalog,
@@ -542,17 +549,60 @@ impl<'a> Agent<'a> {
                 self.proposed_plan = None;
             }
             let tools_enabled = !self.recovery && turn_mode == DialogMode::Agent;
-            let Some((content, display, pending_draft)) =
+            let Some(submission) =
                 self.user_message(command, &input, implementation, tools_enabled)
             else {
                 continue;
             };
+            let UserSubmission {
+                content,
+                display,
+                parts: user_parts,
+                draft: pending_draft,
+            } = submission;
+            let prepared_check = draft::Prepared {
+                content: content.clone(),
+                display: display.clone(),
+                parts: user_parts.clone(),
+            };
+            if !continuing && prepared_check.has_images() {
+                if !turn_provider.vision {
+                    let labels = prepared_check.image_labels();
+                    let choice = self.screen.vision_unsupported_menu(&labels)?;
+                    if let Some(mut draft) = pending_draft {
+                        match choice {
+                            Some(0) => {
+                                self.screen.restore_draft(draft);
+                                self.screen.stage_input("/model".into());
+                            }
+                            Some(1) => {
+                                draft.remove_images();
+                                self.screen.restore_draft(draft);
+                            }
+                            _ => {
+                                self.screen.restore_draft(draft);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Err(error) =
+                    prepared_check.validate_images_for(turn_provider.connection.protocol)
+                {
+                    chat_error(&mut self.history, tr!("Изображение", "Image"), error);
+                    if let Some(draft) = pending_draft {
+                        self.screen.restore_draft(draft);
+                    }
+                    continue;
+                }
+            }
             if !continuing {
                 self.history.push(Message {
                     role: "user".into(),
                     content,
                     reasoning: None,
                     display,
+                    user_parts,
                     ..Default::default()
                 });
                 // Pre-check serialized message size & model input budget before starting turn so a failed draft is preserved intact.
@@ -623,12 +673,17 @@ impl<'a> Agent<'a> {
         input: &str,
         implementation: Option<String>,
         tools: bool,
-    ) -> Option<(String, Option<String>, Option<draft::Draft>)> {
+    ) -> Option<UserSubmission> {
         let draft = self.screen.take_draft();
         if self.recovery {
             if let Some(draft) = draft {
                 return match draft.prepare_recovery() {
-                    Ok(prepared) => Some((prepared.content, prepared.display, Some(draft))),
+                    Ok(prepared) => Some(UserSubmission {
+                        content: prepared.content,
+                        display: prepared.display,
+                        parts: Vec::new(),
+                        draft: Some(draft),
+                    }),
                     Err(error) => {
                         chat_error(&mut self.history, tr!("Вложение", "Attachment"), error);
                         self.screen.restore_draft(draft);
@@ -636,17 +691,23 @@ impl<'a> Agent<'a> {
                     }
                 };
             }
-            return Some((input.to_owned(), None, None));
+            return Some(UserSubmission {
+                content: input.to_owned(),
+                display: None,
+                parts: Vec::new(),
+                draft: None,
+            });
         }
         let message = if let Some(plan) = implementation {
-            (
-                trf!(
+            UserSubmission {
+                content: trf!(
                     "Реализуй утверждённый план. Следуй текущим разрешениям и проверь результат.\n\n{plan}",
                     "Implement the approved plan. Follow the current permissions and verify the result.\n\n{plan}"
                 ),
-                Some(tr!("Начать реализацию плана", "Start implementing the plan").into()),
-                None,
-            )
+                display: Some(tr!("Начать реализацию плана", "Start implementing the plan").into()),
+                parts: Vec::new(),
+                draft: None,
+            }
         } else if let Some(skill_request) = command.strip_prefix("/skill ") {
             let (name, task) = skill_request.split_once(' ').unwrap_or((skill_request, ""));
             let Some(skill) = self.skills.find(name) else {
@@ -655,11 +716,14 @@ impl<'a> Agent<'a> {
                 return None;
             };
             match skills::body(skill) {
-                Ok(guide) => (
-                    format!("Use the {name} skill. Task: {task}\n\nSkill instructions:\n{guide}"),
-                    Some(input.to_owned()),
-                    None,
-                ),
+                Ok(guide) => UserSubmission {
+                    content: format!(
+                        "Use the {name} skill. Task: {task}\n\nSkill instructions:\n{guide}"
+                    ),
+                    display: Some(input.to_owned()),
+                    parts: Vec::new(),
+                    draft: None,
+                },
                 Err(error) => {
                     self.screen.notice(&error.to_string());
                     return None;
@@ -667,7 +731,19 @@ impl<'a> Agent<'a> {
             }
         } else if let Some(draft) = draft {
             match draft::prepare(&self.directory, &draft, tools) {
-                Ok(prepared) => (prepared.content, prepared.display, Some(draft)),
+                Ok(prepared) => {
+                    let parts = if prepared.has_images() {
+                        prepared.parts
+                    } else {
+                        Vec::new()
+                    };
+                    UserSubmission {
+                        content: prepared.content,
+                        display: prepared.display,
+                        parts,
+                        draft: Some(draft),
+                    }
+                }
                 Err(error) => {
                     chat_error(&mut self.history, tr!("Вложение", "Attachment"), error);
                     self.screen.restore_draft(draft);
@@ -676,7 +752,12 @@ impl<'a> Agent<'a> {
             }
         } else {
             match attach_files(&self.directory, input, &[]) {
-                Ok((content, display)) => (content, display, None),
+                Ok((content, display)) => UserSubmission {
+                    content,
+                    display,
+                    parts: Vec::new(),
+                    draft: None,
+                },
                 Err(error) => {
                     chat_error(&mut self.history, tr!("Вложение", "Attachment"), error);
                     return None;

@@ -27,6 +27,7 @@ pub(crate) mod extensions;
 mod files;
 mod headless;
 mod mcp;
+mod media;
 mod model_config;
 mod models;
 mod onboarding;
@@ -264,6 +265,9 @@ struct Message {
     receipt: Option<ui::Receipt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     summary: bool,
+    /// In-memory ordered multimodal parts for user messages; never serialized to profile JSON.
+    #[serde(skip)]
+    user_parts: Vec<draft::PreparedPart>,
 }
 #[derive(Serialize, Deserialize)]
 struct State {

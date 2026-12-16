@@ -152,6 +152,39 @@ pub(super) fn attach_files(
     Ok((output, display))
 }
 
+pub(in crate::native) fn read_image_bytes(root: &Path, raw: &str) -> Result<Vec<u8>> {
+    let path = safe_path(root, raw)?;
+    let meta = fs::metadata(&path).map_err(|err| map_path_io(err, raw))?;
+    ensure!(
+        meta.is_file(),
+        tr!(
+            "Указанный путь не является файлом изображения.",
+            "The path is not an image file."
+        )
+    );
+    let max = super::media::MAX_INPUT_BYTES as u64;
+    ensure!(
+        meta.len() <= max,
+        tr!(
+            "Изображение превышает лимит 8 МиБ.",
+            "Image exceeds the 8 MiB limit."
+        )
+    );
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    fs::File::open(&path)
+        .map_err(|err| map_path_io(err, raw))?
+        .take(max + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= super::media::MAX_INPUT_BYTES,
+        tr!(
+            "Изображение превышает лимит 8 МиБ.",
+            "Image exceeds the 8 MiB limit."
+        )
+    );
+    Ok(bytes)
+}
+
 fn has_image_extension(path: &str) -> bool {
     Path::new(path)
         .extension()

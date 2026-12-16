@@ -150,7 +150,7 @@ fn replay_tools(provider: &Provider, body: &mut Value, history: &[Message], wire
             index += turn.calls.len() * 2;
         } else {
             if message.for_provider() {
-                let mut entry = json!({"role":message.role,"content":message.content});
+                let mut entry = user_message_json(provider, message);
                 if keep_reasoning && message.role == "assistant" {
                     entry["reasoning_content"] = json!(
                         turn.map(|turn| turn.raw_reasoning.as_str())
@@ -166,9 +166,40 @@ fn replay_tools(provider: &Provider, body: &mut Value, history: &[Message], wire
     body[field] = json!(out);
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::native) struct Visual {
     pub(in crate::native) mime: String,
     pub(in crate::native) data: String,
+}
+
+fn user_message_json(provider: &Provider, message: &Message) -> Value {
+    let has_images = message
+        .user_parts
+        .iter()
+        .any(|p| matches!(p, super::super::draft::PreparedPart::Image { .. }));
+    if message.role == "user" && has_images && provider.vision {
+        let protocol = provider.connection.protocol;
+        let blocks: Vec<Value> = message
+            .user_parts
+            .iter()
+            .filter_map(|part| match part {
+                super::super::draft::PreparedPart::Text(text) if !text.is_empty() => {
+                    let kind = if provider.responses() {
+                        "input_text"
+                    } else {
+                        "text"
+                    };
+                    Some(json!({"type": kind, "text": text}))
+                }
+                super::super::draft::PreparedPart::Image { visual, .. } => {
+                    Some(super::super::media::block(protocol, visual))
+                }
+                _ => None,
+            })
+            .collect();
+        return json!({"role": "user", "content": blocks});
+    }
+    json!({"role": message.role, "content": message.content})
 }
 
 pub(in crate::native) fn attach_image(provider: &Provider, body: &mut Value, image: &Visual) {
@@ -366,7 +397,7 @@ pub(in crate::native) fn prepare_work_request_with_extensions(
     let mut messages: Vec<Value> = history
         .iter()
         .filter(|message| message.for_provider())
-        .map(|message| json!({"role":message.role,"content":message.content}))
+        .map(|message| user_message_json(provider, message))
         .collect();
     let (suffix, mut body) = if provider.responses() {
         (
@@ -525,4 +556,159 @@ pub(in crate::native) fn constrain_request(provider: &Provider, body: &mut Value
     }
     body[field] = json!(output);
     Ok(input_tokens)
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::native::{
+        Connection, Session,
+        draft::{self, Draft, ImagePart, Part},
+    };
+    use std::io::Cursor;
+
+    fn mini_png() -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    #[test]
+    fn tui12_11_multimodal_three_protocols_no_dup_no_disk_base64() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let png = mini_png();
+        std::fs::write(dir.path().join("shot.png"), &png)?;
+        let mut d = Draft::default();
+        d.insert("before ");
+        d.insert_part(Part::Image(ImagePart {
+            label: "shot.png".into(),
+            path: Some("shot.png".into()),
+            decoded: None,
+        }));
+        d.insert(" after");
+        let prepared = draft::prepare(dir.path(), &d, true)?;
+        assert!(prepared.has_images());
+        assert_eq!(prepared.parts.len(), 3);
+        let b64_snippet = match &prepared.parts[1] {
+            draft::PreparedPart::Image { visual, .. } => visual.data.clone(),
+            _ => unreachable!(),
+        };
+
+        let msg = Message {
+            role: "user".into(),
+            content: prepared.content.clone(),
+            display: prepared.display.clone(),
+            user_parts: prepared.parts.clone(),
+            ..Default::default()
+        };
+
+        // Verify Session JSON never serializes base64 image data!
+        let session = Session {
+            messages: vec![msg.clone()],
+            ..Default::default()
+        };
+        let disk_json = serde_json::to_string(&session)?;
+        assert!(!disk_json.contains(&b64_snippet));
+        assert!(disk_json.contains("[shot.png]"));
+
+        // Verify all 3 protocols preserve ordered [text, image, text] AND don't duplicate on tool replay
+        let mut wire = WireCalls::new();
+        wire.insert(
+            1,
+            super::super::Reply {
+                content: String::new(),
+                reasoning: None,
+                raw_reasoning: String::new(),
+                calls: vec![super::super::ToolCall {
+                    id: "call_1".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"a.txt"}"#.into(),
+                }],
+                wire_blocks: Vec::new(),
+                usage: super::super::Usage::default(),
+            },
+        );
+        let history = vec![
+            msg,
+            Message {
+                role: "assistant".into(),
+                content: String::new(),
+                ..Default::default()
+            },
+            Message {
+                role: "user".into(),
+                content: "Tool result\nok".into(),
+                ..Default::default()
+            },
+        ];
+
+        for protocol in [
+            Protocol::ChatCompletions,
+            Protocol::Responses,
+            Protocol::AnthropicMessages,
+        ] {
+            let provider = Provider {
+                connection: Connection {
+                    id: 1,
+                    name: "test".into(),
+                    url: "http://127.0.0.1:1/v1".into(),
+                    protocol,
+                    key: String::new(),
+                },
+                model: "vision-m".into(),
+                context: 32_000,
+                input: Some(28_000),
+                output: Some(4_000),
+                reasoning: Reasoning::Off,
+                reasoning_api: ReasoningApi::None,
+                reasoning_levels: None,
+                allowed_reasoning: Vec::new(),
+                vision: true,
+                chat_only: false,
+            };
+            let plan =
+                prepare_work_request(&provider, &history, RequestMode::default(), "", &wire)?;
+            let serialized = plan.body.to_string();
+            // Exactly ONE occurrence of the base64 payload (never duplicated as a second image!)
+            assert_eq!(
+                serialized.matches(&b64_snippet).count(),
+                1,
+                "protocol {protocol:?} duplicated or dropped image"
+            );
+            let field = if protocol == Protocol::Responses {
+                "input"
+            } else {
+                "messages"
+            };
+            let user_entry = plan.body[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["role"] == "user")
+                .unwrap();
+            let blocks = user_entry["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 3);
+            match protocol {
+                Protocol::ChatCompletions => {
+                    assert_eq!(blocks[0]["type"], "text");
+                    assert_eq!(blocks[1]["type"], "image_url");
+                    assert_eq!(blocks[2]["type"], "text");
+                }
+                Protocol::Responses => {
+                    assert_eq!(blocks[0]["type"], "input_text");
+                    assert_eq!(blocks[1]["type"], "input_image");
+                    assert_eq!(blocks[2]["type"], "input_text");
+                }
+                Protocol::AnthropicMessages => {
+                    assert_eq!(blocks[0]["type"], "text");
+                    assert_eq!(blocks[1]["source"]["type"], "base64");
+                    assert_eq!(blocks[2]["type"], "text");
+                }
+            }
+        }
+        Ok(())
+    }
 }
