@@ -194,6 +194,16 @@ pub(in crate::native) fn apply_reasoning(provider: &Provider, body: &mut Value) 
     if provider.reasoning_api == ReasoningApi::None || selected == Reasoning::ProviderDefault {
         return Ok(());
     }
+    if !provider.allowed_reasoning.is_empty() {
+        ensure!(
+            provider.allowed_reasoning.contains(&selected),
+            trf!(
+                "Уровень рассуждений {} отключён для этой модели. Настрой список через /model → F3.",
+                "Reasoning level {} is disabled for this model. Configure it in /model → F3.",
+                selected.label()
+            )
+        );
+    }
     let declared = provider
         .reasoning_levels
         .as_ref()

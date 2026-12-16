@@ -1,14 +1,20 @@
 use super::actions::ToolRound;
 use super::agent::{Agent, recovery_allows, turn_context};
 use super::commands::{
-    choose_reasoning, edit_agent_settings, live_reasoning, search_menu, show_web_search,
+    choose_reasoning, edit_agent_settings, edit_available_reasoning, live_reasoning, search_menu,
+    show_web_search,
 };
 use super::*;
 
 const MAX_TOOL_ROUNDS: usize = 96;
 
 impl Agent<'_> {
-    pub(super) fn run_turn(&mut self, turn_provider: &Provider, label: &str) -> Result<bool> {
+    pub(super) fn run_turn(
+        &mut self,
+        turn_resolved: &effort::Resolved,
+        label: &str,
+    ) -> Result<bool> {
+        let turn_provider = &turn_resolved.provider;
         let directory_copy = self.directory.clone();
         let directory = directory_copy.as_path();
         let preferences = self.preferences();
@@ -190,29 +196,50 @@ impl Agent<'_> {
                             }
                         }
                         Some(("/reasoning", "")) => {
-                            if let Some(level) = choose_reasoning(
-                                &mut self.screen,
-                                &self.state,
-                                self.choice.as_ref(),
-                            )? {
-                                settings_changed |= live_reasoning(
-                                    &mut self.screen,
-                                    &mut self.state,
-                                    &mut self.model_files,
-                                    self.choice.as_ref(),
-                                    level,
-                                );
+                            if let Ok(Some(resolved)) =
+                                self.resolve_effective(directory, self.screen.dialog_mode())
+                                && let Some(pick) =
+                                    choose_reasoning(&mut self.screen, &resolved, !self.recovery)?
+                            {
+                                match pick {
+                                    ui::ReasoningPick::Level(level) => {
+                                        settings_changed |= live_reasoning(
+                                            &mut self.screen,
+                                            &resolved,
+                                            &mut self.efforts,
+                                            level,
+                                        );
+                                    }
+                                    ui::ReasoningPick::EditLevels => {
+                                        if edit_available_reasoning(
+                                            &mut self.screen,
+                                            &mut self.state,
+                                            &mut self.model_files,
+                                            &mut self.history,
+                                            &resolved,
+                                        )? {
+                                            settings_changed = true;
+                                            self.screen.notice(tr!(
+                                                "Доступные уровни сохранены и применятся со следующего сообщения.",
+                                                "Available levels saved and apply to the next message."
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                         }
                         Some(("/reasoning", value)) => {
                             if let Some(level) = Reasoning::parse(value) {
-                                settings_changed |= live_reasoning(
-                                    &mut self.screen,
-                                    &mut self.state,
-                                    &mut self.model_files,
-                                    self.choice.as_ref(),
-                                    level,
-                                );
+                                if let Ok(Some(resolved)) =
+                                    self.resolve_effective(directory, self.screen.dialog_mode())
+                                {
+                                    settings_changed |= live_reasoning(
+                                        &mut self.screen,
+                                        &resolved,
+                                        &mut self.efforts,
+                                        level,
+                                    );
+                                }
                             } else {
                                 self.screen.notice(tr!(
                                     "Неизвестный уровень рассуждения.",

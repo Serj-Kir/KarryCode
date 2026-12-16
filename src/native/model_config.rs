@@ -113,7 +113,7 @@ pub(super) fn choice_at(state: &State, index: usize) -> Option<Choice> {
     })
 }
 
-fn index_of(state: &State, choice: &Choice) -> Result<usize> {
+pub(super) fn index_of(state: &State, choice: &Choice) -> Result<usize> {
     state
         .models
         .iter()
@@ -450,14 +450,58 @@ fn project(directory: &Path) -> Result<Option<(ProjectFile, String)>> {
     Ok(Some((file, hash)))
 }
 
-fn resolve_project(state: &State, file: ProjectFile, mode: DialogMode) -> Result<Provider> {
-    let choice = Choice {
-        provider: file.provider,
-        model: file.model,
+#[derive(Clone)]
+pub(super) struct ProjectResolved {
+    pub saved_index: usize,
+    pub settings: ModelSettings,
+    pub reasoning: Option<Reasoning>,
+}
+
+pub(super) fn inspect_project(
+    state: &State,
+    directory: &Path,
+) -> (Option<ProjectApproval>, Option<String>) {
+    let approval = state
+        .settings
+        .approved_model_projects
+        .get(directory.to_string_lossy().as_ref())
+        .cloned();
+    let mut warning = None;
+    let selected = match project(directory) {
+        Ok(Some((_, revision))) => {
+            if approval
+                .as_ref()
+                .is_none_or(|item| item.revision != revision)
+            {
+                warning = Some(trf!(
+                    "{} изменён. Проверь и одобри его через /config.",
+                    "{} changed. Review and approve it through /config.",
+                    project_path(directory).display()
+                ));
+            }
+            approval
+        }
+        Ok(None) => None,
+        Err(error) => {
+            warning = Some(format!("{error:#}"));
+            approval
+        }
     };
-    let index = index_of(state, &choice)?;
-    let saved = &state.models[index];
-    let route = state
+    (selected, warning)
+}
+
+pub(super) fn project_settings(
+    state: &State,
+    approval: &ProjectApproval,
+) -> Result<ProjectResolved> {
+    let file = &approval.file;
+    let choice = Choice {
+        provider: file.provider.clone(),
+        model: file.model.clone(),
+    };
+    let saved_index = index_of(state, &choice)?;
+    let saved = &state.models[saved_index];
+    let _route = state
         .connection(saved.connection)
         .context("Unknown project provider")?;
     let mut model = saved.settings.clone();
@@ -486,13 +530,14 @@ fn resolve_project(state: &State, file: ProjectFile, mode: DialogMode) -> Result
         );
         model.vision = Some(vision);
     }
-    if let Some(reasoning) = file.reasoning {
-        model.reasoning = reasoning;
-    }
-    ready(state, model.resolve(route, mode))
+    Ok(ProjectResolved {
+        saved_index,
+        settings: model,
+        reasoning: file.reasoning,
+    })
 }
 
-fn ready(state: &State, provider: Provider) -> Result<Provider> {
+pub(super) fn check_ready(state: &State, provider: &Provider) -> Result<()> {
     ensure!(
         !state
             .settings
@@ -504,10 +549,33 @@ fn ready(state: &State, provider: Provider) -> Result<Provider> {
             "Add a key in /provider for this route or explicitly choose keyless access."
         )
     );
+    Ok(())
+}
+
+fn resolve_project(state: &State, file: ProjectFile, mode: DialogMode) -> Result<Provider> {
+    let approval = ProjectApproval {
+        revision: String::new(),
+        file,
+    };
+    let resolved = project_settings(state, &approval)?;
+    let saved = &state.models[resolved.saved_index];
+    let route = state
+        .connection(saved.connection)
+        .context("Unknown project provider")?;
+    let mut model = resolved.settings;
+    if let Some(reasoning) = resolved.reasoning {
+        model.reasoning = reasoning;
+    }
+    ready(state, model.resolve(route, mode))
+}
+
+fn ready(state: &State, provider: Provider) -> Result<Provider> {
+    check_ready(state, &provider)?;
     apply_reasoning(&provider, &mut json!({}))?;
     Ok(provider)
 }
 
+#[cfg(test)]
 pub(super) fn effective(
     state: &State,
     choice: Option<&Choice>,
@@ -526,11 +594,13 @@ pub(super) fn effective(
         .transpose()
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct ProjectModels {
     pub warning: Option<String>,
 }
 
+#[cfg(test)]
 impl ProjectModels {
     pub fn resolve(
         &mut self,
@@ -539,30 +609,10 @@ impl ProjectModels {
         choice: Option<&Choice>,
         mode: DialogMode,
     ) -> Result<Option<Provider>> {
-        let approval = state
-            .settings
-            .approved_model_projects
-            .get(directory.to_string_lossy().as_ref());
-        self.warning = None;
-        let selected = match project(directory) {
-            Ok(Some((_, revision))) => {
-                if approval.is_none_or(|item| item.revision != revision) {
-                    self.warning = Some(trf!(
-                        "{} изменён. Проверь и одобри его через /config.",
-                        "{} changed. Review and approve it through /config.",
-                        project_path(directory).display()
-                    ));
-                }
-                approval
-            }
-            Ok(None) => None,
-            Err(error) => {
-                self.warning = Some(format!("{error:#}"));
-                approval
-            }
-        };
+        let (selected, warning) = inspect_project(state, directory);
+        self.warning = warning;
         if let Some(item) = selected.filter(|_| choice.is_none()) {
-            return resolve_project(state, item.file.clone(), mode)
+            return resolve_project(state, item.file, mode)
                 .with_context(|| project_path(directory).display().to_string())
                 .map(Some);
         }

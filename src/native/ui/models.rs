@@ -24,6 +24,11 @@ pub(in crate::native) enum ModelAction {
     Close,
 }
 
+pub(in crate::native) enum ReasoningPick {
+    Level(Reasoning),
+    EditLevels,
+}
+
 pub(in crate::native) enum ModelEdit {
     Save(ModelSettings),
     Auto(ModelSettings),
@@ -651,7 +656,11 @@ impl Screen {
                             form.focus = (form.focus + ModelForm::FIELDS - 1) % ModelForm::FIELDS
                         }
                         KeyCode::F(3) => {
-                            self.edit_reasoning_levels(&mut form.settings, connection)?
+                            let _ = self.edit_reasoning_levels_inner(
+                                &mut form.settings,
+                                connection,
+                                false,
+                            )?;
                         }
                         KeyCode::F(4) if allow_catalog => match form.entry(true) {
                             Ok(settings) => return Ok(ModelEdit::Catalog(settings)),
@@ -714,11 +723,20 @@ impl Screen {
         }
     }
 
-    fn edit_reasoning_levels(
+    pub(in crate::native) fn edit_reasoning_levels_direct(
         &mut self,
         settings: &mut ModelSettings,
         connection: &Connection,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        self.edit_reasoning_levels_inner(settings, connection, true)
+    }
+
+    fn edit_reasoning_levels_inner(
+        &mut self,
+        settings: &mut ModelSettings,
+        connection: &Connection,
+        direct_save: bool,
+    ) -> Result<bool> {
         let mut draft = settings.clone();
         let mut selected = 0;
         let mut scroll = 0;
@@ -747,7 +765,17 @@ impl Screen {
                 ),
                 Style::dim(),
             )];
-            let visible = visible_rows()?.saturating_sub(1).max(1);
+            if !direct_save {
+                lines.push(Line::of(
+                    tr!(
+                        "  Черновик · изменения сохранятся после Enter в форме модели",
+                        "  Draft · changes save only after pressing Enter in Edit model"
+                    ),
+                    Style::fg(render::WARN),
+                ));
+            }
+            let header_rows = lines.len();
+            let visible = visible_rows()?.saturating_sub(header_rows).max(1);
             scroll = scroll_to(selected, scroll, levels.len(), visible);
             for (index, &level) in levels.iter().enumerate().skip(scroll).take(visible) {
                 let check = if enabled.contains(&level) {
@@ -766,16 +794,26 @@ impl Screen {
                     Style::dim(),
                 ));
             }
-            self.draw_panel(
-                tr!("Доступные уровни рассуждений", "Available reasoning levels"),
+            let title = if direct_save {
+                tr!("Доступные уровни рассуждений", "Available reasoning levels")
+            } else {
                 tr!(
-                    " ↑↓ · Пробел отметить · Enter применить · F2 API · Esc ",
-                    " ↑↓ · Space toggle · Enter apply · F2 API · Esc "
-                ),
-                &lines,
-                0,
-                None,
-            )?;
+                    "Доступные уровни рассуждений (черновик)",
+                    "Available reasoning levels (draft)"
+                )
+            };
+            let hint = if direct_save {
+                tr!(
+                    " ↑↓ · Пробел отметить · Enter сохранить · F2 API · Esc отмена ",
+                    " ↑↓ · Space toggle · Enter save · F2 API · Esc cancel "
+                )
+            } else {
+                tr!(
+                    " ↑↓ · Пробел отметить · Enter в черновик · F2 API · Esc отмена ",
+                    " ↑↓ · Space toggle · Enter apply to draft · F2 API · Esc cancel "
+                )
+            };
+            self.draw_panel(title, hint, &lines, 0, None)?;
             if let Event::Key(key) = read_ui_event()?
                 && key.kind == KeyEventKind::Press
             {
@@ -801,9 +839,9 @@ impl Screen {
                             draft.reasoning = Reasoning::ProviderDefault;
                         }
                         *settings = draft;
-                        return Ok(());
+                        return Ok(true);
                     }
-                    KeyCode::Esc => return Ok(()),
+                    KeyCode::Esc => return Ok(false),
                     _ => {}
                 }
             }
@@ -904,8 +942,9 @@ impl Screen {
         &mut self,
         current: Reasoning,
         levels: &[Reasoning],
-    ) -> Result<Option<Reasoning>> {
-        let entries: Vec<_> = levels
+        allow_edit: bool,
+    ) -> Result<Option<ReasoningPick>> {
+        let mut entries: Vec<_> = levels
             .iter()
             .map(|&level| {
                 format!(
@@ -915,9 +954,19 @@ impl Screen {
                 )
             })
             .collect();
-        Ok(self
-            .choose("Reasoning", &entries)?
-            .map(|index| levels[index]))
+        if allow_edit {
+            entries.push(format!(
+                "  {}",
+                tr!("Изменить список уровней…", "Edit available levels…")
+            ));
+        }
+        Ok(self.choose("Reasoning", &entries)?.map(|index| {
+            if index < levels.len() {
+                ReasoningPick::Level(levels[index])
+            } else {
+                ReasoningPick::EditLevels
+            }
+        }))
     }
 
     pub(in crate::native) fn catalog_picker(

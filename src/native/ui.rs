@@ -35,7 +35,7 @@ use crossterm::{
         EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
-pub(super) use models::{ModelAction, ModelEdit};
+pub(super) use models::{ModelAction, ModelEdit, ReasoningPick};
 use render::{Line, Style};
 use selection::{Selection, Viewport};
 use std::{

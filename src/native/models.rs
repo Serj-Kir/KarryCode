@@ -200,6 +200,7 @@ impl ModelSettings {
     }
 
     pub(super) fn resolve(&self, connection: &Connection, mode: DialogMode) -> Provider {
+        let allowed_reasoning = self.available_reasoning(connection);
         Provider {
             connection: connection.clone(),
             chat_only: mode == DialogMode::Chat,
@@ -211,6 +212,7 @@ impl ModelSettings {
             reasoning: self.reasoning,
             reasoning_api: self.reasoning_api,
             reasoning_levels: self.reasoning_levels.clone(),
+            allowed_reasoning,
         }
     }
 }

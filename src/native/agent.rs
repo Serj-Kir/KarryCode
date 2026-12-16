@@ -27,10 +27,10 @@ pub(super) struct Agent<'a> {
     pub(super) safe_ui: bool,
     pub(super) recovery: bool,
     pub(super) model_files: model_config::ModelFiles,
-    pub(super) project_models: model_config::ProjectModels,
     pub(super) wire_route: Option<(u32, Protocol, String, String)>,
     pub(super) plan: work_plan::WorkPlan,
     pub(super) choice: Option<model_config::Choice>,
+    pub(super) efforts: effort::Efforts,
     pub(super) results: project_tools::Results,
     pub(super) creator: extensions::Creator,
     pub(super) authoring: bool,
@@ -98,7 +98,6 @@ impl<'a> Agent<'a> {
         let current_directory = workspace.canonicalize()?;
         let directory = current_directory.as_path();
         let bundle = root.canonicalize()?;
-        let mut project_models = model_config::ProjectModels::default();
         if screen.is_headless() {
             ensure!(
                 !model_config::unapproved_project(&state, directory)?,
@@ -108,10 +107,16 @@ impl<'a> Agent<'a> {
                     "Approve this project configuration interactively through /config."
                 )
             );
+            let headless_session = Session::default();
             ensure!(
-                project_models
-                    .resolve(&state, directory, None, DialogMode::Agent)?
-                    .is_some(),
+                effort::resolve_in(
+                    &state,
+                    directory,
+                    &headless_session,
+                    DialogMode::Agent,
+                    false
+                )?
+                .is_some(),
                 "{}",
                 crate::setup_first()
             );
@@ -176,6 +181,8 @@ impl<'a> Agent<'a> {
         let proposed_plan = saved.and_then(|session| session.proposal.clone());
         let planning = proposed_plan.is_some();
         let choice = saved.and_then(|session| session.model.clone());
+        let efforts =
+            saved.map_or_else(effort::Efforts::default, |session| session.efforts.clone());
         screen.set_planning(planning);
         let results = project_tools::Results::default();
         let creator = extensions::Creator::default();
@@ -272,7 +279,6 @@ impl<'a> Agent<'a> {
             planning,
             preview,
             profile,
-            project_models,
             proposed_plan,
             registry,
             results,
@@ -287,6 +293,7 @@ impl<'a> Agent<'a> {
             wire,
             wire_route,
             workspace,
+            efforts,
             directory: current_directory,
             #[cfg(windows)]
             desktop,
@@ -300,22 +307,26 @@ impl<'a> Agent<'a> {
             let directory_copy = self.directory.clone();
             let directory = directory_copy.as_path();
             self.reload_models()?;
-            let displayed_model = self.resolve_model(directory, self.screen.dialog_mode());
-            let current_connection = displayed_model
+            let displayed_resolved = self.resolve_effective(directory, self.screen.dialog_mode());
+            let displayed_warning = displayed_resolved
                 .as_ref()
                 .ok()
                 .and_then(Option::as_ref)
-                .map(|provider| provider.connection.id);
-            if self.project_models.warning != self.last_project_warning {
-                if let Some(warning) = &self.project_models.warning {
+                .and_then(|resolved| resolved.warning.clone());
+            let current_connection = displayed_resolved
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|resolved| resolved.provider.connection.id);
+            if displayed_warning != self.last_project_warning {
+                if let Some(warning) = &displayed_warning {
                     chat_error(
                         &mut self.history,
                         tr!("Конфиг проекта", "Project configuration"),
                         warning,
                     );
                 }
-                self.last_project_warning
-                    .clone_from(&self.project_models.warning);
+                self.last_project_warning = displayed_warning;
             }
             let preferences = self.preferences();
             if !self.temporary && self.state.sessions[self.index].mode != self.screen.dialog_mode()
@@ -324,7 +335,8 @@ impl<'a> Agent<'a> {
                 save(self.profile.work.path(), &self.state)?;
                 self.profile.save()?;
             }
-            let label = if let Ok(Some(provider)) = displayed_model {
+            let label = if let Ok(Some(resolved)) = displayed_resolved {
+                let provider = resolved.provider;
                 sync_limits(&mut self.screen, &provider);
                 let mut mode = self
                     .state
@@ -473,9 +485,9 @@ impl<'a> Agent<'a> {
             };
             let turn_mode = self.screen.dialog_mode();
             self.reload_models()?;
-            let resolved = self.resolve_model(directory, turn_mode);
-            let turn_provider = match resolved {
-                Ok(Some(provider)) => provider,
+            let resolved = self.resolve_effective(directory, turn_mode);
+            let turn_resolved = match resolved {
+                Ok(Some(resolved)) => resolved,
                 Err(error) => {
                     chat_error(
                         &mut self.history,
@@ -505,6 +517,7 @@ impl<'a> Agent<'a> {
                     continue;
                 }
             };
+            let turn_provider = turn_resolved.provider.clone();
             let continuing = catalog::parse(command).is_some_and(|(key, _)| key == "/continue");
             let route = (
                 turn_provider.connection.id,
@@ -592,7 +605,7 @@ impl<'a> Agent<'a> {
             self.resume_turn = false;
             self.screen.begin_turn(submitted_at);
 
-            let settings_changed = self.run_turn(&turn_provider, &label)?;
+            let settings_changed = self.run_turn(&turn_resolved, &label)?;
             self.finish_turn(turn_mode, &turn_provider, settings_changed)?;
         }
         Ok(())
@@ -684,9 +697,10 @@ impl<'a> Agent<'a> {
             self.screen.desktop_active(false);
         }
         if self
-            .resolve_model(directory, turn_mode)
+            .resolve_effective(directory, turn_mode)
             .ok()
             .flatten()
+            .map(|resolved| resolved.provider)
             .as_ref()
             != Some(turn_provider)
         {
@@ -698,6 +712,7 @@ impl<'a> Agent<'a> {
             self.state.sessions[self.index].mode = self.screen.dialog_mode();
             self.state.sessions[self.index].plan = self.plan.clone();
             self.state.sessions[self.index].model = self.choice.clone();
+            self.state.sessions[self.index].efforts = self.efforts.clone();
             self.state.sessions[self.index].proposal = self.proposed_plan.clone();
             save(self.profile.work.path(), &self.state)?;
             self.profile.save()?;
@@ -722,13 +737,18 @@ impl<'a> Agent<'a> {
         )
     }
 
-    fn resolve_model(&mut self, directory: &Path, mode: DialogMode) -> Result<Option<Provider>> {
-        if self.recovery {
-            model_config::effective(&self.state, None, DialogMode::Chat)
-        } else {
-            self.project_models
-                .resolve(&self.state, directory, self.choice.as_ref(), mode)
-        }
+    pub(super) fn resolve_effective(
+        &self,
+        directory: &Path,
+        mode: DialogMode,
+    ) -> Result<Option<effort::Resolved>> {
+        let session = Session {
+            mode,
+            model: self.choice.clone(),
+            efforts: self.efforts.clone(),
+            ..Default::default()
+        };
+        effort::resolve_in(&self.state, directory, &session, mode, self.recovery)
     }
 
     pub(super) fn preferences(&self) -> String {

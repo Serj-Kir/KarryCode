@@ -21,6 +21,7 @@ mod commands;
 mod compact;
 mod desktop;
 mod draft;
+mod effort;
 pub(crate) mod extensions;
 mod files;
 mod headless;
@@ -201,6 +202,7 @@ struct Provider {
     reasoning: Reasoning,
     reasoning_api: ReasoningApi,
     reasoning_levels: Option<Vec<ReasoningLevel>>,
+    allowed_reasoning: Vec<Reasoning>,
 }
 
 impl Provider {
@@ -244,6 +246,8 @@ struct Session {
     plan: work_plan::WorkPlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<model_config::Choice>,
+    #[serde(default, skip_serializing_if = "effort::Efforts::is_empty")]
+    efforts: effort::Efforts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proposal: Option<String>,
 }
@@ -728,6 +732,7 @@ mod provider_tests {
             reasoning: Reasoning::Off,
             reasoning_api: ReasoningApi::Auto,
             reasoning_levels: None,
+            allowed_reasoning: Vec::new(),
         }
     }
 

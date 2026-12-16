@@ -169,21 +169,19 @@ impl Agent<'_> {
                     ),
                     _ => {}
                 }
-                let effective = match self.project_models.resolve(
-                    &self.state,
-                    directory,
-                    self.choice.as_ref(),
-                    self.screen.dialog_mode(),
-                ) {
-                    Ok(Some(model)) => format!(
-                        "{} / {} · {} · {} / {} / {}",
-                        model.connection.name,
-                        model.model,
-                        model.reasoning.identifier(),
-                        model.context,
-                        model.input_limit(),
-                        model.output_limit()
-                    ),
+                let effective = match self.resolve_effective(directory, self.screen.dialog_mode()) {
+                    Ok(Some(resolved)) => {
+                        let model = resolved.provider;
+                        format!(
+                            "{} / {} · {} · {} / {} / {}",
+                            model.connection.name,
+                            model.model,
+                            model.reasoning.identifier(),
+                            model.context,
+                            model.input_limit(),
+                            model.output_limit()
+                        )
+                    }
                     Ok(None) => no_model_label(&self.state).into(),
                     Err(error) => format!("{error:#}"),
                 };
@@ -230,6 +228,7 @@ impl Agent<'_> {
                             self.state.sessions[self.index].plan = moved_plan;
                             self.state.sessions[self.index].proposal = None;
                             self.state.sessions[self.index].model = self.choice.clone();
+                            self.state.sessions[self.index].efforts = self.efforts.clone();
                             if let Err(error) = save(self.profile.work.path(), &self.state)
                                 .and_then(|()| self.profile.save())
                             {
@@ -489,48 +488,84 @@ impl Agent<'_> {
                 return Ok(Flow::Next);
             }
             ("/reasoning", "") => {
-                if let Some(level) =
-                    choose_reasoning(&mut self.screen, &self.state, self.choice.as_ref())?
-                {
-                    match change_reasoning(
-                        &mut self.state,
-                        &mut self.model_files,
-                        self.choice.as_ref(),
-                        level,
-                    ) {
-                        Ok(()) => {
-                            save(self.profile.work.path(), &self.state)?;
-                            self.profile.save()?;
-                            self.screen.notice(&trf!(
-                                "Reasoning: {}",
-                                "Reasoning: {}",
-                                level.label()
-                            ));
+                match self.resolve_effective(directory, self.screen.dialog_mode()) {
+                    Ok(Some(resolved)) => {
+                        if let Some(pick) =
+                            choose_reasoning(&mut self.screen, &resolved, !self.recovery)?
+                        {
+                            match pick {
+                                ui::ReasoningPick::Level(level) => {
+                                    match set_session_reasoning(&resolved, &mut self.efforts, level)
+                                    {
+                                        Ok(()) => {
+                                            if !self.temporary {
+                                                self.state.sessions[self.index].efforts =
+                                                    self.efforts.clone();
+                                                save(self.profile.work.path(), &self.state)?;
+                                                self.profile.save()?;
+                                            }
+                                            self.screen.notice(&trf!(
+                                                "Reasoning: {}",
+                                                "Reasoning: {}",
+                                                level.label()
+                                            ));
+                                        }
+                                        Err(error) => self.screen.notice(&error.to_string()),
+                                    }
+                                }
+                                ui::ReasoningPick::EditLevels => {
+                                    if edit_available_reasoning(
+                                        &mut self.screen,
+                                        &mut self.state,
+                                        &mut self.model_files,
+                                        &mut self.history,
+                                        &resolved,
+                                    )? {
+                                        save(self.profile.work.path(), &self.state)?;
+                                        self.profile.save()?;
+                                        self.screen.notice(tr!(
+                                            "Доступные уровни рассуждений сохранены.",
+                                            "Available reasoning levels saved."
+                                        ));
+                                    }
+                                }
+                            }
                         }
-                        Err(error) => self.screen.notice(&error.to_string()),
                     }
+                    Ok(None) => self
+                        .screen
+                        .notice(tr!("Выбери модель в /model.", "Choose a model in /model.")),
+                    Err(error) => self.screen.notice(&format!("{error:#}")),
                 }
                 return Ok(Flow::Next);
             }
             ("/reasoning", value) => {
                 match Reasoning::parse(value) {
                     Some(level) => {
-                        match change_reasoning(
-                            &mut self.state,
-                            &mut self.model_files,
-                            self.choice.as_ref(),
-                            level,
-                        ) {
-                            Ok(()) => {
-                                save(self.profile.work.path(), &self.state)?;
-                                self.profile.save()?;
-                                self.screen.notice(&trf!(
-                                    "Reasoning: {}",
-                                    "Reasoning: {}",
-                                    level.label()
-                                ));
+                        match self.resolve_effective(directory, self.screen.dialog_mode()) {
+                            Ok(Some(resolved)) => {
+                                match set_session_reasoning(&resolved, &mut self.efforts, level) {
+                                    Ok(()) => {
+                                        if !self.temporary {
+                                            self.state.sessions[self.index].efforts =
+                                                self.efforts.clone();
+                                            save(self.profile.work.path(), &self.state)?;
+                                            self.profile.save()?;
+                                        }
+                                        self.screen.notice(&trf!(
+                                            "Reasoning: {}",
+                                            "Reasoning: {}",
+                                            level.label()
+                                        ));
+                                    }
+                                    Err(error) => self.screen.notice(&error.to_string()),
+                                }
                             }
-                            Err(error) => self.screen.notice(&error.to_string()),
+                            Ok(None) => self.screen.notice(tr!(
+                                "Выбери модель в /model.",
+                                "Choose a model in /model."
+                            )),
+                            Err(error) => self.screen.notice(&format!("{error:#}")),
                         }
                     }
                     None => self.screen.notice(tr!(
@@ -579,12 +614,7 @@ impl Agent<'_> {
                         return Ok(Flow::Next);
                     };
                     if !matches!(
-                        self.project_models.resolve(
-                            &self.state,
-                            directory,
-                            self.choice.as_ref(),
-                            self.screen.dialog_mode()
-                        ),
+                        self.resolve_effective(directory, self.screen.dialog_mode()),
                         Ok(Some(_))
                     ) {
                         self.screen.notice(tr!(
@@ -633,6 +663,7 @@ impl Agent<'_> {
                 self.proposed_plan = None;
                 self.plan = work_plan::WorkPlan::default();
                 self.choice = None;
+                self.efforts = effort::Efforts::default();
                 self.results = project_tools::Results::default();
                 self.authoring = false;
                 self.last_check = None;
@@ -693,6 +724,7 @@ impl Agent<'_> {
                     self.proposed_plan = self.state.sessions[self.index].proposal.clone();
                     self.planning |= self.proposed_plan.is_some();
                     self.choice = self.state.sessions[self.index].model.clone();
+                    self.efforts = self.state.sessions[self.index].efforts.clone();
                     self.results = project_tools::Results::default();
                     self.authoring = false;
                     self.last_check = None;
@@ -719,6 +751,7 @@ impl Agent<'_> {
                 self.proposed_plan = None;
                 self.plan = work_plan::WorkPlan::default();
                 self.choice = None;
+                self.efforts = effort::Efforts::default();
                 self.results = project_tools::Results::default();
                 self.authoring = false;
                 self.last_check = None;
@@ -764,16 +797,14 @@ impl Agent<'_> {
                 return Ok(Flow::Next);
             }
             ("/compact", _) => {
-                let Ok(Some(provider)) = self.project_models.resolve(
-                    &self.state,
-                    directory,
-                    self.choice.as_ref(),
-                    self.screen.dialog_mode(),
-                ) else {
+                let Ok(Some(resolved)) =
+                    self.resolve_effective(directory, self.screen.dialog_mode())
+                else {
                     self.screen
                         .notice(tr!("Выбери модель в /model.", "Choose a model in /model."));
                     return Ok(Flow::Next);
                 };
+                let provider = resolved.provider;
                 let mode = self
                     .state
                     .request_mode(&provider, self.diagnose, self.planning);
@@ -817,21 +848,23 @@ impl Agent<'_> {
                     ))?;
                     return Ok(Flow::Next);
                 }
-                let mut tool_mode = self
-                    .state
-                    .active_provider(self.screen.dialog_mode())
-                    .map_or(
-                        RequestMode {
-                            diagnose: self.diagnose,
-                            planning: self.planning,
-                            desktop: cfg!(windows) && self.state.settings.desktop,
-                            ..RequestMode::default()
-                        },
-                        |provider| {
-                            self.state
-                                .request_mode(&provider, self.diagnose, self.planning)
-                        },
-                    );
+                let resolved_provider = self
+                    .resolve_effective(directory, self.screen.dialog_mode())
+                    .ok()
+                    .flatten()
+                    .map(|resolved| resolved.provider);
+                let mut tool_mode = resolved_provider.as_ref().map_or(
+                    RequestMode {
+                        diagnose: self.diagnose,
+                        planning: self.planning,
+                        desktop: cfg!(windows) && self.state.settings.desktop,
+                        ..RequestMode::default()
+                    },
+                    |provider| {
+                        self.state
+                            .request_mode(provider, self.diagnose, self.planning)
+                    },
+                );
                 tool_mode.creator = self.authoring;
                 tool_mode.browser = self.browser_enabled;
                 tool_mode.search = self.state.web.enabled();
@@ -864,9 +897,8 @@ impl Agent<'_> {
                         "\nWeb search: choose a service in /search."
                     ));
                 }
-                if !self
-                    .state
-                    .active_provider(DialogMode::Agent)
+                if !resolved_provider
+                    .as_ref()
                     .is_some_and(|provider| provider.vision)
                 {
                     details.push_str(tr!(
@@ -1026,53 +1058,60 @@ pub(super) fn slash_command(text: &str) -> bool {
 
 pub(super) fn choose_reasoning(
     screen: &mut ui::Screen,
-    state: &State,
-    choice: Option<&model_config::Choice>,
-) -> Result<Option<Reasoning>> {
-    let Some(model) =
-        model_config::selected_index(state, choice)?.and_then(|index| state.models.get(index))
-    else {
-        screen.notice(tr!("Выбери модель в /model.", "Choose a model in /model."));
-        return Ok(None);
-    };
-    let connection = state.connection(model.connection).context(tr!(
-        "Подключение модели не найдено",
-        "Missing model connection"
-    ))?;
-    screen.reasoning(
-        model.settings.reasoning,
-        &model.settings.available_reasoning(connection),
-    )
+    resolved: &effort::Resolved,
+    allow_edit: bool,
+) -> Result<Option<ui::ReasoningPick>> {
+    screen.reasoning(resolved.provider.reasoning, &resolved.allowed, allow_edit)
 }
 
-pub(super) fn set_reasoning(
-    state: &mut State,
-    choice: Option<&model_config::Choice>,
+pub(super) fn set_session_reasoning(
+    resolved: &effort::Resolved,
+    efforts: &mut effort::Efforts,
     level: Reasoning,
 ) -> Result<()> {
-    let index = model_config::selected_index(state, choice)?
-        .context(tr!("Модель не выбрана", "No model selected"))?;
-    let saved = &state.models[index];
-    let connection = state.connection(saved.connection).context(tr!(
-        "Подключение модели не найдено",
-        "Missing model connection"
-    ))?;
-    let mut provider = saved.settings.resolve(connection, DialogMode::Agent);
     ensure!(
-        state.models[index]
-            .settings
-            .available_reasoning(&provider.connection)
-            .contains(&level),
+        resolved.allowed.contains(&level),
         "{}",
         tr!(
             "Этот уровень не включён для модели. Настрой его через /model → F3.",
             "This level is not enabled for the model. Configure it in /model → F3."
         )
     );
+    let mut provider = resolved.provider.clone();
     provider.reasoning = level;
     apply_reasoning(&provider, &mut json!({}))?;
-    state.models[index].settings.reasoning = level;
+    efforts.set(provider.connection.id, &provider.model, level);
     Ok(())
+}
+
+pub(super) fn edit_available_reasoning(
+    screen: &mut ui::Screen,
+    state: &mut State,
+    files: &mut model_config::ModelFiles,
+    history: &mut Vec<Message>,
+    resolved: &effort::Resolved,
+) -> Result<bool> {
+    let before = model_config::Snapshot::capture(state);
+    let saved = state
+        .models
+        .get(resolved.saved_index)
+        .context(tr!("Модель не найдена", "Model not found"))?;
+    let connection = state
+        .connection(saved.connection)
+        .context(tr!("Провайдер модели не найден", "Missing model provider"))?
+        .clone();
+    let mut draft = saved.settings.clone();
+    if !screen.edit_reasoning_levels_direct(&mut draft, &connection)? {
+        return Ok(false);
+    }
+    state.models[resolved.saved_index].settings = draft;
+    if let Err(error) = files.write(state) {
+        before.restore(state);
+        screen.notice("");
+        chat_error(history, tr!("Конфиг моделей", "Model configuration"), error);
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 pub(super) fn init_document(directory: &Path) -> Result<Option<(PathBuf, String)>> {
@@ -1217,29 +1256,13 @@ pub(super) fn no_model_label(state: &State) -> &'static str {
     }
 }
 
-pub(super) fn change_reasoning(
-    state: &mut State,
-    files: &mut model_config::ModelFiles,
-    choice: Option<&model_config::Choice>,
-    level: Reasoning,
-) -> Result<()> {
-    let before = model_config::Snapshot::capture(state);
-    set_reasoning(state, choice, level)?;
-    if let Err(error) = files.write(state) {
-        before.restore(state);
-        return Err(error);
-    }
-    Ok(())
-}
-
 pub(super) fn live_reasoning(
     screen: &mut ui::Screen,
-    state: &mut State,
-    files: &mut model_config::ModelFiles,
-    choice: Option<&model_config::Choice>,
+    resolved: &effort::Resolved,
+    efforts: &mut effort::Efforts,
     level: Reasoning,
 ) -> bool {
-    match change_reasoning(state, files, choice, level) {
+    match set_session_reasoning(resolved, efforts, level) {
         Ok(()) => {
             screen.notice(tr!(
                 "Рассуждение применится к следующему запросу.",
