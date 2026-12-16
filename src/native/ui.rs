@@ -799,7 +799,7 @@ impl Screen {
                                     &format!("{name} "),
                                 );
                                 self.menu_closed = true;
-                            } else if let Some(command) = self.complete(name) {
+                            } else if let Some(command) = self.complete(directory, name) {
                                 if super::catalog::parse(&command)
                                     .is_some_and(|(key, _)| key == "/status")
                                 {
@@ -1044,8 +1044,8 @@ impl Screen {
                             }
                         }
                         KeyCode::Enter | KeyCode::Tab if !items.is_empty() => {
-                            if let Some(command) =
-                                self.complete(&items[self.selected.min(items.len() - 1)].0)
+                            if let Some(command) = self
+                                .complete(directory, &items[self.selected.min(items.len() - 1)].0)
                             {
                                 return Ok(StreamControl::Command(command));
                             }
@@ -1254,7 +1254,7 @@ impl Screen {
             .collect()
     }
 
-    fn complete(&mut self, item: &str) -> Option<String> {
+    fn complete(&mut self, directory: &Path, item: &str) -> Option<String> {
         let prefix = self.draft.completion_prefix();
         if let Some(rest) = item.strip_prefix('@') {
             if let Some(query) = super::attachment_prefix(prefix.rsplit('\n').next().unwrap_or(""))
@@ -1265,8 +1265,38 @@ impl Screen {
                     self.menu_closed = false;
                 } else {
                     let clean = rest.trim_matches('"').to_owned();
-                    self.draft.replace_tail_part(remove, Part::File(clean));
-                    self.menu_closed = true;
+                    match super::files::inspect(directory, &clean) {
+                        Ok(super::files::Kind::Directory) => {
+                            let dir_token = if clean.contains(char::is_whitespace) {
+                                format!("@\"{clean}/")
+                            } else {
+                                format!("@{clean}/")
+                            };
+                            self.draft.replace_tail_text(remove, &dir_token);
+                            self.menu_closed = false;
+                        }
+                        Ok(super::files::Kind::Large(size)) => {
+                            let part = if self.dialog_mode() == DialogMode::Agent {
+                                Part::Reference { path: clean, size }
+                            } else {
+                                Part::File(clean)
+                            };
+                            self.draft.replace_tail_part(remove, part);
+                            self.menu_closed = true;
+                        }
+                        Ok(super::files::Kind::Text) => {
+                            self.draft.replace_tail_part(remove, Part::File(clean));
+                            self.menu_closed = true;
+                        }
+                        Ok(super::files::Kind::Image) => {
+                            self.draft.replace_tail_part(remove, Part::File(clean));
+                            self.menu_closed = true;
+                        }
+                        Err(error) => {
+                            self.notice(&error.to_string());
+                            self.menu_closed = true;
+                        }
+                    }
                 }
             }
             return None;

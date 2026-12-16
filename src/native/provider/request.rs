@@ -339,6 +339,20 @@ pub(in crate::native) fn prepare_work_request_with_extensions(
     if total > compact::HISTORY_BYTES {
         return Err(compact::HistoryTooLarge.into());
     }
+    if let Some(last_user) = history
+        .iter()
+        .rev()
+        .find(|message| message.role == "user" && !message.content.starts_with("Tool result"))
+    {
+        ensure!(
+            super::super::draft::serialized_text_bytes(&last_user.content)
+                <= super::super::draft::MESSAGE_LIMIT,
+            tr!(
+                "Сообщение пользователя после JSON-упаковки превышает 512 КиБ.",
+                "The JSON-serialized user message exceeds 512 KiB."
+            )
+        );
+    }
     let mut messages: Vec<Value> = history
         .iter()
         .filter(|message| message.for_provider())

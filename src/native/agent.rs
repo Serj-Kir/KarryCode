@@ -525,7 +525,9 @@ impl<'a> Agent<'a> {
             if self.planning && !continuing {
                 self.proposed_plan = None;
             }
-            let Some((content, display)) = self.user_message(command, &input, implementation)
+            let tools_enabled = !self.recovery && turn_mode == DialogMode::Agent;
+            let Some((content, display, pending_draft)) =
+                self.user_message(command, &input, implementation, tools_enabled)
             else {
                 continue;
             };
@@ -537,6 +539,55 @@ impl<'a> Agent<'a> {
                     display,
                     ..Default::default()
                 });
+                // Pre-check serialized message size & model input budget before starting turn so a failed draft is preserved intact.
+                let mut check_mode =
+                    self.state
+                        .request_mode(&turn_provider, self.diagnose, self.planning);
+                check_mode.headless = self.screen.is_headless();
+                check_mode.creator = self.authoring && !self.diagnose && !self.planning;
+                check_mode.browser = self.browser_enabled;
+                check_mode.mcp = !self.hub.tools().is_empty();
+                let check_extra = turn_context(
+                    &self.skills,
+                    &self.hub,
+                    directory,
+                    self.screen.permission_mode(),
+                    &self.plan,
+                    check_mode,
+                    &preferences,
+                );
+                let check_tools =
+                    if turn_provider.chat_only || self.state.settings.extensions.is_empty() {
+                        Vec::new()
+                    } else {
+                        extensions::Registry::load(
+                            self.root,
+                            directory,
+                            &self.state.settings.extensions,
+                        )
+                        .tools(check_mode)
+                    };
+                let precheck = prepare_work_request_with_extensions(
+                    &turn_provider,
+                    &self.history,
+                    check_mode,
+                    &check_extra,
+                    &self.wire,
+                    &check_tools,
+                );
+                if precheck.is_err() && !compact::needed(&turn_provider, &precheck) {
+                    let error = precheck.unwrap_err();
+                    self.history.pop();
+                    chat_error(
+                        &mut self.history,
+                        tr!("Параметры запроса", "Request setup"),
+                        error,
+                    );
+                    if let Some(draft) = pending_draft {
+                        self.screen.restore_draft(draft);
+                    }
+                    continue;
+                }
             }
             self.resume_turn = false;
             self.screen.begin_turn(submitted_at);
@@ -553,12 +604,13 @@ impl<'a> Agent<'a> {
         command: &str,
         input: &str,
         implementation: Option<String>,
-    ) -> Option<(String, Option<String>)> {
+        tools: bool,
+    ) -> Option<(String, Option<String>, Option<draft::Draft>)> {
         let draft = self.screen.take_draft();
         if self.recovery {
             if let Some(draft) = draft {
-                return match draft.prepare_interactive(&self.directory, true) {
-                    Ok(message) => Some(message),
+                return match draft.prepare_recovery() {
+                    Ok(prepared) => Some((prepared.content, prepared.display, Some(draft))),
                     Err(error) => {
                         chat_error(&mut self.history, tr!("Вложение", "Attachment"), error);
                         self.screen.restore_draft(draft);
@@ -566,7 +618,7 @@ impl<'a> Agent<'a> {
                     }
                 };
             }
-            return Some((input.to_owned(), None));
+            return Some((input.to_owned(), None, None));
         }
         let message = if let Some(plan) = implementation {
             (
@@ -575,6 +627,7 @@ impl<'a> Agent<'a> {
                     "Implement the approved plan. Follow the current permissions and verify the result.\n\n{plan}"
                 ),
                 Some(tr!("Начать реализацию плана", "Start implementing the plan").into()),
+                None,
             )
         } else if let Some(skill_request) = command.strip_prefix("/skill ") {
             let (name, task) = skill_request.split_once(' ').unwrap_or((skill_request, ""));
@@ -587,6 +640,7 @@ impl<'a> Agent<'a> {
                 Ok(guide) => (
                     format!("Use the {name} skill. Task: {task}\n\nSkill instructions:\n{guide}"),
                     Some(input.to_owned()),
+                    None,
                 ),
                 Err(error) => {
                     self.screen.notice(&error.to_string());
@@ -594,8 +648,8 @@ impl<'a> Agent<'a> {
                 }
             }
         } else if let Some(draft) = draft {
-            match draft.prepare_interactive(&self.directory, false) {
-                Ok(message) => message,
+            match draft::prepare(&self.directory, &draft, tools) {
+                Ok(prepared) => (prepared.content, prepared.display, Some(draft)),
                 Err(error) => {
                     chat_error(&mut self.history, tr!("Вложение", "Attachment"), error);
                     self.screen.restore_draft(draft);
@@ -604,7 +658,7 @@ impl<'a> Agent<'a> {
             }
         } else {
             match attach_files(&self.directory, input, &[]) {
-                Ok(message) => message,
+                Ok((content, display)) => (content, display, None),
                 Err(error) => {
                     chat_error(&mut self.history, tr!("Вложение", "Attachment"), error);
                     return None;

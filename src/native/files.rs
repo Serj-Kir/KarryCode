@@ -7,6 +7,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum Kind {
+    Directory,
+    Text,
+    Large(u64),
+    Image,
+}
+
+const TEXT_ATTACHMENT_LIMIT: u64 = 64 * 1024;
+const PROBE_BYTES: usize = 8 * 1024;
+
 pub(super) fn attachment_prefix(input: &str) -> Option<&str> {
     let index = input.rmatch_indices('@').find_map(|(index, _)| {
         (index == 0 || input[..index].ends_with(char::is_whitespace)).then_some(index)
@@ -53,13 +64,20 @@ pub(super) fn attachment_choices(root: &Path, query: &str) -> Vec<(String, &'sta
                     format!("@{path}/")
                 };
                 Some((0, value, tr!("Папка", "Folder")))
-            } else if metadata.is_file() && metadata.len() <= 64 * 1024 {
+            } else if metadata.is_file() {
                 let value = if path.contains(char::is_whitespace) {
                     format!("@\"{path}\"")
                 } else {
                     format!("@{path}")
                 };
-                Some((1, value, tr!("Файл", "File")))
+                let label = if has_image_extension(&path) {
+                    tr!("Изображение", "Image")
+                } else if metadata.len() <= TEXT_ATTACHMENT_LIMIT {
+                    tr!("Файл", "File")
+                } else {
+                    tr!("Большой файл", "Large file")
+                };
+                Some((1, value, label))
             } else {
                 None
             }
@@ -124,7 +142,7 @@ pub(super) fn attach_files(
         display.push_str(&paste_label(text.lines().count().max(1)));
     }
     ensure!(
-        output.len() <= 512 * 1024,
+        super::draft::serialized_text_bytes(&output) <= super::draft::MESSAGE_LIMIT,
         tr!(
             "Сообщение и вложения превышают 512 КиБ.",
             "The message and attachments exceed 512 KiB."
@@ -134,9 +152,68 @@ pub(super) fn attach_files(
     Ok((output, display))
 }
 
+fn has_image_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+        })
+}
+
+fn is_png_or_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
+fn is_known_binary_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(b"GIF8")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+pub(in crate::native) fn check_not_credentials(path: &Path) -> Result<()> {
+    ensure!(
+        !path.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy();
+            name.eq_ignore_ascii_case(".env")
+                || name.to_ascii_lowercase().starts_with(".env.")
+                || matches!(name.as_ref(), ".git" | "profile" | "auth.json")
+        }),
+        tr!(
+            "Этот файл может содержать данные входа",
+            "This file may contain credentials"
+        )
+    );
+    Ok(())
+}
+
+fn map_path_io(error: std::io::Error, relative: &str) -> anyhow::Error {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => anyhow::anyhow!(
+            "{}",
+            trf!("Путь не найден: {}", "Path not found: {}", relative)
+        ),
+        std::io::ErrorKind::PermissionDenied => anyhow::anyhow!(
+            "{}",
+            trf!("Нет доступа к пути: {}", "Permission denied: {}", relative)
+        ),
+        _ => anyhow::Error::new(error),
+    }
+}
+
 pub(super) fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
     let path = Path::new(relative);
-    ensure!(!permissions::protected(path), "Protected project path");
+    ensure!(
+        !permissions::protected(path),
+        tr!(
+            "Защищённый путь проекта недоступен",
+            "Protected project path"
+        )
+    );
     ensure!(
         !path.is_absolute()
             && path.components().all(|c| matches!(
@@ -152,12 +229,15 @@ pub(super) fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
     let mut target = root.clone();
     for part in path.components() {
         target.push(part);
+        let meta = fs::symlink_metadata(&target).map_err(|err| map_path_io(err, relative))?;
         ensure!(
-            !crate::safe_files::is_link(&fs::symlink_metadata(&target)?),
+            !crate::safe_files::is_link(&meta),
             tr!("Переход по ссылкам отключён", "Links are not followed")
         );
     }
-    let target = target.canonicalize()?;
+    let target = target
+        .canonicalize()
+        .map_err(|err| map_path_io(err, relative))?;
     ensure!(
         target.starts_with(root),
         tr!(
@@ -167,34 +247,137 @@ pub(super) fn safe_path(root: &Path, relative: &str) -> Result<PathBuf> {
     );
     Ok(target)
 }
-pub(super) fn read_file(root: &Path, relative: &str) -> Result<String> {
+
+pub(in crate::native) fn inspect(root: &Path, relative: &str) -> Result<Kind> {
     let path = safe_path(root, relative)?;
+    check_not_credentials(&path)?;
+    let meta = fs::metadata(&path).map_err(|err| map_path_io(err, relative))?;
+    if meta.is_dir() {
+        return Ok(Kind::Directory);
+    }
     ensure!(
-        path.is_file() && fs::metadata(&path)?.len() <= 64 * 1024,
+        meta.is_file(),
         tr!(
-            "Выбери текстовый файл до 64 КиБ",
-            "Choose a text file up to 64 KiB"
+            "Этот объект не является обычным файлом",
+            "This path is not a regular file"
+        )
+    );
+    let len = meta.len();
+    let sample_limit = if len <= TEXT_ATTACHMENT_LIMIT {
+        (TEXT_ATTACHMENT_LIMIT + 1) as usize
+    } else {
+        PROBE_BYTES
+    };
+    let mut file = fs::File::open(&path).map_err(|err| map_path_io(err, relative))?;
+    let mut sample = Vec::with_capacity(sample_limit.min(len as usize));
+    file.by_ref()
+        .take(sample_limit as u64)
+        .read_to_end(&mut sample)
+        .map_err(|err| map_path_io(err, relative))?;
+    if is_png_or_jpeg(&sample) {
+        return Ok(Kind::Image);
+    }
+    ensure!(
+        !sample.contains(&0),
+        tr!(
+            "Файл содержит двоичные данные (NUL) и не может быть приложен как текст",
+            "File contains binary data (NUL) and cannot be attached as text"
         )
     );
     ensure!(
-        !path.components().any(|part| {
-            let name = part.as_os_str().to_string_lossy();
-            name.eq_ignore_ascii_case(".env")
-                || name.to_ascii_lowercase().starts_with(".env.")
-                || matches!(name.as_ref(), ".git" | "profile" | "auth.json")
-        }),
+        !is_known_binary_magic(&sample),
         tr!(
-            "Этот файл может содержать данные входа",
-            "This file may contain credentials"
+            "Неподдерживаемый двоичный формат файла",
+            "Unsupported binary file format"
         )
     );
+    if len <= TEXT_ATTACHMENT_LIMIT && (sample.len() as u64) <= TEXT_ATTACHMENT_LIMIT {
+        ensure!(
+            std::str::from_utf8(&sample).is_ok(),
+            tr!("Файл не в кодировке UTF-8", "File is not valid UTF-8")
+        );
+        Ok(Kind::Text)
+    } else {
+        if let Err(err) = std::str::from_utf8(&sample) {
+            ensure!(
+                err.error_len().is_none(),
+                tr!("Файл не в кодировке UTF-8", "File is not valid UTF-8")
+            );
+        }
+        Ok(Kind::Large(len))
+    }
+}
+
+pub(in crate::native) fn read_excerpt(
+    root: &Path,
+    relative: &str,
+    max_bytes: usize,
+) -> Result<(String, u64, bool)> {
+    let path = safe_path(root, relative)?;
+    check_not_credentials(&path)?;
+    let meta = fs::metadata(&path).map_err(|err| map_path_io(err, relative))?;
+    ensure!(
+        meta.is_file(),
+        tr!("Путь указывает не на файл", "Path is not a regular file")
+    );
+    let total = meta.len();
+    let cap = max_bytes.min(TEXT_ATTACHMENT_LIMIT as usize);
+    let mut bytes = Vec::with_capacity(cap.min(total as usize));
+    fs::File::open(&path)
+        .map_err(|err| map_path_io(err, relative))?
+        .take(cap as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|err| map_path_io(err, relative))?;
+    ensure!(
+        !bytes.contains(&0),
+        tr!(
+            "Файл содержит двоичные данные (NUL)",
+            "File contains binary data (NUL)"
+        )
+    );
+    let valid_end = match std::str::from_utf8(&bytes) {
+        Ok(_) => bytes.len(),
+        Err(err) if err.error_len().is_none() => err.valid_up_to(),
+        Err(_) => anyhow::bail!(tr!("Файл не в кодировке UTF-8", "File is not valid UTF-8")),
+    };
+    bytes.truncate(valid_end);
+    let text = String::from_utf8(bytes)?;
+    let truncated = (text.len() as u64) < total;
+    Ok((text, total, truncated))
+}
+
+pub(super) fn read_file(root: &Path, relative: &str) -> Result<String> {
+    match inspect(root, relative)? {
+        Kind::Directory => anyhow::bail!(tr!(
+            "Это папка, а не файл. Открой её в списке, чтобы выбрать файл внутри.",
+            "This path is a directory, not a file. Open it to choose a file inside."
+        )),
+        Kind::Large(size) => anyhow::bail!(
+            "{}",
+            trf!(
+                "Файл слишком велик для прямой вставки ({} байт, лимит 64 КиБ). Используй ссылку или чтение диапазона.",
+                "File exceeds the 64 KiB direct limit ({} bytes). Use a file reference or range read.",
+                size
+            )
+        ),
+        Kind::Image => anyhow::bail!(tr!(
+            "Это изображение, а не текстовый файл.",
+            "This file is an image, not a text file."
+        )),
+        Kind::Text => {}
+    }
+    let path = safe_path(root, relative)?;
+    check_not_credentials(&path)?;
     let mut content = String::new();
     fs::File::open(path)?
-        .take(64 * 1024 + 1)
+        .take(TEXT_ATTACHMENT_LIMIT + 1)
         .read_to_string(&mut content)?;
     ensure!(
-        content.len() <= 64 * 1024 && !content.contains('\0'),
-        "Expected a text file up to 64 KiB"
+        (content.len() as u64) <= TEXT_ATTACHMENT_LIMIT && !content.contains('\0'),
+        tr!(
+            "Файл превышает 64 КиБ или содержит двоичные данные",
+            "Expected a UTF-8 text file up to 64 KiB"
+        )
     );
     Ok(content)
 }
@@ -379,6 +562,19 @@ mod tests {
         let display = display.unwrap();
         assert!(display.contains("@notes.md") && display.contains('6'));
         assert!(!display.contains("attachment body") && !display.contains("@this-is-literal"));
+        Ok(())
+    }
+
+    #[test]
+    fn tui12_04_range() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        std::fs::write(root.join("a"), "x".repeat(65536))?;
+        assert_eq!(inspect(root, "a")?, Kind::Text);
+        std::fs::write(root.join("a"), "я\n".repeat(24000))?;
+        assert_eq!(inspect(root, "a")?, Kind::Large(72000));
+        let args = serde_json::json!({"path":"a","offset":23999,"limit":1});
+        assert_eq!(crate::native::project_tools::read(root, &args)?, "24000: я");
         Ok(())
     }
 }

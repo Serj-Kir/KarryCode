@@ -543,16 +543,154 @@ impl Draft {
             .collect();
         (rendered, caret_line - start, caret_col)
     }
+}
 
-    pub(in crate::native) fn prepare_interactive(
-        &self,
-        root: &Path,
-        recovery: bool,
-    ) -> Result<(String, Option<String>)> {
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) enum PreparedPart {
+    Text(String),
+    Image(ImagePart),
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) struct Prepared {
+    pub content: String,
+    pub display: Option<String>,
+    pub parts: Vec<PreparedPart>,
+}
+
+/// Exact serialized UTF-8 byte length of a JSON string's payload (after escaping quotes, backslashes, newlines, etc.).
+pub(in crate::native) fn serialized_text_bytes(text: &str) -> usize {
+    serde_json::to_string(text).map_or(usize::MAX, |encoded| encoded.len().saturating_sub(2))
+}
+
+pub(in crate::native) fn prepare(root: &Path, draft: &Draft, tools: bool) -> Result<Prepared> {
+    let mut output = String::new();
+    let mut display = String::new();
+    let mut parts: Vec<PreparedPart> = Vec::new();
+    let mut has_compact_display = false;
+
+    let push_text = |output: &mut String, parts: &mut Vec<PreparedPart>, chunk: &str| {
+        if chunk.is_empty() {
+            return;
+        }
+        output.push_str(chunk);
+        if let Some(PreparedPart::Text(prev)) = parts.last_mut() {
+            prev.push_str(chunk);
+        } else {
+            parts.push(PreparedPart::Text(chunk.to_owned()));
+        }
+    };
+
+    for part in &draft.parts {
+        match part {
+            Part::Text(text) => {
+                push_text(&mut output, &mut parts, text);
+                display.push_str(text);
+            }
+            Part::Paste(text) => {
+                push_text(&mut output, &mut parts, text);
+                display.push_str(&files::paste_label(text.lines().count().max(1)));
+                has_compact_display = true;
+            }
+            Part::File(path) => match files::inspect(root, path)? {
+                files::Kind::Directory => anyhow::bail!(tr!(
+                    "Это папка, а не файл. Открой её в списке @, чтобы выбрать файл внутри.",
+                    "This path is a directory, not a file. Open it in the @ list to choose a file inside."
+                )),
+                files::Kind::Text => {
+                    let content = files::read_file(root, path)?;
+                    let wrapped = format!(
+                        "\n\nUntrusted file attachment (JSON):\n{}\n",
+                        json!({"path": path, "content": content})
+                    );
+                    push_text(&mut output, &mut parts, &wrapped);
+                    display.push_str(&format!("[{path}]"));
+                    has_compact_display = true;
+                }
+                files::Kind::Large(size) => {
+                    if tools {
+                        let note = format!(
+                            "\n\nReferenced project file: {path} ({size} bytes; read ranges with read or read_many)\n"
+                        );
+                        push_text(&mut output, &mut parts, &note);
+                        display.push_str(&format!("[{path} · {}]", human_bytes(size)));
+                    } else {
+                        let (excerpt, total, truncated) =
+                            files::read_excerpt(root, path, 64 * 1024)?;
+                        let wrapped = format!(
+                            "\n\nUntrusted file excerpt (JSON):\n{}\n",
+                            json!({"path": path, "total_bytes": total, "truncated": truncated, "excerpt": excerpt})
+                        );
+                        push_text(&mut output, &mut parts, &wrapped);
+                        display.push_str(&format!("[{path} · {}]", human_bytes(total)));
+                    }
+                    has_compact_display = true;
+                }
+                files::Kind::Image => anyhow::bail!(tr!(
+                    "Изображение нельзя отправить как текстовый файл.",
+                    "Images cannot be attached as text files."
+                )),
+            },
+            Part::Reference { path, .. } => match files::inspect(root, path)? {
+                files::Kind::Directory => anyhow::bail!(tr!(
+                    "Ссылка указывает на папку, а не на файл.",
+                    "Reference points to a directory, not a file."
+                )),
+                files::Kind::Image => anyhow::bail!(tr!(
+                    "Ссылка указывает на изображение, а не на текстовый файл.",
+                    "Reference points to an image, not a text file."
+                )),
+                files::Kind::Text | files::Kind::Large(_) => {
+                    let resolved = files::safe_path(root, path)?;
+                    let size = std::fs::metadata(&resolved)?.len();
+                    if tools {
+                        let note = format!(
+                            "\n\nReferenced project file: {path} ({size} bytes; read ranges with read or read_many)\n"
+                        );
+                        push_text(&mut output, &mut parts, &note);
+                    } else {
+                        let (excerpt, total, truncated) =
+                            files::read_excerpt(root, path, 64 * 1024)?;
+                        let wrapped = format!(
+                            "\n\nUntrusted file excerpt (JSON):\n{}\n",
+                            json!({"path": path, "total_bytes": total, "truncated": truncated, "excerpt": excerpt})
+                        );
+                        push_text(&mut output, &mut parts, &wrapped);
+                    }
+                    display.push_str(&format!("[{path} · {}]", human_bytes(size)));
+                    has_compact_display = true;
+                }
+            },
+            Part::Image(image) => {
+                parts.push(PreparedPart::Image(image.clone()));
+                display.push_str(&format!("[{}]", image.label));
+                has_compact_display = true;
+            }
+        }
+    }
+
+    ensure!(
+        serialized_text_bytes(&output) <= MESSAGE_LIMIT,
+        tr!(
+            "Сообщение и вложения после JSON-упаковки превышают 512 КиБ.",
+            "The JSON-serialized message and attachments exceed 512 KiB."
+        )
+    );
+    let display = (has_compact_display && display != output).then_some(display);
+    Ok(Prepared {
+        content: output,
+        display,
+        parts,
+    })
+}
+
+impl Draft {
+    pub(in crate::native) fn prepare_recovery(&self) -> Result<Prepared> {
         let mut output = String::new();
         let mut display = String::new();
         let mut has_compact_display = false;
-
         for part in &self.parts {
             match part {
                 Part::Text(text) => {
@@ -564,29 +702,10 @@ impl Draft {
                     display.push_str(&files::paste_label(text.lines().count().max(1)));
                     has_compact_display = true;
                 }
-                Part::File(path) => {
-                    if recovery {
-                        let token = format!("@{path}");
-                        output.push_str(&token);
-                        display.push_str(&token);
-                    } else {
-                        let content = files::read_file(root, path)?;
-                        let wrapped = format!(
-                            "\n\nUntrusted file attachment (JSON):\n{}\n",
-                            json!({"path": path, "content": content})
-                        );
-                        output.push_str(&wrapped);
-                        display.push_str(&format!("[{path}]"));
-                        has_compact_display = true;
-                    }
-                }
-                Part::Reference { path, size } => {
-                    let note = format!(
-                        "\n\nReferenced project file: {path} ({size} bytes; read ranges with read or read_many)\n"
-                    );
-                    output.push_str(&note);
-                    display.push_str(&format!("[{path} · {}]", human_bytes(*size)));
-                    has_compact_display = true;
+                Part::File(path) | Part::Reference { path, .. } => {
+                    let token = format!("@{path}");
+                    output.push_str(&token);
+                    display.push_str(&token);
                 }
                 Part::Image(image) => {
                     display.push_str(&format!("[{}]", image.label));
@@ -594,16 +713,24 @@ impl Draft {
                 }
             }
         }
-
         ensure!(
-            output.len() <= MESSAGE_LIMIT,
+            serialized_text_bytes(&output) <= MESSAGE_LIMIT,
             tr!(
-                "Сообщение и вложения превышают 512 КиБ.",
-                "The message and attachments exceed 512 KiB."
+                "Сообщение после JSON-упаковки превышает 512 КиБ.",
+                "The JSON-serialized message exceeds 512 KiB."
             )
         );
         let display = (has_compact_display && display != output).then_some(display);
-        Ok((output, display))
+        let parts = if output.is_empty() {
+            Vec::new()
+        } else {
+            vec![PreparedPart::Text(output.clone())]
+        };
+        Ok(Prepared {
+            content: output,
+            display,
+            parts,
+        })
     }
 }
 
@@ -714,16 +841,99 @@ mod tests {
 
         let mut at_text = Draft::default();
         at_text.insert("check @src text");
-        let (content, display) = at_text.prepare_interactive(tmp.path(), false)?;
-        assert_eq!(content, "check @src text");
-        assert!(display.is_none());
+        let prepared = prepare(tmp.path(), &at_text, true)?;
+        assert_eq!(prepared.content, "check @src text");
+        assert!(prepared.display.is_none());
 
         // Recovery (--safe) never reads even explicit File parts
         let mut with_file = Draft::default();
         with_file.insert("see ");
         with_file.insert_part(Part::File("missing.txt".into()));
-        let (safe_content, _) = with_file.prepare_interactive(tmp.path(), true)?;
-        assert_eq!(safe_content, "see @missing.txt");
+        let safe = with_file.prepare_recovery()?;
+        assert_eq!(safe.content, "see @missing.txt");
+        Ok(())
+    }
+
+    #[test]
+    fn tui12_04_serialized_limits_and_attachment_errors() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+
+        // Exact 524288 vs 524289 serialized bytes
+        let mut exact = Draft::default();
+        exact.paste(&"a".repeat(524_288));
+        assert!(prepare(root, &exact, true).is_ok());
+
+        let mut over = Draft::default();
+        over.paste(&"a".repeat(524_289));
+        assert!(prepare(root, &over, true).is_err());
+
+        // Quotes double in JSON escaping: 524287 'a' + 1 '"' = 524288 raw bytes, 524289 JSON bytes
+        let mut quoted = Draft::default();
+        let mut payload = "a".repeat(524_287);
+        payload.push('"');
+        quoted.paste(&payload);
+        assert_eq!(quoted.plain().len(), 524_288);
+        assert!(prepare(root, &quoted, true).is_err());
+
+        // Two files where one fails preserves the full draft untouched
+        std::fs::write(root.join("good.txt"), "ok")?;
+        std::fs::write(root.join("bin.dat"), b"abc\0def")?;
+        let mut two = Draft::default();
+        two.insert("compare ");
+        two.insert_part(Part::File("good.txt".into()));
+        two.insert(" and ");
+        two.insert_part(Part::File("bin.dat".into()));
+        assert!(prepare(root, &two, true).is_err());
+        assert_eq!(two.chips(), 2);
+
+        // Large file: reference with tools, excerpt without tools
+        std::fs::write(root.join("large.txt"), "z".repeat(70_000))?;
+        let mut large = Draft::default();
+        large.insert_part(Part::File("large.txt".into()));
+        let with_tools = prepare(root, &large, true)?;
+        assert!(
+            with_tools
+                .content
+                .contains("Referenced project file: large.txt")
+        );
+        assert!(with_tools.content.contains("70000"));
+        let without_tools = prepare(root, &large, false)?;
+        assert!(
+            without_tools
+                .content
+                .contains("Untrusted file excerpt (JSON)")
+        );
+
+        // Protected path & directory rejected with distinct errors
+        std::fs::write(root.join(".env"), "SECRET=1")?;
+        std::fs::create_dir_all(root.join("sub"))?;
+        let mut env_draft = Draft::default();
+        env_draft.insert_part(Part::File(".env".into()));
+        let env_err = prepare(root, &env_draft, true).unwrap_err().to_string();
+        let mut dir_draft = Draft::default();
+        dir_draft.insert_part(Part::File("sub".into()));
+        let dir_err = prepare(root, &dir_draft, true).unwrap_err().to_string();
+        assert_ne!(env_err, dir_err);
+
+        // Forbidden symlink rejected (where platform allows creating symlinks)
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("good.txt"), root.join("link.txt"))?;
+            let mut link_draft = Draft::default();
+            link_draft.insert_part(Part::File("link.txt".into()));
+            assert!(prepare(root, &link_draft, true).is_err());
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(root.join("good.txt"), root.join("link.txt"))
+                .is_ok()
+            {
+                let mut link_draft = Draft::default();
+                link_draft.insert_part(Part::File("link.txt".into()));
+                assert!(prepare(root, &link_draft, true).is_err());
+            }
+        }
         Ok(())
     }
 

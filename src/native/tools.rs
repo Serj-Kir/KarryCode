@@ -198,14 +198,14 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
     let integer = json!({"type":"integer"});
     let (description, mut schema) = match name {
         "read" => (
-            "Read a project file; offset (0-based line) and limit select lines.",
+            "Read a project file (up to 64 KiB directly; pass 0-based offset and limit to read line ranges of larger UTF-8 files).",
             object(
                 json!({"path":text,"offset":integer,"limit":integer}),
                 &["path"],
             ),
         ),
         "read_many" => (
-            "Read up to 12 UTF-8 project files or line ranges. Offset is zero based.",
+            "Read up to 12 UTF-8 project files or bounded line ranges (works on large files with offset and limit). Offset is zero based.",
             object(
                 json!({"files":{"type":"array","maxItems":12,"items":object(json!({
                 "path":text,"offset":integer,"limit":integer
