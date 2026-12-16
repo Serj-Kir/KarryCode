@@ -462,7 +462,11 @@ impl Draft {
         }
         let text = self.plain();
         let trimmed = text.trim();
-        trimmed.starts_with('/').then(|| trimmed.to_owned())
+        let first = trimmed.split_whitespace().next()?;
+        if !first.starts_with('/') || first.len() == 1 || first[1..].contains('/') {
+            return None;
+        }
+        Some(trimmed.to_owned())
     }
 
     /// Returns text immediately preceding the caret inside the active `Part::Text` (capped to 512 bytes).

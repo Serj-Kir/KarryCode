@@ -11,6 +11,7 @@ mod layout;
 #[cfg(test)]
 mod legacy_tests;
 mod models;
+mod picker;
 mod render;
 mod selection;
 pub(super) mod theme;
@@ -80,7 +81,12 @@ fn menu_items_in_scope(
     scope: super::catalog::Scope,
 ) -> Vec<(&'static str, &'static str)> {
     let typed = text.split_whitespace().last().unwrap_or("");
-    if closed || navigating || !typed.starts_with('/') || text.ends_with(char::is_whitespace) {
+    if closed
+        || navigating
+        || !typed.starts_with('/')
+        || typed[1..].contains('/')
+        || text.ends_with(char::is_whitespace)
+    {
         return Vec::new();
     }
     super::catalog::find(typed, scope)
@@ -498,6 +504,7 @@ pub struct Screen {
     layout: layout::Layout,
     hits: input::HitMap,
     focus: input::Focus,
+    picker: picker::Picker,
     overview_wanted: bool,
     draft_layout: Option<(u16, u16, super::draft::InlineLayout)>,
     caret_pos: (u16, u16),
@@ -602,6 +609,7 @@ impl Screen {
             layout: layout::Layout::default(),
             hits: input::HitMap::default(),
             focus: input::Focus::Editor,
+            picker: picker::Picker::default(),
             overview_wanted: false,
             draft_layout: None,
             caret_pos: (0, 0),
@@ -709,6 +717,7 @@ impl Screen {
         self.scroll = 0;
         self.selected = 0;
         self.menu_closed = false;
+        self.picker.close();
         self.armed = false;
         self.cache = None;
         self.selection = None;
@@ -803,7 +812,7 @@ impl Screen {
             redraw = true;
             let items = self.menu(directory);
             let count = items.len();
-            self.focus = if count > 0 {
+            self.focus = if self.picker.open || count > 0 {
                 input::Focus::Picker
             } else {
                 input::Focus::Editor
@@ -816,6 +825,12 @@ impl Screen {
                     input::UiAction::Resize(_, _) => {
                         self.hits.invalidate();
                         self.selection = None;
+                        continue;
+                    }
+                    input::UiAction::OpenCommands => {
+                        self.picker.open_over_draft();
+                        self.selection = None;
+                        self.armed = false;
                         continue;
                     }
                     input::UiAction::OpenAccess => {
@@ -831,8 +846,12 @@ impl Screen {
                         self.reasoning_details = !self.reasoning_details;
                         continue;
                     }
-                    input::UiAction::ClosePicker if count > 0 => {
-                        self.menu_closed = true;
+                    input::UiAction::ClosePicker => {
+                        if self.picker.open {
+                            self.picker.close();
+                        } else if count > 0 {
+                            self.menu_closed = true;
+                        }
                         self.armed = false;
                         continue;
                     }
@@ -842,6 +861,14 @@ impl Screen {
             match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
+                    if self.picker.open {
+                        if let Some(command) =
+                            self.handle_picker_key(key, false, model, directory)?
+                        {
+                            return Ok(Some(command));
+                        }
+                        continue;
+                    }
                     let mut edited = false;
                     match key.code {
                         KeyCode::F(6) => {
@@ -850,6 +877,20 @@ impl Screen {
                         _ if newline_key(key) => {
                             self.draft.insert("\n");
                             edited = true;
+                        }
+                        KeyCode::Tab if count == 0 => {
+                            let prefix = self.draft.completion_prefix();
+                            let scope = self.picker_scope(false);
+                            let matches = menu_items_in_scope(&prefix, false, false, scope);
+                            if let Some((name, _)) = matches.first() {
+                                let token = prefix.split_whitespace().last().unwrap_or("");
+                                self.draft.replace_tail_text(
+                                    token.graphemes(true).count(),
+                                    &format!("{name} "),
+                                );
+                                self.menu_closed = true;
+                            }
+                            continue;
                         }
                         KeyCode::Enter | KeyCode::Tab if count > 0 => {
                             let name = &items[self.selected.min(count - 1)].0;
@@ -1011,6 +1052,12 @@ impl Screen {
                         }
                         KeyCode::PageUp => self.scroll = self.scroll.saturating_add(10),
                         KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+                        KeyCode::Char('/') if text_key(key) && self.draft.is_empty() => {
+                            self.picker.open_from_slash();
+                            self.selection = None;
+                            self.armed = false;
+                            continue;
+                        }
                         KeyCode::Char(character) if text_key(key) && !character.is_control() => {
                             let mut buf = [0u8; 4];
                             self.draft.insert(character.encode_utf8(&mut buf));
@@ -1078,10 +1125,10 @@ impl Screen {
         if event::poll(Duration::from_millis(40))? {
             let ev = event::read()?;
             let items = self.menu(directory);
-            self.focus = if items.is_empty() {
-                input::Focus::Editor
-            } else {
+            self.focus = if self.picker.open || !items.is_empty() {
                 input::Focus::Picker
+            } else {
+                input::Focus::Editor
             };
             if let Some(action) = input::route(ev.clone(), &self.layout, &mut self.focus) {
                 match action {
@@ -1090,6 +1137,11 @@ impl Screen {
                     }
                     input::UiAction::Resize(_, _) => {
                         self.hits.invalidate();
+                        self.selection = None;
+                        return Ok(StreamControl::Continue);
+                    }
+                    input::UiAction::OpenCommands => {
+                        self.picker.open_over_draft();
                         self.selection = None;
                         return Ok(StreamControl::Continue);
                     }
@@ -1106,11 +1158,15 @@ impl Screen {
                         self.reasoning_details = !self.reasoning_details;
                         return Ok(StreamControl::Continue);
                     }
+                    input::UiAction::ClosePicker if self.picker.open => {
+                        self.picker.close();
+                        return Ok(StreamControl::Continue);
+                    }
                     _ => {}
                 }
             }
             match ev {
-                Event::Key(key) if key.code == KeyCode::Esc => {
+                Event::Key(key) if key.code == KeyCode::Esc && !self.picker.open => {
                     let release = cfg!(windows);
                     #[cfg(unix)]
                     let release = release || self.enhanced_keys;
@@ -1124,6 +1180,14 @@ impl Screen {
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
+                    if self.picker.open {
+                        if let Some(command) =
+                            self.handle_picker_key(key, true, model, directory)?
+                        {
+                            return Ok(StreamControl::Command(command));
+                        }
+                        return Ok(StreamControl::Continue);
+                    }
                     match key.code {
                         KeyCode::F(8) if self.desktop_active => {
                             return Ok(StreamControl::Command(super::desktop::STOP_COMMAND.into()));
@@ -1214,6 +1278,10 @@ impl Screen {
                             self.draft.kill_word();
                             self.selected = 0;
                             self.menu_closed = false;
+                        }
+                        KeyCode::Char('/') if text_key(key) && self.draft.is_empty() => {
+                            self.picker.open_from_slash();
+                            self.selection = None;
                         }
                         KeyCode::Char(character) if text_key(key) && !character.is_control() => {
                             let mut buf = [0u8; 4];
@@ -1351,8 +1419,123 @@ impl Screen {
         Some(receipt)
     }
 
+    fn picker_scope(&self, streaming: bool) -> super::catalog::Scope {
+        super::catalog::Scope::for_screen(
+            self.recovery,
+            self.planning,
+            if streaming {
+                super::catalog::Source::Streaming
+            } else {
+                super::catalog::Source::Input
+            },
+        )
+    }
+
+    fn handle_picker_key(
+        &mut self,
+        key: KeyEvent,
+        streaming: bool,
+        model: &str,
+        directory: &Path,
+    ) -> Result<Option<String>> {
+        let scope = self.picker_scope(streaming);
+        let matches = self.picker.matches(scope);
+        let rows = terminal::size().map_or(30, |(_, h)| h);
+        self.picker.sync(rows, matches.len());
+        match key.code {
+            KeyCode::Esc => {
+                self.picker.close();
+                Ok(None)
+            }
+            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                self.picker.close();
+                Ok(None)
+            }
+            KeyCode::Up => {
+                self.picker.step_wrap(-1);
+                Ok(None)
+            }
+            KeyCode::Down => {
+                self.picker.step_wrap(1);
+                Ok(None)
+            }
+            KeyCode::PageUp => {
+                self.picker.advance(-self.picker.page_size());
+                Ok(None)
+            }
+            KeyCode::PageDown => {
+                self.picker.advance(self.picker.page_size());
+                Ok(None)
+            }
+            KeyCode::Home => {
+                self.picker.home();
+                Ok(None)
+            }
+            KeyCode::End => {
+                self.picker.end();
+                Ok(None)
+            }
+            KeyCode::Backspace => {
+                if !self.picker.backspace() {
+                    self.picker.close();
+                }
+                Ok(None)
+            }
+            KeyCode::Char('u' | 'w') if key.modifiers == KeyModifiers::CONTROL => {
+                if !self.picker.clear_query() {
+                    self.picker.close();
+                }
+                Ok(None)
+            }
+            KeyCode::Tab => {
+                if let Some(entry) = matches.get(self.picker.selected)
+                    && self.picker.from_slash
+                {
+                    let key_text = entry.key;
+                    self.picker.close();
+                    self.draft.insert(&format!("{key_text} "));
+                } else {
+                    self.picker.step_wrap(1);
+                }
+                Ok(None)
+            }
+            KeyCode::Enter => {
+                let Some(entry) = matches.get(self.picker.selected) else {
+                    return Ok(None);
+                };
+                let cmd = entry.key.to_owned();
+                self.picker.close();
+                if !streaming && cmd == "/status" {
+                    self.status_panel(model, directory)?;
+                    return Ok(None);
+                }
+                self.submitted_draft = None;
+                Ok(Some(cmd))
+            }
+            KeyCode::Char(' ') if text_key(key) && self.picker.from_slash => {
+                let typed = format!("/{} ", self.picker.query);
+                self.picker.close();
+                self.draft.insert(&typed);
+                Ok(None)
+            }
+            KeyCode::Char('/')
+                if text_key(key) && self.picker.from_slash && !self.picker.query.is_empty() =>
+            {
+                let typed = format!("/{}/", self.picker.query);
+                self.picker.close();
+                self.draft.insert(&typed);
+                Ok(None)
+            }
+            KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
+                self.picker.push_char(ch);
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn menu(&self, directory: &Path) -> Vec<(String, &'static str)> {
-        if self.menu_closed || self.nav.is_some() {
+        if self.picker.open || self.menu_closed || self.nav.is_some() {
             return Vec::new();
         }
         let prefix = self.draft.completion_prefix();
@@ -1361,18 +1544,7 @@ impl Screen {
         {
             return super::attachment_choices(directory, query);
         }
-        if self.draft.has_newline() {
-            return Vec::new();
-        }
-        let scope = super::catalog::Scope::for_screen(
-            self.recovery,
-            self.planning,
-            super::catalog::Source::Input,
-        );
-        menu_items_in_scope(&prefix, false, false, scope)
-            .into_iter()
-            .map(|(name, description)| (name.to_owned(), description))
-            .collect()
+        Vec::new()
     }
 
     fn complete(&mut self, directory: &Path, item: &str) -> Option<String> {
@@ -1433,12 +1605,18 @@ impl Screen {
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 match input::route(Event::Mouse(mouse), &self.layout, &mut self.focus) {
-                    Some(input::UiAction::ScrollPicker(delta)) if menu_count > 0 => {
-                        if delta < 0 {
-                            self.selected =
-                                (self.selected.min(menu_count - 1) + menu_count - 1) % menu_count;
-                        } else {
-                            self.selected = (self.selected.min(menu_count - 1) + 1) % menu_count;
+                    Some(input::UiAction::ScrollPicker(delta)) => {
+                        if self.picker.open {
+                            self.picker.advance(if delta < 0 { -1 } else { 1 });
+                        } else if menu_count > 0 {
+                            if delta < 0 {
+                                self.selected = (self.selected.min(menu_count - 1) + menu_count
+                                    - 1)
+                                    % menu_count;
+                            } else {
+                                self.selected =
+                                    (self.selected.min(menu_count - 1) + 1) % menu_count;
+                            }
                         }
                     }
                     Some(input::UiAction::ScrollHistory(delta)) => {
@@ -1629,14 +1807,30 @@ impl Screen {
             input::HitTarget::ReasoningButton => Ok(Some("/reasoning".into())),
             input::HitTarget::AccessButton => Ok(Some("/permissions".into())),
             input::HitTarget::CommandsButton => {
-                if self.draft.is_empty() {
-                    self.draft.insert("/");
-                }
-                self.menu_closed = false;
-                self.selected = 0;
+                self.picker.open_over_draft();
+                self.selection = None;
+                Ok(None)
+            }
+            input::HitTarget::PickerClose => {
+                self.picker.close();
                 Ok(None)
             }
             input::HitTarget::PickerItem(index) => {
+                if self.picker.open {
+                    let scope = self.picker_scope(self.last_streaming);
+                    let matches = self.picker.matches(scope);
+                    if let Some(entry) = matches.get(index) {
+                        let command = entry.key.to_owned();
+                        self.picker.close();
+                        if !self.last_streaming && command == "/status" {
+                            self.status_panel(model, directory)?;
+                            return Ok(None);
+                        }
+                        self.submitted_draft = None;
+                        return Ok(Some(command));
+                    }
+                    return Ok(None);
+                }
                 let items = self.menu(directory);
                 if let Some((name, _)) = items.get(index)
                     && let Some(command) = self.complete(directory, name)
@@ -1728,7 +1922,10 @@ impl Screen {
             }
 
             let line_idx = screen_row.checked_sub(first_text_row).map(usize::from);
-            if is_empty && is_primary {
+            if self.picker.open && is_empty && is_primary {
+                let q = format!("/{}▏", self.picker.query);
+                row.push(clip(&q, content_w), focus_input.bold());
+            } else if is_empty && is_primary {
                 row.push("▏", focus_input.bold());
                 row.push(" ", input_bg);
                 let placeholder = tr!("Напиши сообщение…", "Write a message…");
@@ -1954,14 +2151,54 @@ impl Screen {
             usize::from(ed.w),
         )?;
 
-        // Bottom border
+        // Bottom border (embeds /query, pos/total, and × when command picker is open)
+        let bottom_y = ed.bottom().saturating_sub(1);
         let mut foot = Line::of(frame.bl, border_style);
-        foot.push(frame.line.repeat(inner_w), border_style);
-        foot.push(frame.br, border_style);
+        if self.picker.open {
+            let scope = self.picker_scope(self.last_streaming);
+            let total = self.picker.matches(scope).len();
+            let pos = if total == 0 {
+                0
+            } else {
+                self.picker.selected.min(total - 1) + 1
+            };
+            let counter = format!(" {pos}/{total} ");
+            let close = " × ";
+            let right_w = counter.width() + close.width() + 2;
+            let left_budget = inner_w.saturating_sub(right_w + 3);
+            if !self.draft.is_empty() && left_budget >= 4 {
+                foot.push(frame.line.repeat(2), border_style);
+                let q = format!(" /{}▏ ", self.picker.query);
+                foot.push(clip(&q, left_budget), Style::brand().bold());
+            }
+            let target_counter = usize::from(ed.w).saturating_sub(right_w + 1);
+            if foot.width() < target_counter {
+                foot.push(
+                    frame.line.repeat(target_counter - foot.width()),
+                    border_style,
+                );
+            }
+            foot.push(&counter, Style::dim());
+            let close_x = ed.x + foot.width() as u16;
+            foot.push(close, Style::brand().bold());
+            self.hits.push(
+                layout::Rect::new(close_x, bottom_y, close.width() as u16, 1),
+                1040,
+                input::HitTarget::PickerClose,
+            );
+            let rem = usize::from(ed.w).saturating_sub(foot.width() + 1);
+            if rem > 0 {
+                foot.push(frame.line.repeat(rem), border_style);
+            }
+            foot.push(frame.br, border_style);
+        } else {
+            foot.push(frame.line.repeat(inner_w), border_style);
+            foot.push(frame.br, border_style);
+        }
         put_line(
             &mut self.frame_out,
             usize::from(ed.x),
-            usize::from(ed.bottom().saturating_sub(1)),
+            usize::from(bottom_y),
             &foot,
             usize::from(ed.w),
         )?;
@@ -2013,18 +2250,22 @@ impl Screen {
             return Ok(());
         }
 
-        let menu = self.menu(directory);
-        let choices = if menu.is_empty() {
+        let picker_entries = if self.picker.open {
+            self.picker.matches(self.picker_scope(streaming))
+        } else {
+            Vec::new()
+        };
+        let menu = if self.picker.open {
+            Vec::new()
+        } else {
+            self.menu(directory)
+        };
+        let choices = if self.picker.open {
+            self.picker.sync(terminal_height, picker_entries.len())
+        } else if menu.is_empty() {
             0
         } else {
-            let max_items = if terminal_height >= 20 {
-                4
-            } else if terminal_height >= 17 {
-                3
-            } else {
-                2
-            };
-            menu.len().clamp(1, max_items) as u16
+            picker::height(terminal_height, menu.len())
         };
         let approx = layout::compute(
             terminal_width,
@@ -2243,64 +2484,150 @@ impl Screen {
         // Composer frame + inline draft + settings row
         self.draw_draft(&frame)?;
 
-        // Picker list directly below composer
-        if let Some(picker) = frame.picker {
-            let visible = usize::from(picker.h);
-            let window = self.selected.saturating_sub(visible.saturating_sub(1));
-            for (row_idx, (index, (name, description))) in menu
-                .iter()
-                .enumerate()
-                .skip(window)
-                .take(visible)
-                .enumerate()
-            {
-                let selected = index == self.selected;
-                let bg = if selected {
-                    Style::plain().with_bg(render::SURFACE)
+        // Picker or @ attachment list directly below composer
+        if let Some(picker_rect) = frame.picker {
+            let visible = usize::from(picker_rect.h);
+            let pw = usize::from(picker_rect.w);
+            if self.picker.open {
+                if picker_entries.is_empty() {
+                    let mut line = Line::of(
+                        format!("  {}", tr!("Нет совпадений", "No matches")),
+                        Style::dim().with_bg(render::SURFACE),
+                    );
+                    line.pad_to(pw, Style::plain().with_bg(render::SURFACE));
+                    put_line(
+                        &mut self.frame_out,
+                        usize::from(picker_rect.x),
+                        usize::from(picker_rect.y),
+                        &line,
+                        pw,
+                    )?;
                 } else {
-                    Style::plain()
-                };
-                let mut line = Line::new();
-                line.push(
-                    if selected { "› " } else { "  " },
-                    if selected {
-                        Style::brand().with_bg(render::SURFACE)
-                    } else {
-                        bg
-                    },
-                );
-                line.push(
-                    format!("{name:<14}"),
-                    if selected {
-                        Style::brand().with_bg(render::SURFACE).bold()
-                    } else {
-                        Style::fg(render::FG)
-                    },
-                );
-                line.push(
-                    *description,
-                    if selected {
-                        Style::fg(render::FG).with_bg(render::SURFACE)
-                    } else {
-                        Style::dim()
-                    },
-                );
-                if selected {
-                    line.pad_to(usize::from(picker.w), bg);
+                    let thumb = self.picker.scrollbar_thumb();
+                    let has_bar = thumb.is_some();
+                    let text_w = pw.saturating_sub(usize::from(has_bar) * 2);
+                    for (row_idx, (index, entry)) in picker_entries
+                        .iter()
+                        .enumerate()
+                        .skip(self.picker.first)
+                        .take(visible)
+                        .enumerate()
+                    {
+                        let selected = index == self.picker.selected;
+                        let row_bg = if selected {
+                            render::CHIP_BG
+                        } else {
+                            render::SURFACE
+                        };
+                        let bg = Style::plain().with_bg(row_bg);
+                        let mut line = Line::new();
+                        line.push(
+                            if selected { " › " } else { "   " },
+                            if selected {
+                                Style::brand().with_bg(row_bg).bold()
+                            } else {
+                                bg
+                            },
+                        );
+                        line.push(
+                            format!("{:<15}", entry.key),
+                            if selected {
+                                Style::brand().with_bg(row_bg).bold()
+                            } else {
+                                Style::fg(render::FG).with_bg(row_bg)
+                            },
+                        );
+                        let hint_budget = text_w.saturating_sub(line.width());
+                        if hint_budget > 0 {
+                            line.push(
+                                clip(entry.hint, hint_budget),
+                                if selected {
+                                    Style::fg(render::FG).with_bg(row_bg)
+                                } else {
+                                    Style::dim().with_bg(row_bg)
+                                },
+                            );
+                        }
+                        line.pad_to(text_w, bg);
+                        if let Some(thumb_row) = thumb {
+                            line.push(" ", bg);
+                            if row_idx == thumb_row {
+                                line.push("┃", Style::brand().with_bg(row_bg));
+                            } else {
+                                line.push("│", Style::fg(render::LINE).with_bg(row_bg));
+                            }
+                        }
+                        let y = picker_rect.y + row_idx as u16;
+                        put_line(
+                            &mut self.frame_out,
+                            usize::from(picker_rect.x),
+                            usize::from(y),
+                            &line,
+                            pw,
+                        )?;
+                        self.hits.push(
+                            layout::Rect::new(picker_rect.x, y, picker_rect.w, 1),
+                            3000 + index as u64,
+                            input::HitTarget::PickerItem(index),
+                        );
+                    }
                 }
-                let y = picker.y + row_idx as u16;
-                put_line(
-                    &mut self.frame_out,
-                    usize::from(picker.x),
-                    usize::from(y),
-                    &line,
-                    usize::from(picker.w),
-                )?;
-                self.hits.push(
-                    layout::Rect::new(picker.x, y, picker.w, 1),
-                    3000 + index as u64,
-                    input::HitTarget::PickerItem(index),
-                );
+            } else {
+                let window = self.selected.saturating_sub(visible.saturating_sub(1));
+                for (row_idx, (index, (name, description))) in menu
+                    .iter()
+                    .enumerate()
+                    .skip(window)
+                    .take(visible)
+                    .enumerate()
+                {
+                    let selected = index == self.selected;
+                    let row_bg = if selected {
+                        render::CHIP_BG
+                    } else {
+                        render::SURFACE
+                    };
+                    let bg = Style::plain().with_bg(row_bg);
+                    let mut line = Line::new();
+                    line.push(
+                        if selected { " › " } else { "   " },
+                        if selected {
+                            Style::brand().with_bg(row_bg).bold()
+                        } else {
+                            bg
+                        },
+                    );
+                    line.push(
+                        format!("{name:<15}"),
+                        if selected {
+                            Style::brand().with_bg(row_bg).bold()
+                        } else {
+                            Style::fg(render::FG).with_bg(row_bg)
+                        },
+                    );
+                    line.push(
+                        *description,
+                        if selected {
+                            Style::fg(render::FG).with_bg(row_bg)
+                        } else {
+                            Style::dim().with_bg(row_bg)
+                        },
+                    );
+                    line.pad_to(pw, bg);
+                    let y = picker_rect.y + row_idx as u16;
+                    put_line(
+                        &mut self.frame_out,
+                        usize::from(picker_rect.x),
+                        usize::from(y),
+                        &line,
+                        pw,
+                    )?;
+                    self.hits.push(
+                        layout::Rect::new(picker_rect.x, y, picker_rect.w, 1),
+                        3000 + index as u64,
+                        input::HitTarget::PickerItem(index),
+                    );
+                }
             }
         }
 
@@ -2309,64 +2636,88 @@ impl Screen {
             let hint_w = usize::from(frame.hints.w);
             let mut hints = Line::new();
             hints.push(" ", Style::plain());
-            if streaming && self.escape.active(Instant::now()) {
-                hints.push(
+            if self.picker.open {
+                let help = if hint_w >= 44 {
                     tr!(
-                        "Esc ещё раз — прервать ответ",
-                        "Press Esc again to stop the reply"
-                    ),
-                    Style::fg(render::WARN),
-                );
-            } else if streaming {
-                hints.extend(self.spinner_line(hint_w.saturating_sub(12)));
-            } else if self.armed {
-                hints.push(
-                    tr!(
-                        "Нажми Ctrl-C ещё раз, чтобы выйти",
-                        "Press Ctrl-C again to exit"
-                    ),
-                    Style::fg(render::WARN),
-                );
-            } else if self.desktop_active {
-                hints.push(
-                    tr!("F8 остановить управление окном", "F8 stop window control"),
-                    Style::fg(render::WARN).bold(),
-                );
+                        "↑↓ выбор   Enter открыть   Esc назад",
+                        "↑↓ select   Enter open   Esc back"
+                    )
+                } else {
+                    tr!("↑↓ выбор  ↵  Esc", "↑↓ pick  ↵  Esc")
+                };
+                hints.push(help, Style::dim());
+                let page_hint = "PgUp / PgDn ";
+                if hints.width() + page_hint.width() + 2 <= hint_w {
+                    hints.pad_to(hint_w.saturating_sub(page_hint.width()), Style::plain());
+                    hints.push(page_hint, Style::dim());
+                }
+                put_line(
+                    &mut self.frame_out,
+                    usize::from(frame.hints.x),
+                    usize::from(frame.hints.y),
+                    &hints,
+                    hint_w,
+                )?;
             } else {
-                let cmd_label = tr!("/ Команды", "/ Commands");
-                let cmd_x = frame.hints.x + 1;
-                hints.push(cmd_label, Style::dim());
-                self.hits.push(
-                    layout::Rect::new(cmd_x, frame.hints.y, cmd_label.width() as u16, 1),
-                    1030,
-                    input::HitTarget::CommandsButton,
-                );
-                let extras = [
-                    tr!("F2 Подробности", "F2 Details"),
-                    tr!("F6 Доступ", "F6 Access"),
-                ];
-                for extra in extras {
-                    if hints.width() + 3 + extra.width() + 12 <= hint_w {
-                        hints.push("   ", Style::plain());
-                        hints.push(extra, Style::dim());
+                if streaming && self.escape.active(Instant::now()) {
+                    hints.push(
+                        tr!(
+                            "Esc ещё раз — прервать ответ",
+                            "Press Esc again to stop the reply"
+                        ),
+                        Style::fg(render::WARN),
+                    );
+                } else if streaming {
+                    hints.extend(self.spinner_line(hint_w.saturating_sub(12)));
+                } else if self.armed {
+                    hints.push(
+                        tr!(
+                            "Нажми Ctrl-C ещё раз, чтобы выйти",
+                            "Press Ctrl-C again to exit"
+                        ),
+                        Style::fg(render::WARN),
+                    );
+                } else if self.desktop_active {
+                    hints.push(
+                        tr!("F8 остановить управление окном", "F8 stop window control"),
+                        Style::fg(render::WARN).bold(),
+                    );
+                } else {
+                    let cmd_label = tr!("/ Команды", "/ Commands");
+                    let cmd_x = frame.hints.x + 1;
+                    hints.push(cmd_label, Style::dim());
+                    self.hits.push(
+                        layout::Rect::new(cmd_x, frame.hints.y, cmd_label.width() as u16, 1),
+                        1030,
+                        input::HitTarget::CommandsButton,
+                    );
+                    let extras = [
+                        tr!("F2 Подробности", "F2 Details"),
+                        tr!("F6 Доступ", "F6 Access"),
+                    ];
+                    for extra in extras {
+                        if hints.width() + 3 + extra.width() + 12 <= hint_w {
+                            hints.push("   ", Style::plain());
+                            hints.push(extra, Style::dim());
+                        }
                     }
                 }
+                let over_limit = self
+                    .input_estimate
+                    .is_some_and(|used| used > self.input_limit);
+                let indicator = render::context_indicator(self.input_percentage(), over_limit);
+                if hints.width() + indicator.width() < hint_w {
+                    hints.pad_to(hint_w.saturating_sub(indicator.width()), Style::plain());
+                    hints.extend(indicator);
+                }
+                put_line(
+                    &mut self.frame_out,
+                    usize::from(frame.hints.x),
+                    usize::from(frame.hints.y),
+                    &hints,
+                    hint_w,
+                )?;
             }
-            let over_limit = self
-                .input_estimate
-                .is_some_and(|used| used > self.input_limit);
-            let indicator = render::context_indicator(self.input_percentage(), over_limit);
-            if hints.width() + indicator.width() < hint_w {
-                hints.pad_to(hint_w.saturating_sub(indicator.width()), Style::plain());
-                hints.extend(indicator);
-            }
-            put_line(
-                &mut self.frame_out,
-                usize::from(frame.hints.x),
-                usize::from(frame.hints.y),
-                &hints,
-                hint_w,
-            )?;
         }
 
         queue!(
@@ -4861,7 +5212,72 @@ mod tests {
         assert!(menu_items("/", false, true).is_empty());
         assert!(menu_items("/help me", false, false).is_empty());
         assert!(menu_items("hello", false, false).is_empty());
+        assert!(menu_items("/usr/bin/env", false, false).is_empty());
         assert_eq!(menu_items("draft /per", false, false)[0].0, "/permissions");
+    }
+
+    #[test]
+    fn tui12_09_picker_preserves_draft_caret_scroll_and_args() -> Result<()> {
+        let mut screen = test_screen();
+        let dir = tempfile::tempdir()?;
+        screen.draft.insert("hello world");
+        screen.draft.left();
+        screen.draft.left();
+        let before_draft = screen.draft.clone();
+        screen.scroll = 7;
+
+        // Open picker over non-empty draft via Ctrl+P, filter, close via Esc -> exact state restored
+        screen.picker.open_over_draft();
+        screen.picker.push_char('t');
+        screen.picker.push_char('h');
+        assert!(!screen.picker.matches(screen.picker_scope(false)).is_empty());
+        let cmd = screen.handle_picker_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            false,
+            "m",
+            dir.path(),
+        )?;
+        assert!(cmd.is_none());
+        assert!(!screen.picker.open);
+        assert_eq!(screen.draft, before_draft);
+        assert_eq!(screen.scroll, 7);
+
+        // Fast typing `/model default` via from_slash + Space keeps exact args
+        screen.draft.clear();
+        screen.picker.open_from_slash();
+        for ch in "model".chars() {
+            screen.picker.push_char(ch);
+        }
+        let _ = screen.handle_picker_key(
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            false,
+            "m",
+            dir.path(),
+        )?;
+        assert!(!screen.picker.open);
+        screen.draft.insert("default");
+        assert_eq!(
+            screen.draft.slash_command().as_deref(),
+            Some("/model default")
+        );
+
+        // Slash file path never executes as a slash command
+        screen.draft.clear();
+        screen.picker.open_from_slash();
+        for ch in "usr".chars() {
+            screen.picker.push_char(ch);
+        }
+        let _ = screen.handle_picker_key(
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            false,
+            "m",
+            dir.path(),
+        )?;
+        assert!(!screen.picker.open);
+        screen.draft.insert("bin/env");
+        assert_eq!(screen.draft.plain(), "/usr/bin/env");
+        assert_eq!(screen.draft.slash_command(), None);
+        Ok(())
     }
 
     fn test_screen() -> Screen {
@@ -4907,6 +5323,7 @@ mod tests {
             layout: layout::Layout::default(),
             hits: input::HitMap::default(),
             focus: input::Focus::Editor,
+            picker: picker::Picker::default(),
             overview_wanted: false,
             draft_layout: None,
             caret_pos: (0, 0),
