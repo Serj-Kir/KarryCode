@@ -423,7 +423,7 @@ pub(super) fn execute(
     timeout: u64,
     cancel: &AtomicBool,
 ) -> Result<tasks::Output> {
-    execute_input(temp, relative, command, timeout, cancel, None)
+    execute_inner(temp, relative, command, timeout, cancel, None, None)
 }
 
 pub(super) fn execute_input(
@@ -433,6 +433,29 @@ pub(super) fn execute_input(
     timeout: u64,
     cancel: &AtomicBool,
     payload: Option<&[u8]>,
+) -> Result<tasks::Output> {
+    execute_inner(temp, relative, command, timeout, cancel, payload, None)
+}
+
+pub(super) fn execute_streamed(
+    temp: &Path,
+    relative: &Path,
+    command: &Command,
+    timeout: u64,
+    cancel: &AtomicBool,
+    sink: tasks::StreamSink,
+) -> Result<tasks::Output> {
+    execute_inner(temp, relative, command, timeout, cancel, None, Some(sink))
+}
+
+fn execute_inner(
+    temp: &Path,
+    relative: &Path,
+    command: &Command,
+    timeout: u64,
+    cancel: &AtomicBool,
+    payload: Option<&[u8]>,
+    sink: Option<tasks::StreamSink>,
 ) -> Result<tasks::Output> {
     tasks::suppress_loader_dialogs();
     ensure!(
@@ -461,8 +484,13 @@ pub(super) fn execute_input(
     }
     line.push(0);
     let mut env = env_block(&work, payload.is_some());
-    let out = tempfile::tempfile()?;
-    let err = tempfile::tempfile()?;
+    let (mut live, out, err) = match sink {
+        Some(sink) => {
+            let (streams, out_write, err_write) = tasks::LiveStreams::create(sink)?;
+            (Some(streams), out_write, err_write)
+        }
+        None => (None, tempfile::tempfile()?, tempfile::tempfile()?),
+    };
     let input = match payload {
         Some(value) => tasks::stdin_file(value)?,
         None => OpenOptions::new().read(true).open("NUL")?,
@@ -547,29 +575,66 @@ pub(super) fn execute_input(
         "Could not start AppContainer thread"
     );
     let started = Instant::now();
+    // In streaming mode, close parent's write handles now that child inherited its own duplicates.
+    let raw_files = if let Some(streams) = live.as_mut() {
+        drop(input);
+        drop(out);
+        drop(err);
+        streams.emit_started();
+        None
+    } else {
+        Some((out, err))
+    };
+    let mut cancelled = false;
     let status = loop {
-        if unsafe { WaitForSingleObject(process.hProcess, 45) } == 0 {
+        if let Some(streams) = live.as_mut() {
+            streams.poll_step();
+        }
+        if unsafe { WaitForSingleObject(process.hProcess, 30) } == 0 {
             let mut code = 0;
             win(unsafe { GetExitCodeProcess(process.hProcess, &mut code) })?;
             break Ok(code);
         }
         if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
             break Err("stopped by user");
         }
         if started.elapsed() >= Duration::from_secs(timeout) {
             break Err("time limit reached");
         }
-        if out.metadata()?.len().saturating_add(err.metadata()?.len()) > 16 * 1024 * 1024 {
+        let written = if let Some(streams) = live.as_ref() {
+            streams.total_written()?
+        } else if let Some((out, err)) = raw_files.as_ref() {
+            out.metadata()?.len().saturating_add(err.metadata()?.len())
+        } else {
+            0
+        };
+        if written > 16 * 1024 * 1024 {
             break Err("16 MiB output limit reached");
         }
     };
     drop(job_owner);
     unsafe { WaitForSingleObject(process.hProcess, 1000) };
-    tasks::collected(
-        out,
-        err,
-        status.map(|code| format!("exit code: {code}")),
-        status.ok(),
-        status == Ok(0),
-    )
+    let ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    if let Some(streams) = live {
+        let code_u32 = status.ok();
+        let code_i32 = code_u32.map(|c| c as i32);
+        streams.finish(
+            status.map(|code| format!("exit code: {code}")),
+            code_i32,
+            code_u32,
+            status == Ok(0),
+            ms,
+            cancelled,
+        )
+    } else {
+        let (out, err) = raw_files.expect("non-streaming temp files");
+        tasks::collected(
+            out,
+            err,
+            status.map(|code| format!("exit code: {code}")),
+            status.ok(),
+            status == Ok(0),
+        )
+    }
 }

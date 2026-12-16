@@ -38,6 +38,7 @@ impl Workspace {
         Ok(Self { temp, before })
     }
 
+    #[allow(dead_code)]
     pub fn execute(
         &self,
         relative: &Path,
@@ -52,6 +53,31 @@ impl Workspace {
             let mut shell = linux_command(self.temp.path(), relative)?;
             shell.arg(command.get_program()).args(command.get_args());
             tasks::execute_cancellable(shell, self.temp.path(), timeout, cancel)
+        }
+    }
+
+    pub fn execute_streamed(
+        &self,
+        relative: &Path,
+        command: &Command,
+        timeout: u64,
+        cancel: &AtomicBool,
+        sink: tasks::StreamSink,
+    ) -> Result<tasks::Output> {
+        #[cfg(windows)]
+        return windows::execute_streamed(
+            self.temp.path(),
+            relative,
+            command,
+            timeout,
+            cancel,
+            sink,
+        );
+        #[cfg(unix)]
+        {
+            let mut shell = linux_command(self.temp.path(), relative)?;
+            shell.arg(command.get_program()).args(command.get_args());
+            tasks::execute_streamed(shell, self.temp.path(), timeout, cancel, sink)
         }
     }
 

@@ -5,6 +5,18 @@ pub(in crate::native) struct OpKey {
     pub op: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) enum CommandEvent {
+    Started(String),
+    Out(String),
+    Err(String),
+    Done {
+        code: Option<i32>,
+        ms: u64,
+        cancelled: bool,
+    },
+}
+
 pub(in crate::native) const PROBE_SHOW_MS: u64 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

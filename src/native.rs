@@ -31,6 +31,7 @@ mod media;
 mod model_config;
 mod models;
 mod onboarding;
+mod output;
 mod permissions;
 mod preview;
 mod project;
@@ -270,6 +271,8 @@ struct Message {
     /// In-memory ordered multimodal parts for user messages; never serialized to profile JSON.
     #[serde(skip)]
     user_parts: Vec<draft::PreparedPart>,
+    #[serde(skip)]
+    op_key: Option<events::OpKey>,
 }
 #[derive(Serialize, Deserialize)]
 struct State {

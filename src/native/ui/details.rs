@@ -2,8 +2,183 @@ use super::{
     input::HitTarget,
     render::{self, Line, Style},
 };
-use crate::native::{Message, events::OpKey};
-use std::collections::HashSet;
+use crate::native::{
+    Message,
+    events::{CommandEvent, OpKey},
+};
+use std::collections::{HashMap, HashSet};
+
+const MAX_STREAM_LINES: usize = 2000;
+const MAX_STREAM_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug)]
+pub(in crate::native) struct StreamLine {
+    pub text: String,
+    pub is_err: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) struct CommandDone {
+    pub code: Option<i32>,
+    pub ms: u64,
+    pub cancelled: bool,
+}
+
+/// Live or completed scrubbed command output tracked per `OpKey`.
+#[derive(Clone, Debug)]
+pub(in crate::native) struct CommandStream {
+    pub command: String,
+    pub lines: Vec<StreamLine>,
+    out_partial: String,
+    err_partial: String,
+    bytes: usize,
+    pub truncated: bool,
+    pub done: Option<CommandDone>,
+}
+
+impl CommandStream {
+    pub(in crate::native) fn started(command: String) -> Self {
+        Self {
+            command,
+            lines: Vec::new(),
+            out_partial: String::new(),
+            err_partial: String::new(),
+            bytes: 0,
+            truncated: false,
+            done: None,
+        }
+    }
+
+    pub(in crate::native) fn apply(&mut self, event: CommandEvent) {
+        match event {
+            CommandEvent::Started(cmd) => {
+                self.command = cmd;
+            }
+            CommandEvent::Out(chunk) => self.push_chunk(&chunk, false),
+            CommandEvent::Err(chunk) => self.push_chunk(&chunk, true),
+            CommandEvent::Done {
+                code,
+                ms,
+                cancelled,
+            } => {
+                self.flush_partial(false);
+                self.flush_partial(true);
+                self.done = Some(CommandDone {
+                    code,
+                    ms,
+                    cancelled,
+                });
+            }
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &str, is_err: bool) {
+        for ch in chunk.chars() {
+            if ch == '\n' {
+                let line = if is_err {
+                    std::mem::take(&mut self.err_partial)
+                } else {
+                    std::mem::take(&mut self.out_partial)
+                };
+                self.push_line(line, is_err);
+            } else {
+                let partial = if is_err {
+                    &mut self.err_partial
+                } else {
+                    &mut self.out_partial
+                };
+                if partial.len() < 4096 {
+                    partial.push(ch);
+                }
+            }
+        }
+    }
+
+    fn flush_partial(&mut self, is_err: bool) {
+        let partial = if is_err {
+            std::mem::take(&mut self.err_partial)
+        } else {
+            std::mem::take(&mut self.out_partial)
+        };
+        if !partial.is_empty() {
+            self.push_line(partial, is_err);
+        }
+    }
+
+    fn push_line(&mut self, text: String, is_err: bool) {
+        if self.lines.len() >= MAX_STREAM_LINES || self.bytes + text.len() > MAX_STREAM_BYTES {
+            self.truncated = true;
+            return;
+        }
+        self.bytes += text.len();
+        self.lines.push(StreamLine { text, is_err });
+    }
+
+    pub(in crate::native) fn is_running(&self) -> bool {
+        self.done.is_none()
+    }
+
+    pub(in crate::native) fn failed(&self) -> bool {
+        self.done.is_some_and(|d| d.cancelled || d.code != Some(0))
+    }
+
+    pub(in crate::native) fn visible_lines(&self) -> Vec<StreamLine> {
+        let mut out = self.lines.clone();
+        if !self.out_partial.is_empty() {
+            out.push(StreamLine {
+                text: self.out_partial.clone(),
+                is_err: false,
+            });
+        }
+        if !self.err_partial.is_empty() {
+            out.push(StreamLine {
+                text: self.err_partial.clone(),
+                is_err: true,
+            });
+        }
+        out
+    }
+
+    pub(in crate::native) fn status_line(&self) -> Option<(String, bool)> {
+        let done = self.done?;
+        let secs = done.ms as f64 / 1000.0;
+        let dur = if !crate::language::english() {
+            format!("{secs:.1} с")
+        } else {
+            format!("{secs:.1} s")
+        };
+        if done.cancelled {
+            Some((
+                trf!(
+                    "Остановлено пользователем   ·   {dur}",
+                    "Stopped by user   ·   {dur}"
+                ),
+                false,
+            ))
+        } else if done.code == Some(0) {
+            Some((
+                trf!("Код выхода 0   ·   {dur}", "Exit code 0   ·   {dur}"),
+                true,
+            ))
+        } else if let Some(code) = done.code {
+            Some((
+                trf!(
+                    "Код выхода {code}   ·   {dur}",
+                    "Exit code {code}   ·   {dur}"
+                ),
+                false,
+            ))
+        } else {
+            Some((
+                trf!(
+                    "Завершено без кода   ·   {dur}",
+                    "Exited without exit code   ·   {dur}"
+                ),
+                false,
+            ))
+        }
+    }
+}
 
 type TurnId = (u128, u64);
 
@@ -122,6 +297,7 @@ pub(in crate::native) fn render_history(
     width: usize,
     session_id: u128,
     details: &Details,
+    commands: &HashMap<OpKey, CommandStream>,
     focused: Option<&HitTarget>,
 ) -> (Vec<HistoryRow>, Option<OpKey>, Option<OpKey>) {
     let mut rows: Vec<HistoryRow> = Vec::new();
@@ -266,7 +442,7 @@ pub(in crate::native) fn render_history(
         } else {
             turn_num
         };
-        let turn_key = OpKey {
+        let mut turn_key = OpKey {
             session: session_id,
             turn: current_turn,
             op: 0,
@@ -286,6 +462,13 @@ pub(in crate::native) fn render_history(
                 || (m.role == "user" && !m.content.starts_with("Tool result"))
             {
                 break;
+            }
+            if let Some(op_key) = m.op_key {
+                turn_key = OpKey {
+                    session: op_key.session,
+                    turn: op_key.turn,
+                    op: 0,
+                };
             }
             if let Some(receipt) = m.receipt {
                 duration_secs = Some(receipt.duration);
@@ -343,12 +526,13 @@ pub(in crate::native) fn render_history(
                         .chars()
                         .take(96)
                         .collect::<String>();
+                    let item_key = m.op_key.unwrap_or(OpKey {
+                        session: turn_key.session,
+                        turn: turn_key.turn,
+                        op: op_counter,
+                    });
                     tools.push(ToolEntry {
-                        key: OpKey {
-                            session: session_id,
-                            turn: current_turn,
-                            op: op_counter,
-                        },
+                        key: item_key,
                         name: tool_label(raw_name).to_owned(),
                         target,
                         output: String::new(),
@@ -383,8 +567,13 @@ pub(in crate::native) fn render_history(
                 tr!("Подробности", "Details"),
                 apply_bg(Style::brand().bold(), bg),
             );
+            let any_running = tools
+                .iter()
+                .any(|t| commands.get(&t.key).is_some_and(CommandStream::is_running));
             let mut meta = Vec::new();
-            if let Some(secs) = duration_secs {
+            if any_running {
+                meta.push(tr!("выполняется", "running").to_owned());
+            } else if let Some(secs) = duration_secs {
                 meta.push(format!("{secs:.1}s"));
             }
             if has_tools {
@@ -496,71 +685,194 @@ pub(in crate::native) fn render_history(
                     offset += 1;
                     if t_open {
                         for tool in &tools {
+                            let stream = commands.get(&tool.key);
+                            let is_failed =
+                                tool.failed || stream.is_some_and(CommandStream::failed);
                             let item_open = details.tool_open(tool.key);
                             let item_target = HitTarget::ToolItemToggle(tool.key);
                             let item_bg =
                                 (focused == Some(&item_target)).then_some(render::CHIP_BG);
-                            let mut item_line = Line::of("    ", Style::plain());
                             let marker = if item_open { "⌄ " } else { "› " };
-                            if tool.is_command {
-                                item_line.push(
-                                    format!("{marker}$ {}", tool.target),
-                                    apply_bg(Style::fg(render::ADD), item_bg),
+                            if tool.is_command || stream.is_some() {
+                                let cmd_text = stream
+                                    .map(|s| s.command.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(tool.target.as_str());
+                                let cmd_body = format!("$ {cmd_text}");
+                                let wrap_w = width.saturating_sub(6).max(10);
+                                let wrapped_cmd = render::wrap(
+                                    &Line::of(cmd_body, apply_bg(Style::fg(render::ADD), item_bg)),
+                                    wrap_w,
                                 );
-                            } else {
-                                item_line.push(marker, apply_bg(Style::brand(), item_bg));
-                                item_line.push(&tool.name, apply_bg(Style::brand(), item_bg));
-                                if !tool.target.is_empty() {
-                                    item_line.push("   ", apply_bg(Style::plain(), item_bg));
-                                    item_line.push(&tool.target, apply_bg(Style::dim(), item_bg));
-                                }
-                            }
-                            if tool.failed {
-                                item_line.push(
-                                    tr!("  · ошибка", "  · failed"),
-                                    apply_bg(Style::fg(render::WARN), item_bg),
-                                );
-                            }
-                            rows.push(HistoryRow {
-                                line: item_line.truncate(width),
-                                action: Some(item_target),
-                                message_id: group_start_msg,
-                                line_offset: offset,
-                            });
-                            offset += 1;
-                            if item_open && !tool.output.is_empty() {
-                                for raw in tool.output.lines().take(60) {
-                                    let style = if raw.starts_with("Код выхода 0")
-                                        || raw.starts_with("Exit code 0")
-                                    {
-                                        Style::fg(render::ADD)
-                                    } else if raw.starts_with("Остановлено")
-                                        || raw.starts_with("Stopped")
-                                        || raw.starts_with("Код выхода")
-                                        || raw.starts_with("Exit code")
-                                    {
-                                        Style::fg(render::WARN)
-                                    } else {
-                                        Style::dim()
-                                    };
-                                    let wrapped = render::wrap(
-                                        &Line::of(raw, style),
-                                        width.saturating_sub(8),
+                                if wrapped_cmd.is_empty() {
+                                    let mut item_line = Line::of("    ", Style::plain());
+                                    item_line.push(
+                                        format!("{marker}$"),
+                                        apply_bg(Style::fg(render::ADD), item_bg),
                                     );
-                                    if wrapped.is_empty() {
+                                    rows.push(HistoryRow {
+                                        line: item_line.truncate(width),
+                                        action: Some(item_target.clone()),
+                                        message_id: group_start_msg,
+                                        line_offset: offset,
+                                    });
+                                    offset += 1;
+                                } else {
+                                    for (ci, chunk_line) in wrapped_cmd.into_iter().enumerate() {
+                                        let mut item_line = if ci == 0 {
+                                            let mut l = Line::of("    ", Style::plain());
+                                            l.push(
+                                                marker,
+                                                apply_bg(Style::fg(render::ADD), item_bg),
+                                            );
+                                            l
+                                        } else {
+                                            Line::of("      ", Style::plain())
+                                        };
+                                        item_line.extend(chunk_line);
+                                        if ci == 0 && is_failed {
+                                            item_line.push(
+                                                tr!("  · ошибка", "  · failed"),
+                                                apply_bg(Style::fg(render::WARN), item_bg),
+                                            );
+                                        }
                                         rows.push(HistoryRow {
-                                            line: Line::of("      │", Style::dim()),
-                                            action: None,
+                                            line: item_line.truncate(width),
+                                            action: Some(item_target.clone()),
                                             message_id: group_start_msg,
                                             line_offset: offset,
                                         });
                                         offset += 1;
-                                    } else {
-                                        for line in wrapped {
-                                            let mut prefixed = Line::of("      │ ", Style::dim());
-                                            prefixed.extend(line);
+                                    }
+                                }
+                                if item_open {
+                                    if let Some(stream) = stream {
+                                        let live_lines = stream.visible_lines();
+                                        if live_lines.is_empty() && stream.is_running() {
+                                            let mut wait = Line::of("      │ ", Style::dim());
+                                            wait.push(
+                                                tr!("Ожидание вывода…", "Waiting for output…"),
+                                                Style::dim(),
+                                            );
                                             rows.push(HistoryRow {
-                                                line: prefixed,
+                                                line: wait.truncate(width),
+                                                action: None,
+                                                message_id: group_start_msg,
+                                                line_offset: offset,
+                                            });
+                                            offset += 1;
+                                        } else {
+                                            for sl in &live_lines {
+                                                let style = if sl.is_err {
+                                                    Style::fg(render::WARN)
+                                                } else {
+                                                    Style::dim()
+                                                };
+                                                let wrapped = render::wrap(
+                                                    &Line::of(&sl.text, style),
+                                                    width.saturating_sub(8).max(8),
+                                                );
+                                                if wrapped.is_empty() {
+                                                    rows.push(HistoryRow {
+                                                        line: Line::of("      │", Style::dim()),
+                                                        action: None,
+                                                        message_id: group_start_msg,
+                                                        line_offset: offset,
+                                                    });
+                                                    offset += 1;
+                                                } else {
+                                                    for line in wrapped {
+                                                        let mut prefixed =
+                                                            Line::of("      │ ", Style::dim());
+                                                        prefixed.extend(line);
+                                                        rows.push(HistoryRow {
+                                                            line: prefixed,
+                                                            action: None,
+                                                            message_id: group_start_msg,
+                                                            line_offset: offset,
+                                                        });
+                                                        offset += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if stream.truncated {
+                                            let mut trunc = Line::of("      │ ", Style::dim());
+                                            trunc.push(
+                                                tr!("[вывод усечён]", "[output truncated]"),
+                                                Style::fg(render::WARN),
+                                            );
+                                            rows.push(HistoryRow {
+                                                line: trunc.truncate(width),
+                                                action: None,
+                                                message_id: group_start_msg,
+                                                line_offset: offset,
+                                            });
+                                            offset += 1;
+                                        }
+                                        if let Some((status_text, ok)) = stream.status_line() {
+                                            let mut status = Line::of("      │ ", Style::dim());
+                                            status.push(
+                                                status_text,
+                                                if ok {
+                                                    Style::fg(render::ADD)
+                                                } else {
+                                                    Style::fg(render::WARN)
+                                                },
+                                            );
+                                            rows.push(HistoryRow {
+                                                line: status.truncate(width),
+                                                action: None,
+                                                message_id: group_start_msg,
+                                                line_offset: offset,
+                                            });
+                                            offset += 1;
+                                        }
+                                    } else if !tool.output.is_empty() {
+                                        for raw in tool.output.lines().take(60) {
+                                            let style = if raw.starts_with("Код выхода 0")
+                                                || raw.starts_with("Exit code 0")
+                                            {
+                                                Style::fg(render::ADD)
+                                            } else if raw.starts_with("Остановлено")
+                                                || raw.starts_with("Stopped")
+                                                || raw.starts_with("Код выхода")
+                                                || raw.starts_with("Exit code")
+                                            {
+                                                Style::fg(render::WARN)
+                                            } else {
+                                                Style::dim()
+                                            };
+                                            let wrapped = render::wrap(
+                                                &Line::of(raw, style),
+                                                width.saturating_sub(8),
+                                            );
+                                            if wrapped.is_empty() {
+                                                rows.push(HistoryRow {
+                                                    line: Line::of("      │", Style::dim()),
+                                                    action: None,
+                                                    message_id: group_start_msg,
+                                                    line_offset: offset,
+                                                });
+                                                offset += 1;
+                                            } else {
+                                                for line in wrapped {
+                                                    let mut prefixed =
+                                                        Line::of("      │ ", Style::dim());
+                                                    prefixed.extend(line);
+                                                    rows.push(HistoryRow {
+                                                        line: prefixed,
+                                                        action: None,
+                                                        message_id: group_start_msg,
+                                                        line_offset: offset,
+                                                    });
+                                                    offset += 1;
+                                                }
+                                            }
+                                        }
+                                        if tool.output.lines().nth(60).is_some() {
+                                            rows.push(HistoryRow {
+                                                line: Line::of("      │ …", Style::dim()),
                                                 action: None,
                                                 message_id: group_start_msg,
                                                 line_offset: offset,
@@ -569,14 +881,65 @@ pub(in crate::native) fn render_history(
                                         }
                                     }
                                 }
-                                if tool.output.lines().nth(60).is_some() {
-                                    rows.push(HistoryRow {
-                                        line: Line::of("      │ …", Style::dim()),
-                                        action: None,
-                                        message_id: group_start_msg,
-                                        line_offset: offset,
-                                    });
-                                    offset += 1;
+                            } else {
+                                let mut item_line = Line::of("    ", Style::plain());
+                                item_line.push(marker, apply_bg(Style::brand(), item_bg));
+                                item_line.push(&tool.name, apply_bg(Style::brand(), item_bg));
+                                if !tool.target.is_empty() {
+                                    item_line.push("   ", apply_bg(Style::plain(), item_bg));
+                                    item_line.push(&tool.target, apply_bg(Style::dim(), item_bg));
+                                }
+                                if is_failed {
+                                    item_line.push(
+                                        tr!("  · ошибка", "  · failed"),
+                                        apply_bg(Style::fg(render::WARN), item_bg),
+                                    );
+                                }
+                                rows.push(HistoryRow {
+                                    line: item_line.truncate(width),
+                                    action: Some(item_target),
+                                    message_id: group_start_msg,
+                                    line_offset: offset,
+                                });
+                                offset += 1;
+                                if item_open && !tool.output.is_empty() {
+                                    for raw in tool.output.lines().take(60) {
+                                        let wrapped = render::wrap(
+                                            &Line::of(raw, Style::dim()),
+                                            width.saturating_sub(8),
+                                        );
+                                        if wrapped.is_empty() {
+                                            rows.push(HistoryRow {
+                                                line: Line::of("      │", Style::dim()),
+                                                action: None,
+                                                message_id: group_start_msg,
+                                                line_offset: offset,
+                                            });
+                                            offset += 1;
+                                        } else {
+                                            for line in wrapped {
+                                                let mut prefixed =
+                                                    Line::of("      │ ", Style::dim());
+                                                prefixed.extend(line);
+                                                rows.push(HistoryRow {
+                                                    line: prefixed,
+                                                    action: None,
+                                                    message_id: group_start_msg,
+                                                    line_offset: offset,
+                                                });
+                                                offset += 1;
+                                            }
+                                        }
+                                    }
+                                    if tool.output.lines().nth(60).is_some() {
+                                        rows.push(HistoryRow {
+                                            line: Line::of("      │ …", Style::dim()),
+                                            action: None,
+                                            message_id: group_start_msg,
+                                            line_offset: offset,
+                                        });
+                                        offset += 1;
+                                    }
                                 }
                             }
                         }
@@ -586,16 +949,34 @@ pub(in crate::native) fn render_history(
 
             // Failed command/tool error summary stays visible even when collapsed!
             if !open {
-                for tool in tools.iter().filter(|t| t.failed) {
-                    let first_err = tool
-                        .output
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("");
+                for tool in tools
+                    .iter()
+                    .filter(|t| t.failed || commands.get(&t.key).is_some_and(CommandStream::failed))
+                {
+                    let stream = commands.get(&tool.key);
+                    let first_err = stream
+                        .and_then(|s| {
+                            s.lines
+                                .iter()
+                                .find(|l| l.is_err && !l.text.trim().is_empty())
+                                .map(|l| l.text.clone())
+                                .or_else(|| s.status_line().map(|(st, _)| st))
+                        })
+                        .unwrap_or_else(|| {
+                            tool.output
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("")
+                                .to_owned()
+                        });
                     let mut err_line =
                         Line::of(format!("! {} ", tool.name), Style::fg(render::WARN).bold());
-                    if !tool.target.is_empty() {
-                        err_line.push(&tool.target, Style::fg(render::WARN));
+                    let shown_target = stream
+                        .map(|s| s.command.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(tool.target.as_str());
+                    if !shown_target.is_empty() {
+                        err_line.push(shown_target, Style::fg(render::WARN));
                         err_line.push(" · ", Style::dim());
                     }
                     err_line.push(first_err, Style::fg(render::WARN));
@@ -750,7 +1131,8 @@ mod tests {
             },
         ];
         let mut d = Details::default();
-        let (rows, last_det, last_sum) = render_history(&history, 60, 1, &d, None);
+        let cmds = HashMap::new();
+        let (rows, last_det, last_sum) = render_history(&history, 60, 1, &d, &cmds, None);
         assert!(last_det.is_none());
         assert!(last_sum.is_none());
         let joined: String = rows
@@ -765,7 +1147,7 @@ mod tests {
         // With an explicit public summary, Alt+R (toggle_reasoning) reveals it
         let mut with_summary = history;
         with_summary[1].public_summary = Some("Checked the parser limits.".into());
-        let (collapsed, last_det, last_sum) = render_history(&with_summary, 60, 1, &d, None);
+        let (collapsed, last_det, last_sum) = render_history(&with_summary, 60, 1, &d, &cmds, None);
         let key = last_det.unwrap();
         assert_eq!(last_sum, Some(key));
         let text_collapsed: String = collapsed
@@ -776,7 +1158,7 @@ mod tests {
         assert!(!text_collapsed.contains("Checked the parser limits."));
 
         d.toggle_reasoning(key);
-        let (expanded, _, _) = render_history(&with_summary, 60, 1, &d, None);
+        let (expanded, _, _) = render_history(&with_summary, 60, 1, &d, &cmds, None);
         let text_expanded: String = expanded
             .iter()
             .map(|r| r.line.plain_text())
@@ -784,5 +1166,73 @@ mod tests {
             .join("\n");
         assert!(text_expanded.contains("Checked the parser limits."));
         assert!(!text_expanded.contains("SECRET_INTERNAL_COT"));
+    }
+
+    #[test]
+    fn tui12_13_renders_live_command_and_keeps_failure_visible_when_collapsed() {
+        let key = OpKey {
+            session: 99,
+            turn: 1,
+            op: 1,
+        };
+        let history = vec![
+            Message {
+                role: "user".into(),
+                content: "run build".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                content: r#"{"action":"shell","command":"cargo test --all-targets --locked"}"#
+                    .into(),
+                op_key: Some(key),
+                ..Default::default()
+            },
+        ];
+        let mut details = Details::default();
+        let mut stream = CommandStream::started("cargo test --all-targets --locked".into());
+        details.started(key);
+        stream.apply(CommandEvent::Out("Compiling app\n".into()));
+        stream.apply(CommandEvent::Err("error: broken\n".into()));
+        stream.apply(CommandEvent::Done {
+            code: Some(7),
+            ms: 1400,
+            cancelled: false,
+        });
+        let mut cmds = HashMap::new();
+        cmds.insert(key, stream);
+
+        // Auto-expanded once -> shows wrapped $ command, stdout, stderr, exit code 7
+        let (rows, _, _) = render_history(&history, 40, 1, &details, &cmds, None);
+        let text: String = rows
+            .iter()
+            .map(|r| r.line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("$ cargo test"));
+        assert!(text.contains("Compiling app"));
+        assert!(text.contains("error: broken"));
+        assert!(text.contains("7"));
+
+        // Clicking the command hides ONLY its output; parent & tools remain open
+        details.toggle_tool(key);
+        let (cmd_hidden, _, _) = render_history(&history, 40, 1, &details, &cmds, None);
+        let hidden_text: String = cmd_hidden
+            .iter()
+            .map(|r| r.line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(hidden_text.contains("$ cargo test"));
+        assert!(!hidden_text.contains("Compiling app"));
+
+        // Collapsing parent group STILL keeps failure visible outside the group!
+        details.toggle_group(key);
+        let (collapsed, _, _) = render_history(&history, 60, 1, &details, &cmds, None);
+        let col_text: String = collapsed
+            .iter()
+            .map(|r| r.line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(col_text.contains("error: broken"));
     }
 }

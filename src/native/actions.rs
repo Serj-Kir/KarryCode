@@ -542,24 +542,33 @@ impl Agent<'_> {
                         .filter(|p| !p.is_empty())
                         .unwrap_or(".");
                     let op_key = self.keys.next_op();
-                    safe_path(directory, path).and_then(|cwd| {
-                        ensure!(cwd.is_dir(), "Expected a directory inside the project");
-                        let (command, detail) = tasks::shell(script)?;
-                        command_in_chat(
-                            &mut self.screen,
-                            &self.history,
-                            label,
-                            op_key,
-                            CommandRequest {
-                                root: directory,
-                                cwd: &cwd,
-                                process: command,
-                                detail: &detail,
-                                timeout,
-                            },
-                            &mut self.batch_undo,
-                        )
-                    })
+                    if let Some(last) = self.history.last_mut() {
+                        last.op_key = Some(op_key);
+                    }
+                    let secrets = output::collect_secrets(&self.state);
+                    safe_path(directory, path)
+                        .and_then(|cwd| {
+                            ensure!(cwd.is_dir(), "Expected a directory inside the project");
+                            let (command, detail) = tasks::shell(script)?;
+                            command_in_chat(
+                                &mut self.screen,
+                                &self.history,
+                                label,
+                                op_key,
+                                CommandRequest {
+                                    root: directory,
+                                    cwd: &cwd,
+                                    process: command,
+                                    detail: &detail,
+                                    timeout,
+                                    secrets: &secrets,
+                                },
+                                &mut self.batch_undo,
+                            )
+                        })
+                        .map_err(|err| {
+                            anyhow::anyhow!("{}", output::scrub_text(&format!("{err:#}"), &secrets))
+                        })
                 }
                 "skill" => {
                     skill_result = true;
@@ -633,30 +642,39 @@ impl Agent<'_> {
                         .filter(|p| !p.is_empty())
                         .unwrap_or(".");
                     let op_key = self.keys.next_op();
-                    safe_path(directory, path).and_then(|cwd| {
-                        ensure!(cwd.is_dir(), "Expected a directory inside the project");
-                        if task.is_empty() {
-                            return Ok(format!(
-                                "Available tasks: {}",
-                                tasks::available(&cwd).join(", ")
-                            ));
-                        }
-                        let (command, detail) = tasks::task(&cwd, task)?;
-                        command_in_chat(
-                            &mut self.screen,
-                            &self.history,
-                            label,
-                            op_key,
-                            CommandRequest {
-                                root: directory,
-                                cwd: &cwd,
-                                process: command,
-                                detail: &detail,
-                                timeout: 300,
-                            },
-                            &mut self.batch_undo,
-                        )
-                    })
+                    if let Some(last) = self.history.last_mut() {
+                        last.op_key = Some(op_key);
+                    }
+                    let secrets = output::collect_secrets(&self.state);
+                    safe_path(directory, path)
+                        .and_then(|cwd| {
+                            ensure!(cwd.is_dir(), "Expected a directory inside the project");
+                            if task.is_empty() {
+                                return Ok(format!(
+                                    "Available tasks: {}",
+                                    tasks::available(&cwd).join(", ")
+                                ));
+                            }
+                            let (command, detail) = tasks::task(&cwd, task)?;
+                            command_in_chat(
+                                &mut self.screen,
+                                &self.history,
+                                label,
+                                op_key,
+                                CommandRequest {
+                                    root: directory,
+                                    cwd: &cwd,
+                                    process: command,
+                                    detail: &detail,
+                                    timeout: 300,
+                                    secrets: &secrets,
+                                },
+                                &mut self.batch_undo,
+                            )
+                        })
+                        .map_err(|err| {
+                            anyhow::anyhow!("{}", output::scrub_text(&format!("{err:#}"), &secrets))
+                        })
                 }
                 "edit" if !self.diagnose => {
                     let edit = &action["edit"];
@@ -795,6 +813,7 @@ struct CommandRequest<'a> {
     process: std::process::Command,
     detail: &'a str,
     timeout: u64,
+    secrets: &'a [String],
 }
 
 fn isolation_reason(error: &anyhow::Error) -> String {
@@ -877,7 +896,9 @@ fn command_in_chat(
         process,
         detail,
         timeout,
+        secrets,
     } = request;
+    let masked_detail = output::scrub_text(detail, secrets);
     let relative = cwd.strip_prefix(root.canonicalize()?)?.to_path_buf();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut probe = events::Probe::new(op_key);
@@ -935,7 +956,7 @@ fn command_in_chat(
                 mode,
                 crate::folders::display(cwd),
                 timeout,
-                detail
+                masked_detail
             ),
         )?
     } else {
@@ -953,15 +974,24 @@ fn command_in_chat(
         .into());
     }
     let container = sandbox.ok();
+    let (ev_tx, ev_rx) = mpsc::channel::<(events::OpKey, events::CommandEvent)>();
+    let sink = tasks::StreamSink {
+        key: op_key,
+        command: masked_detail,
+        secrets: secrets.to_vec(),
+        sender: ev_tx,
+    };
     let mut output = std::thread::scope(|scope| {
         let sandbox = container.as_ref();
         let cancel = cancel.as_ref();
         let relative = relative.as_path();
         let worker = scope.spawn(move || match sandbox {
-            Some(workspace) => workspace.execute(relative, &process, timeout, cancel),
-            None => tasks::execute_cancellable(process, cwd, timeout, cancel),
+            Some(workspace) => {
+                workspace.execute_streamed(relative, &process, timeout, cancel, sink)
+            }
+            None => tasks::execute_streamed(process, cwd, timeout, cancel, sink),
         });
-        screen.wait_for_tool(tr!("Выполняется", "Running"), cancel, worker)?
+        screen.wait_for_command((history, model_label, root), op_key, cancel, ev_rx, worker)?
     })?;
     if let Some(workspace) = container
         && output.success

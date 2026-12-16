@@ -374,6 +374,7 @@ struct CacheKey {
     bytes: usize,
     summary_bytes: usize,
     details_version: u64,
+    commands_version: u64,
     session_key: u128,
     focused: Option<input::HitTarget>,
     width: usize,
@@ -476,6 +477,8 @@ pub struct Screen {
     scroll: usize,
     scroll_anchor: Option<(usize, usize)>,
     details: details::Details,
+    commands: std::collections::HashMap<super::events::OpKey, details::CommandStream>,
+    commands_version: u64,
     session_key: u128,
     history_actions: Vec<input::HitTarget>,
     history_focus: Option<input::HitTarget>,
@@ -588,6 +591,8 @@ impl Screen {
             scroll: 0,
             scroll_anchor: None,
             details: details::Details::default(),
+            commands: std::collections::HashMap::new(),
+            commands_version: 0,
             session_key: 1,
             history_actions: Vec::new(),
             history_focus: None,
@@ -736,6 +741,8 @@ impl Screen {
         self.scroll = 0;
         self.scroll_anchor = None;
         self.details = details::Details::default();
+        self.commands.clear();
+        self.commands_version = self.commands_version.wrapping_add(1);
         self.history_actions.clear();
         self.history_focus = None;
         self.last_details_key = None;
@@ -2722,6 +2729,7 @@ impl Screen {
                     })
                     .sum(),
                 details_version: self.details.version(),
+                commands_version: self.commands_version,
                 session_key: self.session_key,
                 focused: self.history_focus.clone(),
                 width: hist_w,
@@ -2732,6 +2740,7 @@ impl Screen {
                     hist_w,
                     self.session_key,
                     &self.details,
+                    &self.commands,
                     self.history_focus.as_ref(),
                 );
                 self.cache = Some(Cache {
@@ -4183,6 +4192,239 @@ impl Screen {
                 self.draw(history, None, model, directory)?;
             }
         }
+    }
+
+    pub(super) fn apply_command_event(
+        &mut self,
+        key: super::events::OpKey,
+        event: super::events::CommandEvent,
+    ) {
+        match event {
+            super::events::CommandEvent::Started(cmd) => {
+                self.commands
+                    .insert(key, details::CommandStream::started(cmd));
+                self.details.started(key);
+            }
+            other => {
+                if let Some(stream) = self.commands.get_mut(&key) {
+                    stream.apply(other);
+                }
+            }
+        }
+        self.commands_version = self.commands_version.wrapping_add(1);
+    }
+
+    pub(super) fn wait_for_command<T>(
+        &mut self,
+        context: (&[Message], &str, &Path),
+        op_key: super::events::OpKey,
+        cancel: &std::sync::atomic::AtomicBool,
+        rx: std::sync::mpsc::Receiver<(super::events::OpKey, super::events::CommandEvent)>,
+        worker: std::thread::ScopedJoinHandle<'_, T>,
+    ) -> Result<T> {
+        let (history, model, directory) = context;
+        let mut cancelling = false;
+        if self.headless.is_some() {
+            while !worker.is_finished() {
+                while let Ok((key, ev)) = rx.try_recv() {
+                    if key == op_key {
+                        self.apply_command_event(key, ev);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            while let Ok((key, ev)) = rx.try_recv() {
+                if key == op_key {
+                    self.apply_command_event(key, ev);
+                }
+            }
+            return worker.join().map_err(|_| {
+                anyhow::anyhow!(tr!("Инструмент остановился", "Tool worker stopped"))
+            });
+        }
+
+        let mut redraw = true;
+        loop {
+            while let Ok((key, ev)) = rx.try_recv() {
+                if key == op_key {
+                    self.apply_command_event(key, ev);
+                    redraw = true;
+                }
+            }
+            if worker.is_finished() {
+                break;
+            }
+            if redraw {
+                self.draw(history, None, model, directory)?;
+                redraw = false;
+            }
+            if !event::poll(Duration::from_millis(30))? {
+                continue;
+            }
+            let ev = event::read()?;
+            if ignored_event(&ev) {
+                continue;
+            }
+            match ev {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::Esc => {
+                            if self.history_focus.take().is_some() {
+                                redraw = true;
+                                continue;
+                            }
+                            if !cancelling {
+                                cancelling = true;
+                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                self.notice(tr!("Останавливаю команду…", "Stopping command…"));
+                                redraw = true;
+                            }
+                        }
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            if !self.copy_selection() && !cancelling {
+                                cancelling = true;
+                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                self.notice(tr!("Останавливаю команду…", "Stopping command…"));
+                            }
+                            redraw = true;
+                        }
+                        KeyCode::F(4) => {
+                            self.toggle_overview(model, directory)?;
+                            redraw = true;
+                        }
+                        KeyCode::F(6) => {
+                            self.access_menu()?;
+                            redraw = true;
+                        }
+                        KeyCode::F(2) => {
+                            self.selection = None;
+                            self.toggle_latest_details();
+                            redraw = true;
+                        }
+                        KeyCode::F(3) => {
+                            self.selection = None;
+                            self.toggle_latest_tools();
+                            redraw = true;
+                        }
+                        KeyCode::Char('r' | 'R' | 'к' | 'К')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
+                            self.selection = None;
+                            self.toggle_latest_reasoning();
+                            redraw = true;
+                        }
+                        KeyCode::Tab => {
+                            self.cycle_history_focus(false);
+                            redraw = true;
+                        }
+                        KeyCode::BackTab => {
+                            self.cycle_history_focus(true);
+                            redraw = true;
+                        }
+                        KeyCode::Enter if self.history_focus.is_some() => {
+                            if let Some(target) = self.history_focus.clone() {
+                                self.apply_history_target(target);
+                            }
+                            redraw = true;
+                        }
+                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_add(5);
+                            redraw = true;
+                        }
+                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_sub(5);
+                            redraw = true;
+                        }
+                        KeyCode::PageUp => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_add(10);
+                            redraw = true;
+                        }
+                        KeyCode::PageDown => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_sub(10);
+                            redraw = true;
+                        }
+                        _ if newline_key(key) => {
+                            self.draft.insert("\n");
+                            redraw = true;
+                        }
+                        #[cfg(windows)]
+                        KeyCode::F(7) => {
+                            self.paste_clipboard();
+                            redraw = true;
+                        }
+                        #[cfg(windows)]
+                        KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.paste_clipboard();
+                            redraw = true;
+                        }
+                        KeyCode::Left => {
+                            self.draft.left();
+                            redraw = true;
+                        }
+                        KeyCode::Right => {
+                            self.draft.right();
+                            redraw = true;
+                        }
+                        KeyCode::Home => {
+                            self.draft.home();
+                            redraw = true;
+                        }
+                        KeyCode::End => {
+                            self.draft.end();
+                            redraw = true;
+                        }
+                        KeyCode::Backspace => {
+                            self.draft.backspace();
+                            redraw = true;
+                        }
+                        KeyCode::Delete => {
+                            self.draft.delete();
+                            redraw = true;
+                        }
+                        KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
+                            let mut buf = [0u8; 4];
+                            self.draft.insert(ch.encode_utf8(&mut buf));
+                            redraw = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Paste(text) => {
+                    self.selection = None;
+                    self.paste_prompt(&text);
+                    redraw = true;
+                }
+                Event::Mouse(mouse) => {
+                    if let Some(target) = self.chat_mouse(mouse, 0) {
+                        let _ = self.handle_hit(target, directory, model)?;
+                    }
+                    redraw = true;
+                }
+                Event::Resize(_, _) => {
+                    self.hits.invalidate();
+                    self.selection = None;
+                    redraw = true;
+                }
+                _ => {}
+            }
+        }
+        while let Ok((key, ev)) = rx.try_recv() {
+            if key == op_key {
+                self.apply_command_event(key, ev);
+            }
+        }
+        if cancelling {
+            self.notice.clear();
+        }
+        self.draw(history, None, model, directory)?;
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!(tr!("Инструмент остановился", "Tool worker stopped")))
     }
 
     pub fn wait_for_tool<T>(
@@ -5929,6 +6171,8 @@ mod tests {
             scroll: 0,
             scroll_anchor: None,
             details: details::Details::default(),
+            commands: std::collections::HashMap::new(),
+            commands_version: 0,
             session_key: 1,
             history_actions: Vec::new(),
             history_focus: None,
@@ -6056,8 +6300,9 @@ mod tests {
             ..Default::default()
         };
         let mut details = details::Details::default();
+        let cmds = std::collections::HashMap::new();
         let (compact, last_det, _) =
-            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, &cmds, None);
         let group_key = last_det.expect("details group key");
         assert!(
             !compact
@@ -6074,7 +6319,7 @@ mod tests {
         };
         details.toggle_tool(tool_key);
         let (full, _, _) =
-            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, &cmds, None);
         assert!(
             full.iter()
                 .any(|row| row.line.plain_text().contains("fn agent"))
@@ -6082,7 +6327,7 @@ mod tests {
 
         details.toggle_group(group_key);
         let (recollapsed, _, _) =
-            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, &cmds, None);
         assert!(
             !recollapsed
                 .iter()
@@ -6090,7 +6335,7 @@ mod tests {
         );
         details.toggle_group(group_key);
         let (reopened, _, _) =
-            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, &cmds, None);
         assert!(
             reopened
                 .iter()
@@ -6256,8 +6501,9 @@ mod tests {
             ..Default::default()
         };
         let mut details = details::Details::default();
+        let cmds = std::collections::HashMap::new();
         let (compact, _, last_sum) =
-            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, &cmds, None);
         let summary_key = last_sum.expect("public summary key");
         let compact_text: Vec<String> = compact.iter().map(|row| row.line.plain_text()).collect();
         assert!(!compact_text.iter().any(|line| line.contains("four")));
@@ -6270,7 +6516,7 @@ mod tests {
         // Alt+R expands only the provider's explicit public summary, never raw reasoning.
         details.toggle_reasoning(summary_key);
         let (full, _, _) =
-            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, &cmds, None);
         let full_text: Vec<String> = full.iter().map(|row| row.line.plain_text()).collect();
         assert!(full_text.iter().any(|line| line.contains("four")));
         assert!(

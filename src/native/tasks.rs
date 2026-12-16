@@ -264,6 +264,208 @@ pub(super) struct Output {
     pub stdout: String,
 }
 
+pub(super) struct StreamSink {
+    pub key: super::events::OpKey,
+    pub command: String,
+    pub secrets: Vec<String>,
+    pub sender: std::sync::mpsc::Sender<(super::events::OpKey, super::events::CommandEvent)>,
+}
+
+const STREAM_BATCH_BYTES: usize = 8 * 1024;
+const STREAM_RETAIN_BYTES: usize = 512 * 1024;
+
+pub(super) struct LiveStreams {
+    _dir: tempfile::TempDir,
+    out_read: std::fs::File,
+    err_read: std::fs::File,
+    out_scrubber: super::output::Scrubber,
+    err_scrubber: super::output::Scrubber,
+    collected_out: String,
+    collected_err: String,
+    out_truncated: bool,
+    err_truncated: bool,
+    sink: StreamSink,
+    started_sent: bool,
+}
+
+fn open_stream_files(path: &Path) -> Result<(std::fs::File, std::fs::File)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE: u32 = 0x1 | 0x2 | 0x4; // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        let writer = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(SHARE)
+            .open(path)?;
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE)
+            .open(path)?;
+        Ok((writer, reader))
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let writer = opts.open(path)?;
+        let reader = std::fs::OpenOptions::new().read(true).open(path)?;
+        Ok((writer, reader))
+    }
+}
+
+impl LiveStreams {
+    pub(super) fn create(sink: StreamSink) -> Result<(Self, std::fs::File, std::fs::File)> {
+        let dir = crate::platform::private_dir()?;
+        let (out_write, out_read) = open_stream_files(&dir.path().join("stdout.log"))?;
+        let (err_write, err_read) = open_stream_files(&dir.path().join("stderr.log"))?;
+        let secret_refs: Vec<&str> = sink.secrets.iter().map(String::as_str).collect();
+        let out_scrubber = super::output::Scrubber::new(&secret_refs);
+        let err_scrubber = super::output::Scrubber::new(&secret_refs);
+        Ok((
+            Self {
+                _dir: dir,
+                out_read,
+                err_read,
+                out_scrubber,
+                err_scrubber,
+                collected_out: String::new(),
+                collected_err: String::new(),
+                out_truncated: false,
+                err_truncated: false,
+                sink,
+                started_sent: false,
+            },
+            out_write,
+            err_write,
+        ))
+    }
+
+    pub(super) fn emit_started(&mut self) {
+        if !self.started_sent {
+            self.started_sent = true;
+            let masked = super::output::scrub_text(&self.sink.command, &self.sink.secrets);
+            let _ = self
+                .sink
+                .sender
+                .send((self.sink.key, super::events::CommandEvent::Started(masked)));
+        }
+    }
+
+    pub(super) fn total_written(&self) -> Result<u64> {
+        Ok(self
+            .out_read
+            .metadata()?
+            .len()
+            .saturating_add(self.err_read.metadata()?.len()))
+    }
+
+    pub(super) fn poll_step(&mut self) {
+        let _ = self.drain_one(true);
+        let _ = self.drain_one(false);
+    }
+
+    fn drain_one(&mut self, is_stdout: bool) -> bool {
+        let mut buf = [0u8; STREAM_BATCH_BYTES];
+        let reader = if is_stdout {
+            &mut self.out_read
+        } else {
+            &mut self.err_read
+        };
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if n == 0 {
+            return false;
+        }
+        let cleaned = if is_stdout {
+            self.out_scrubber.push(&buf[..n])
+        } else {
+            self.err_scrubber.push(&buf[..n])
+        };
+        self.record_and_send(is_stdout, cleaned);
+        true
+    }
+
+    fn record_and_send(&mut self, is_stdout: bool, chunk: String) {
+        if chunk.is_empty() {
+            return;
+        }
+        let (target, truncated) = if is_stdout {
+            (&mut self.collected_out, &mut self.out_truncated)
+        } else {
+            (&mut self.collected_err, &mut self.err_truncated)
+        };
+        if target.len() < STREAM_RETAIN_BYTES {
+            let room = STREAM_RETAIN_BYTES - target.len();
+            if chunk.len() <= room {
+                target.push_str(&chunk);
+            } else {
+                let mut cut = room;
+                while cut > 0 && !chunk.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                target.push_str(&chunk[..cut]);
+                *truncated = true;
+            }
+        } else {
+            *truncated = true;
+        }
+        let event = if is_stdout {
+            super::events::CommandEvent::Out(chunk)
+        } else {
+            super::events::CommandEvent::Err(chunk)
+        };
+        let _ = self.sink.sender.send((self.sink.key, event));
+    }
+
+    pub(super) fn finish(
+        mut self,
+        status: Result<String, &str>,
+        code: Option<i32>,
+        code_u32: Option<u32>,
+        success: bool,
+        ms: u64,
+        cancelled: bool,
+    ) -> Result<Output> {
+        while self.drain_one(true) {}
+        while self.drain_one(false) {}
+        let tail_out = self.out_scrubber.finish();
+        self.record_and_send(true, tail_out);
+        let tail_err = self.err_scrubber.finish();
+        self.record_and_send(false, tail_err);
+        let _ = self.sink.sender.send((
+            self.sink.key,
+            super::events::CommandEvent::Done {
+                code,
+                ms,
+                cancelled,
+            },
+        ));
+        let mut stdout = self.collected_out;
+        if self.out_truncated {
+            stdout.push_str("\n[output truncated]");
+        }
+        let mut stderr = self.collected_err;
+        if self.err_truncated {
+            stderr.push_str("\n[output truncated]");
+        }
+        append_platform_hints(&mut stderr, code_u32);
+        let status_text =
+            super::output::scrub_text(&status.unwrap_or_else(str::to_owned), &self.sink.secrets);
+        Ok(Output {
+            success,
+            text: format!("Exit: {status_text}\nstdout:\n{stdout}\nstderr:\n{stderr}"),
+            stdout,
+        })
+    }
+}
+
 pub(super) fn stdin_file(payload: &[u8]) -> Result<std::fs::File> {
     use std::io::{Seek, Write};
     let mut file = tempfile::tempfile()?;
@@ -289,6 +491,73 @@ pub(super) fn execute_cancellable(
     cancel: &AtomicBool,
 ) -> Result<Output> {
     execute_inner(child, directory, timeout, cancel, None)
+}
+
+pub(super) fn execute_streamed(
+    mut child: Command,
+    directory: &Path,
+    timeout: u64,
+    cancel: &AtomicBool,
+    sink: StreamSink,
+) -> Result<Output> {
+    #[cfg(windows)]
+    suppress_loader_dialogs();
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "Command canceled before start"
+    );
+    crate::platform::require_standard_user()?;
+    let (mut streams, out_write, err_write) = LiveStreams::create(sink)?;
+    child
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_write))
+        .stderr(Stdio::from(err_write));
+    for (key, _) in std::env::vars_os() {
+        if discard_inherited_env(&key.to_string_lossy()) {
+            child.env_remove(key);
+        }
+    }
+    let mut process = ProcessTree::spawn_limited(child, false).context(tr!(
+        "Не удалось запустить процесс",
+        "Could not start the process"
+    ))?;
+    let started = std::time::Instant::now();
+    streams.emit_started();
+    let mut cancelled = false;
+    let status: Result<std::process::ExitStatus, &'static str> = loop {
+        streams.poll_step();
+        if let Some(exit) = process.0.try_wait()? {
+            break Ok(exit);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break Err("stopped by user");
+        }
+        if started.elapsed().as_secs() >= timeout {
+            break Err("time limit reached");
+        }
+        if streams.total_written()? > 16 * 1024 * 1024 {
+            break Err("16 MiB output limit reached");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    };
+    drop(process);
+    let ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let code_i32 = status.as_ref().ok().and_then(|s| s.code());
+    let code_u32 = code_i32.map(|c| c as u32);
+    let success = status.as_ref().is_ok_and(|s| s.success());
+    streams.finish(
+        status
+            .as_ref()
+            .map(ToString::to_string)
+            .map_err(|reason| *reason),
+        code_i32,
+        code_u32,
+        success,
+        ms,
+        cancelled,
+    )
 }
 
 pub(super) fn execute_payload(
@@ -352,6 +621,18 @@ pub(super) fn collected(
 ) -> Result<Output> {
     let stdout = limited_output(stdout)?;
     let mut stderr = limited_output(stderr)?;
+    append_platform_hints(&mut stderr, code);
+    Ok(Output {
+        success,
+        text: format!(
+            "Exit: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            status.unwrap_or_else(str::to_owned)
+        ),
+        stdout,
+    })
+}
+
+fn append_platform_hints(stderr: &mut String, code: Option<u32>) {
     if cfg!(windows) && code == Some(0xc0000135) {
         stderr.push_str(tr!(
             "\nWindows не смог загрузить DLL программы (0xC0000135). Проверь доступ к установленному рантайму.",
@@ -370,14 +651,6 @@ pub(super) fn collected(
             "\nUse PowerShell 7 for &&. In 5.1, check $? before running the second command."
         ));
     }
-    Ok(Output {
-        success,
-        text: format!(
-            "Exit: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
-            status.unwrap_or_else(str::to_owned)
-        ),
-        stdout,
-    })
 }
 
 fn limited_output(mut file: std::fs::File) -> Result<String> {
@@ -416,35 +689,7 @@ fn limited_output(mut file: std::fs::File) -> Result<String> {
 }
 
 fn clixml(input: &str) -> String {
-    let Some((plain, xml)) = input.split_once("<Objs") else {
-        return input.to_owned();
-    };
-    let mut text = plain.trim_start_matches("#< CLIXML").trim().to_owned();
-    for part in xml.split("<S S=\"").skip(1) {
-        let Some((stream, value)) = part.split_once("\">") else {
-            continue;
-        };
-        let Some((value, _)) = value.split_once("</S>") else {
-            continue;
-        };
-        if matches!(
-            stream,
-            "Error" | "Warning" | "Verbose" | "Debug" | "Information"
-        ) {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(
-                &value
-                    .replace("_x000D__x000A_", "\n")
-                    .replace("_x000A_", "\n")
-                    .replace("&lt;", "<")
-                    .replace("&gt;", ">")
-                    .replace("&amp;", "&"),
-            );
-        }
-    }
-    text
+    super::output::clixml(input)
 }
 
 fn run_process(
@@ -663,5 +908,375 @@ mod tests {
     fn task_names_cannot_inject_shell_commands() {
         assert!(command("npm-test && echo bad").is_err());
         assert_eq!(command("cargo-test").unwrap().1, vec!["test", "--locked"]);
+    }
+
+    #[test]
+    fn tui12_13_live_barrier_stdout_stderr_exit7() -> Result<()> {
+        use crate::native::events::{CommandEvent, OpKey};
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir()?;
+        let barrier = dir.path().join("go.flag");
+        let cmd = {
+            #[cfg(windows)]
+            {
+                let script = dir.path().join("barrier.cmd");
+                std::fs::write(
+                    &script,
+                    "@echo off\r\necho first-line fixture-secret\r\n:wait\r\nif not exist go.flag (\r\n  ping -n 1 127.0.0.1 >nul\r\n  goto wait\r\n)\r\n>&2 echo boom-stderr\r\nexit /b 7\r\n",
+                )?;
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/c"]).arg(&script);
+                c
+            }
+            #[cfg(unix)]
+            {
+                let mut c = Command::new("/bin/sh");
+                c.args([
+                    "-c",
+                    "printf 'first-line fixture-secret\\n'; while [ ! -f go.flag ]; do sleep 0.02; done; printf 'boom-stderr\\n' >&2; exit 7",
+                ]);
+                c
+            }
+        };
+
+        let key = OpKey {
+            session: 13,
+            turn: 2,
+            op: 1,
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let work_dir = dir.path().to_path_buf();
+        let sink = StreamSink {
+            key,
+            command: "run --token fixture-secret".into(),
+            secrets: vec!["fixture-secret".into()],
+            sender: tx,
+        };
+        let worker =
+            std::thread::spawn(move || execute_streamed(cmd, &work_dir, 10, &cancel_worker, sink));
+
+        let mut saw_started = false;
+        let mut out_so_far = String::new();
+        let mut err_so_far = String::new();
+        let mut done_ev = None;
+        let deadline = Instant::now() + Duration::from_secs(8);
+
+        // Must receive Started + first stdout line BEFORE releasing barrier!
+        while Instant::now() < deadline && !out_so_far.contains("first-line [REDACTED]") {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((k, CommandEvent::Started(shown))) => {
+                    assert_eq!(k, key);
+                    assert!(!shown.contains("fixture-secret"));
+                    assert!(shown.contains("[REDACTED]"));
+                    saw_started = true;
+                }
+                Ok((k, CommandEvent::Out(chunk))) => {
+                    assert_eq!(k, key);
+                    out_so_far.push_str(&chunk);
+                }
+                Ok((k, CommandEvent::Err(chunk))) => {
+                    assert_eq!(k, key);
+                    err_so_far.push_str(&chunk);
+                }
+                Ok((_, CommandEvent::Done { .. })) => {
+                    panic!("child finished before barrier was released!");
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("worker disconnected before first stdout frame");
+                }
+            }
+        }
+        assert!(saw_started, "expected Started event");
+        assert!(
+            out_so_far.contains("first-line [REDACTED]"),
+            "expected streamed first line before barrier release, got: {out_so_far:?}"
+        );
+        assert!(!out_so_far.contains("fixture-secret"));
+        assert!(!worker.is_finished(), "child should still wait on barrier");
+
+        // Now release barrier so child writes stderr and exits 7
+        std::fs::write(&barrier, b"go")?;
+
+        while Instant::now() < deadline && done_ev.is_none() {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((k, CommandEvent::Out(chunk))) => {
+                    assert_eq!(k, key);
+                    out_so_far.push_str(&chunk);
+                }
+                Ok((k, CommandEvent::Err(chunk))) => {
+                    assert_eq!(k, key);
+                    err_so_far.push_str(&chunk);
+                }
+                Ok((
+                    k,
+                    CommandEvent::Done {
+                        code,
+                        ms,
+                        cancelled,
+                    },
+                )) => {
+                    assert_eq!(k, key);
+                    done_ev = Some((code, ms, cancelled));
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let output = worker.join().expect("worker thread")?;
+        assert!(!output.success);
+        assert!(
+            err_so_far.contains("boom-stderr"),
+            "expected stderr line, got: {err_so_far:?}"
+        );
+        let (code, _ms, cancelled) = done_ev.expect("Done event");
+        assert_eq!(code, Some(7));
+        assert!(!cancelled);
+        assert!(!output.text.contains("fixture-secret"));
+        assert!(output.text.contains("boom-stderr"));
+        Ok(())
+    }
+
+    #[test]
+    fn tui12_13_no_output_cancel_and_denied() -> Result<()> {
+        use crate::native::events::{CommandEvent, OpKey};
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir()?;
+        let key = OpKey {
+            session: 13,
+            turn: 3,
+            op: 1,
+        };
+
+        // 1. Zero-output command exiting 0
+        let silent = {
+            #[cfg(windows)]
+            {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/c", "exit /b 0"]);
+                c
+            }
+            #[cfg(unix)]
+            {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", "exit 0"]);
+                c
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let output = execute_streamed(
+            silent,
+            dir.path(),
+            5,
+            &AtomicBool::new(false),
+            StreamSink {
+                key,
+                command: "exit 0".into(),
+                secrets: Vec::new(),
+                sender: tx,
+            },
+        )?;
+        assert!(output.success);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(matches!(
+            events.first(),
+            Some((_, CommandEvent::Started(_)))
+        ));
+        assert!(matches!(
+            events.last(),
+            Some((
+                _,
+                CommandEvent::Done {
+                    code: Some(0),
+                    cancelled: false,
+                    ..
+                }
+            ))
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|(_, e)| matches!(e, CommandEvent::Out(_) | CommandEvent::Err(_)))
+        );
+
+        // 2. Cancelled mid-run preserves received output
+        let slow = {
+            #[cfg(windows)]
+            {
+                let script = dir.path().join("slow.cmd");
+                std::fs::write(
+                    &script,
+                    "@echo off\r\necho kept-before-cancel\r\n:loop\r\nping -n 1 127.0.0.1 >nul\r\ngoto loop\r\n",
+                )?;
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/c"]).arg(&script);
+                c
+            }
+            #[cfg(unix)]
+            {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", "printf 'kept-before-cancel\\n'; sleep 10"]);
+                c
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let work_dir = dir.path().to_path_buf();
+        let key2 = OpKey { op: 2, ..key };
+        let worker = std::thread::spawn(move || {
+            execute_streamed(
+                slow,
+                &work_dir,
+                10,
+                &cancel_worker,
+                StreamSink {
+                    key: key2,
+                    command: "slow".into(),
+                    secrets: Vec::new(),
+                    sender: tx,
+                },
+            )
+        });
+        let mut received = String::new();
+        let mut cancelled_done = false;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline && !received.contains("kept-before-cancel") {
+            if let Ok((_, CommandEvent::Out(chunk))) = rx.recv_timeout(Duration::from_millis(150)) {
+                received.push_str(&chunk);
+            }
+        }
+        assert!(received.contains("kept-before-cancel"));
+        cancel.store(true, Ordering::Relaxed);
+        while Instant::now() < deadline && !cancelled_done {
+            match rx.recv_timeout(Duration::from_millis(150)) {
+                Ok((
+                    _,
+                    CommandEvent::Done {
+                        cancelled: true, ..
+                    },
+                )) => cancelled_done = true,
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let canceled_out = worker.join().expect("cancel worker")?;
+        assert!(cancelled_done);
+        assert!(!canceled_out.success);
+        assert!(canceled_out.text.contains("kept-before-cancel"));
+
+        // 3. Pre-cancelled / denied launch emits NO Started and spawns nothing
+        let marker = dir.path().join("must-not-exist.txt");
+        let blocked = {
+            #[cfg(windows)]
+            {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/c", "echo bad > must-not-exist.txt"]);
+                c
+            }
+            #[cfg(unix)]
+            {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", "echo bad > must-not-exist.txt"]);
+                c
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let denied = execute_streamed(
+            blocked,
+            dir.path(),
+            5,
+            &AtomicBool::new(true),
+            StreamSink {
+                key: OpKey { op: 3, ..key },
+                command: "echo bad".into(),
+                secrets: Vec::new(),
+                sender: tx,
+            },
+        );
+        assert!(denied.is_err());
+        assert!(rx.try_iter().next().is_none(), "no Started when denied");
+        assert!(!marker.exists(), "no process spawned when denied");
+        Ok(())
+    }
+
+    #[test]
+    fn tui12_13_sandbox_streamed_if_available() -> Result<()> {
+        use crate::native::events::{CommandEvent, OpKey};
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir()?;
+        let Ok(workspace) = super::super::sandbox::Workspace::prepare_cancellable(
+            dir.path(),
+            &AtomicBool::new(false),
+        ) else {
+            return Ok(());
+        };
+        let cmd = {
+            #[cfg(windows)]
+            {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/c", "echo sandbox-live-ok"]);
+                c
+            }
+            #[cfg(unix)]
+            {
+                let mut c = Command::new("/bin/sh");
+                c.args(["-c", "printf 'sandbox-live-ok\\n'"]);
+                c
+            }
+        };
+        if workspace
+            .probe_cancellable(Path::new(""), &cmd, &AtomicBool::new(false))
+            .is_err()
+        {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::channel();
+        let key = OpKey {
+            session: 13,
+            turn: 4,
+            op: 1,
+        };
+        let out = workspace.execute_streamed(
+            Path::new(""),
+            &cmd,
+            10,
+            &AtomicBool::new(false),
+            StreamSink {
+                key,
+                command: "echo sandbox-live-ok".into(),
+                secrets: Vec::new(),
+                sender: tx,
+            },
+        )?;
+        assert!(out.success);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|(_, e)| matches!(e, CommandEvent::Started(_)))
+        );
+        assert!(events.iter().any(|(_, e)| match e {
+            CommandEvent::Out(s) => s.contains("sandbox-live-ok"),
+            _ => false,
+        }));
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            CommandEvent::Done {
+                code: Some(0),
+                cancelled: false,
+                ..
+            }
+        )));
+        Ok(())
     }
 }
