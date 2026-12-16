@@ -13,7 +13,11 @@ mod render;
 mod selection;
 pub(super) mod theme;
 
-use super::{Message, permissions::DialogMode};
+use super::{
+    Message,
+    draft::{Draft, Part},
+    permissions::DialogMode,
+};
 use anyhow::Result;
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
@@ -39,12 +43,14 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const MENU_LIMIT: usize = 6;
 const CTX_TOKENS: u32 = 128_000;
 const INPUT_LIMIT: usize = 64 * 1024;
-const PASTE_LIMIT: usize = 192 * 1024;
+#[cfg(windows)]
+const PASTE_LIMIT: usize = super::draft::MESSAGE_LIMIT;
 
 /// Commands offered by the slash menu. Descriptions are localized.
 #[cfg(test)]
@@ -138,24 +144,9 @@ fn normalize_key(key: KeyEvent) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL)
 }
 
+#[cfg(test)]
 fn paste_text(text: &str) -> String {
-    let mut out = String::new();
-    let mut characters = text.chars().peekable();
-    while let Some(character) = characters.next() {
-        match character {
-            '\r' => {
-                if characters.peek() == Some(&'\n') {
-                    characters.next();
-                }
-                out.push('\n');
-            }
-            '\n' => out.push('\n'),
-            '\t' => out.push(' '),
-            other if !other.is_control() => out.push(other),
-            _ => {}
-        }
-    }
-    out
+    super::draft::normalize_paste(text)
 }
 
 struct Editor {
@@ -180,17 +171,6 @@ impl Editor {
         Self { buffer, caret }
     }
 
-    fn prefix(&self) -> String {
-        self.buffer[..self.caret].iter().collect()
-    }
-
-    fn replace_tail(&mut self, chars: usize, replacement: &str) {
-        let start = self.caret.saturating_sub(chars);
-        self.buffer.drain(start..self.caret);
-        self.caret = start;
-        self.insert(replacement.chars());
-    }
-
     fn text(&self) -> String {
         self.buffer.iter().collect()
     }
@@ -202,10 +182,6 @@ impl Editor {
     fn clear(&mut self) {
         self.buffer.clear();
         self.caret = 0;
-    }
-
-    fn paste(&mut self, text: &str) {
-        self.insert(paste_text(text).chars());
     }
 
     fn insert(&mut self, text: impl IntoIterator<Item = char>) {
@@ -251,15 +227,18 @@ impl Editor {
         self.caret = self.buffer.len();
     }
 
+    #[cfg(test)]
     fn kill_to_start(&mut self) {
         self.buffer.drain(..self.caret);
         self.caret = 0;
     }
 
+    #[cfg(test)]
     fn kill_to_end(&mut self) {
         self.buffer.truncate(self.caret);
     }
 
+    #[cfg(test)]
     fn kill_word(&mut self) {
         let mut start = self.caret;
         while start > 0 && self.buffer[start - 1] == ' ' {
@@ -304,6 +283,7 @@ impl Editor {
         (shown, caret)
     }
 
+    #[cfg(test)]
     fn composer(&self, width: usize, max_rows: usize) -> (Vec<String>, usize, usize) {
         let text = self.text();
         let row = self.buffer[..self.caret]
@@ -338,12 +318,6 @@ impl Editor {
             })
             .collect();
         (lines, row - start, caret)
-    }
-
-    fn completion_prefix(&self) -> String {
-        self.buffer[self.caret.saturating_sub(512)..self.caret]
-            .iter()
-            .collect()
     }
 }
 
@@ -481,15 +455,15 @@ impl Notice {
 }
 
 pub struct Screen {
-    editor: Editor,
-    pastes: Vec<String>,
-    submitted_pastes: Vec<String>,
+    draft: Draft,
+    submitted_draft: Option<Draft>,
+    saved_draft: Option<Draft>,
     notice: Notice,
     scroll: usize,
     details: bool,
-    queued: String,
+    queued: Option<Draft>,
     submit_queued: bool,
-    submitted: Vec<String>,
+    submitted: Vec<Draft>,
     nav: Option<usize>,
     selected: usize,
     menu_closed: bool,
@@ -573,13 +547,13 @@ impl Screen {
 
     fn new(headless: Option<super::headless::Headless>) -> Self {
         Self {
-            editor: Editor::new(),
-            pastes: Vec::new(),
-            submitted_pastes: Vec::new(),
+            draft: Draft::default(),
+            submitted_draft: None,
+            saved_draft: None,
             notice: Notice::default(),
             scroll: 0,
             details: false,
-            queued: String::new(),
+            queued: None,
             submit_queued: false,
             submitted: Vec::new(),
             nav: None,
@@ -699,10 +673,10 @@ impl Screen {
         self.turn = None;
         self.input_estimate = None;
         self.notice.clear();
-        self.editor.clear();
-        self.pastes.clear();
-        self.submitted_pastes.clear();
-        self.queued.clear();
+        self.draft.clear();
+        self.submitted_draft = None;
+        self.saved_draft = None;
+        self.queued = None;
         self.submit_queued = false;
         self.submitted.clear();
         self.nav = None;
@@ -774,12 +748,19 @@ impl Screen {
             return Ok(headless.input(history));
         }
         self.diagnose = diagnose;
-        if std::mem::take(&mut self.submit_queued) {
-            let line = std::mem::take(&mut self.queued);
-            if super::catalog::parse(&line).is_some_and(|(key, _)| key == "/status") {
-                self.status_panel(model, directory)?;
+        if std::mem::take(&mut self.submit_queued)
+            && let Some(queued) = self.queued.take()
+        {
+            if let Some(command) = queued.slash_command() {
+                if super::catalog::parse(&command).is_some_and(|(key, _)| key == "/status") {
+                    self.status_panel(model, directory)?;
+                } else {
+                    self.submitted_draft = None;
+                    return Ok(Some(command));
+                }
             } else {
-                return Ok(Some(line));
+                self.submitted_draft = Some(queued);
+                return Ok(Some(String::new()));
             }
         }
         self.draw(history, None, model, directory)?;
@@ -805,16 +786,18 @@ impl Screen {
                             return Ok(Some("/permissions".into()));
                         }
                         _ if newline_key(key) => {
-                            self.editor.insert(['\n']);
+                            self.draft.insert("\n");
                             edited = true;
                         }
                         KeyCode::Enter | KeyCode::Tab if count > 0 => {
                             let name = &items[self.selected.min(count - 1)].0;
                             if key.code == KeyCode::Tab && name.starts_with('/') {
-                                let prefix = self.editor.prefix();
+                                let prefix = self.draft.completion_prefix();
                                 let token = prefix.split_whitespace().last().unwrap_or("");
-                                self.editor
-                                    .replace_tail(token.chars().count(), &format!("{name} "));
+                                self.draft.replace_tail_text(
+                                    token.graphemes(true).count(),
+                                    &format!("{name} "),
+                                );
                                 self.menu_closed = true;
                             } else if let Some(command) = self.complete(name) {
                                 if super::catalog::parse(&command)
@@ -822,6 +805,7 @@ impl Screen {
                                 {
                                     self.status_panel(model, directory)?;
                                 } else {
+                                    self.submitted_draft = None;
                                     return Ok(Some(command));
                                 }
                             }
@@ -829,22 +813,20 @@ impl Screen {
                             continue;
                         }
                         KeyCode::Enter => {
-                            let line = self.editor.text();
-                            let line = if line.contains('\n') {
-                                line
-                            } else {
-                                line.trim().to_owned()
-                            };
-                            if line.trim().is_empty() && self.pastes.is_empty() {
+                            if self.draft.is_empty()
+                                || (self.draft.chips() == 0 && self.draft.plain().trim().is_empty())
+                            {
                                 continue;
                             }
-                            if super::catalog::parse(&line).is_some_and(|(key, _)| key == "/status")
+                            if let Some(command) = self.draft.slash_command()
+                                && super::catalog::parse(&command)
+                                    .is_some_and(|(key, _)| key == "/status")
                             {
-                                let _ = self.submit(&line);
+                                let _ = self.submit_draft();
                                 self.status_panel(model, directory)?;
                                 continue;
                             }
-                            return Ok(Some(self.submit(&line)));
+                            return Ok(Some(self.submit_draft()));
                         }
                         KeyCode::F(8) if self.desktop_active => {
                             return Ok(Some(super::desktop::STOP_COMMAND.into()));
@@ -861,9 +843,12 @@ impl Screen {
                             }
                             if count > 0 {
                                 self.menu_closed = true;
-                            } else if !self.editor.is_empty() || !self.pastes.is_empty() {
-                                self.editor.clear();
-                                self.pastes.clear();
+                            } else if !self.draft.is_empty() {
+                                let cleared = std::mem::take(&mut self.draft);
+                                if self.submitted.last() != Some(&cleared) {
+                                    self.submitted.push(cleared);
+                                }
+                                self.saved_draft = None;
                                 edited = true;
                             }
                             self.armed = false;
@@ -872,9 +857,9 @@ impl Screen {
                             if self.copy_selection() {
                                 continue;
                             }
-                            if !self.editor.is_empty() || !self.pastes.is_empty() {
-                                self.editor.clear();
-                                self.pastes.clear();
+                            if !self.draft.is_empty() {
+                                self.draft.clear();
+                                self.saved_draft = None;
                                 edited = true;
                             } else if self.armed {
                                 return Ok(None);
@@ -883,7 +868,7 @@ impl Screen {
                             }
                         }
                         KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => {
-                            if self.editor.is_empty() && self.pastes.is_empty() {
+                            if self.draft.is_empty() {
                                 return Ok(None);
                             }
                         }
@@ -897,10 +882,14 @@ impl Screen {
                             if count > 0 {
                                 self.selected = (self.selected.min(count - 1) + count - 1) % count;
                             } else if !self.submitted.is_empty() {
+                                if self.nav.is_none() {
+                                    self.saved_draft = Some(self.draft.clone());
+                                }
                                 let next = self.nav.map_or(self.submitted.len() - 1, |index| {
                                     index.saturating_sub(1)
                                 });
-                                self.editor = Editor::from(&self.submitted[next]);
+                                self.draft = self.submitted[next].clone();
+                                self.draft.end();
                                 self.nav = Some(next);
                                 edited = true;
                             }
@@ -910,47 +899,44 @@ impl Screen {
                                 self.selected = (self.selected.min(count - 1) + 1) % count;
                             } else if let Some(index) = self.nav {
                                 if index + 1 < self.submitted.len() {
-                                    self.editor = Editor::from(&self.submitted[index + 1]);
+                                    self.draft = self.submitted[index + 1].clone();
+                                    self.draft.end();
                                     self.nav = Some(index + 1);
                                 } else {
-                                    self.editor.clear();
+                                    self.draft = self.saved_draft.take().unwrap_or_default();
                                     self.nav = None;
                                 }
                                 edited = true;
                             }
                         }
-                        KeyCode::Left => self.editor.left(),
-                        KeyCode::Right => self.editor.right(),
-                        KeyCode::Home => self.editor.home(),
-                        KeyCode::End => self.editor.end(),
+                        KeyCode::Left => self.draft.left(),
+                        KeyCode::Right => self.draft.right(),
+                        KeyCode::Home => self.draft.home(),
+                        KeyCode::End => self.draft.end(),
                         KeyCode::Backspace => {
-                            if self.editor.is_empty() {
-                                self.pastes.pop();
-                            } else {
-                                self.editor.backspace();
-                            }
+                            self.draft.backspace();
                             edited = true;
                         }
                         KeyCode::Delete => {
-                            self.editor.delete();
+                            self.draft.delete();
                             edited = true;
                         }
                         KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.editor.home();
+                            self.draft.home();
                         }
                         KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.editor.end();
+                            self.draft.end();
                         }
                         KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.editor.kill_to_start();
+                            self.draft.kill_to_start();
                             edited = true;
                         }
                         KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.editor.kill_to_end();
+                            self.draft.kill_to_end();
                             edited = true;
                         }
                         KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.editor.kill_word();
+                            self.draft.kill_word();
                             edited = true;
                         }
                         KeyCode::F(2) => {
@@ -964,7 +950,8 @@ impl Screen {
                         KeyCode::PageUp => self.scroll = self.scroll.saturating_add(10),
                         KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
                         KeyCode::Char(character) if text_key(key) && !character.is_control() => {
-                            self.editor.insert([character]);
+                            let mut buf = [0u8; 4];
+                            self.draft.insert(character.encode_utf8(&mut buf));
                             edited = true;
                         }
                         _ => {}
@@ -976,6 +963,7 @@ impl Screen {
                         self.armed = false;
                         if !matches!(key.code, KeyCode::Up | KeyCode::Down) {
                             self.nav = None;
+                            self.saved_draft = None;
                         }
                     }
                 }
@@ -1031,7 +1019,7 @@ impl Screen {
                             return Ok(StreamControl::Command(super::desktop::STOP_COMMAND.into()));
                         }
                         _ if newline_key(key) => {
-                            self.editor.insert(['\n']);
+                            self.draft.insert("\n");
                             self.menu_closed = false;
                             self.selected = 0;
                         }
@@ -1063,9 +1051,9 @@ impl Screen {
                             }
                             self.selected = 0;
                         }
-                        KeyCode::Enter if super::slash_command(&self.editor.text()) => {
-                            let command = self.editor.text().trim().to_owned();
-                            self.editor.clear();
+                        KeyCode::Enter if self.draft.slash_command().is_some() => {
+                            let command = self.draft.slash_command().unwrap_or_default();
+                            self.draft.clear();
                             return Ok(StreamControl::Command(command));
                         }
                         KeyCode::Up if !items.is_empty() && key.modifiers == KeyModifiers::NONE => {
@@ -1082,26 +1070,44 @@ impl Screen {
                         KeyCode::PageDown | KeyCode::Down => {
                             self.scroll = self.scroll.saturating_sub(5)
                         }
-                        KeyCode::Left => self.editor.left(),
-                        KeyCode::Right => self.editor.right(),
-                        KeyCode::Home => self.editor.home(),
-                        KeyCode::End => self.editor.end(),
+                        KeyCode::Left => self.draft.left(),
+                        KeyCode::Right => self.draft.right(),
+                        KeyCode::Home => self.draft.home(),
+                        KeyCode::End => self.draft.end(),
                         KeyCode::Backspace => {
-                            if self.editor.is_empty() {
-                                self.pastes.pop();
-                            } else {
-                                self.editor.backspace();
-                            }
+                            self.draft.backspace();
                             self.selected = 0;
                             self.menu_closed = false;
                         }
                         KeyCode::Delete => {
-                            self.editor.delete();
+                            self.draft.delete();
+                            self.selected = 0;
+                            self.menu_closed = false;
+                        }
+                        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.home();
+                        }
+                        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.end();
+                        }
+                        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.kill_to_start();
+                            self.selected = 0;
+                            self.menu_closed = false;
+                        }
+                        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.kill_to_end();
+                            self.selected = 0;
+                            self.menu_closed = false;
+                        }
+                        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.kill_word();
                             self.selected = 0;
                             self.menu_closed = false;
                         }
                         KeyCode::Char(character) if text_key(key) && !character.is_control() => {
-                            self.editor.insert([character]);
+                            let mut buf = [0u8; 4];
+                            self.draft.insert(character.encode_utf8(&mut buf));
                             self.selected = 0;
                             self.menu_closed = false;
                         }
@@ -1120,46 +1126,33 @@ impl Screen {
         Ok(StreamControl::Continue)
     }
 
-    fn submit(&mut self, line: &str) -> String {
-        let line = line.to_owned();
-        if !super::slash_command(&line) {
-            self.submitted_pastes = std::mem::take(&mut self.pastes);
+    fn submit_draft(&mut self) -> String {
+        let taken = std::mem::take(&mut self.draft);
+        if self.submitted.last() != Some(&taken) {
+            self.submitted.push(taken.clone());
         }
-        if self.submitted.last() != Some(&line) {
-            self.submitted.push(line.clone());
-        }
-        self.editor.clear();
+        let command = taken.slash_command();
+        self.submitted_draft = if command.is_some() { None } else { Some(taken) };
+        self.saved_draft = None;
         self.nav = None;
         self.menu_closed = false;
         self.selected = 0;
         self.scroll = 0;
         self.armed = false;
         self.notice.clear();
-        line
+        command.unwrap_or_default()
     }
 
-    pub(super) fn take_pastes(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.submitted_pastes)
+    pub(super) fn take_draft(&mut self) -> Option<Draft> {
+        self.submitted_draft.take()
     }
 
-    pub(super) fn restore_prompt(&mut self, input: &str, pastes: Vec<String>) {
-        self.editor = Editor::from(input);
-        self.pastes = pastes;
+    pub(super) fn restore_draft(&mut self, draft: Draft) {
+        self.draft = draft;
     }
 
     fn paste_prompt(&mut self, text: &str) {
-        if text.len() < 2048 && text.lines().take(8).count() < 8 {
-            self.editor.paste(text);
-            return;
-        }
-        if self.pastes.iter().map(String::len).sum::<usize>() + text.len() > PASTE_LIMIT {
-            self.notice(tr!(
-                "Вставка больше 192 КиБ. Раздели текст на части или приложи файл через @.",
-                "The paste exceeds 192 KiB. Split the text or attach a file with @."
-            ));
-            return;
-        }
-        self.pastes.push(text.to_owned());
+        self.draft.paste(text);
         self.notice.clear();
     }
 
@@ -1241,13 +1234,13 @@ impl Screen {
         if self.menu_closed || self.nav.is_some() {
             return Vec::new();
         }
-        let prefix = self.editor.completion_prefix();
+        let prefix = self.draft.completion_prefix();
         if !self.recovery
             && let Some(query) = super::attachment_prefix(prefix.rsplit('\n').next().unwrap_or(""))
         {
             return super::attachment_choices(directory, query);
         }
-        if self.editor.buffer.contains(&'\n') {
+        if self.draft.has_newline() {
             return Vec::new();
         }
         let scope = super::catalog::Scope::for_screen(
@@ -1262,17 +1255,25 @@ impl Screen {
     }
 
     fn complete(&mut self, item: &str) -> Option<String> {
-        let prefix = self.editor.completion_prefix();
-        if item.starts_with('@') {
+        let prefix = self.draft.completion_prefix();
+        if let Some(rest) = item.strip_prefix('@') {
             if let Some(query) = super::attachment_prefix(prefix.rsplit('\n').next().unwrap_or(""))
             {
-                self.editor.replace_tail(query.chars().count() + 1, item);
-                self.menu_closed = !item.ends_with('/');
+                let remove = query.graphemes(true).count() + 1;
+                if item.ends_with('/') {
+                    self.draft.replace_tail_text(remove, item);
+                    self.menu_closed = false;
+                } else {
+                    let clean = rest.trim_matches('"').to_owned();
+                    self.draft.replace_tail_part(remove, Part::File(clean));
+                    self.menu_closed = true;
+                }
             }
             return None;
         }
         let token = prefix.split_whitespace().last().unwrap_or("");
-        self.editor.replace_tail(token.chars().count(), "");
+        self.draft
+            .replace_tail_text(token.graphemes(true).count(), "");
         self.menu_closed = true;
         Some(item.to_owned())
     }
@@ -1399,22 +1400,15 @@ impl Screen {
             };
 
         let streaming = pending.is_some();
-        let notice = if self.notice.is_empty() && !self.pastes.is_empty() {
-            super::paste_label(
-                self.pastes
-                    .iter()
-                    .map(|text| text.lines().count().max(1))
-                    .sum(),
-            )
-        } else {
-            self.notice.text().to_owned()
-        };
+        let notice = self.notice.text().to_owned();
         let menu = self.menu(directory);
         let mut menu_rows = menu.len().clamp(1, MENU_LIMIT);
         menu_rows = menu_rows.min(height.saturating_sub(header_height + 7).max(1));
         let mut notice_rows = usize::from(!notice.is_empty());
         let mut gap_rows = usize::from(layout.is_none_or(|layout| !layout.compact_spacing));
-        let composer_rows = (self.editor.buffer.iter().filter(|&&c| c == '\n').count() + 1)
+        let composer_rows = self
+            .draft
+            .line_count()
             .min(layout.map_or(3, |layout| layout.input_lines))
             .min(height.saturating_sub(header_height + menu_rows + 5).max(1));
         let (conv_rows, notice_y, box_top) = loop {
@@ -1551,7 +1545,7 @@ impl Screen {
             .map_or(super::appearance::Border::default(), |layout| layout.border)
             .frame();
         let inner = prompt_width - 6;
-        let (texts, caret_row, caret) = self.editor.composer(inner, composer_rows);
+        let (texts, caret_row, caret) = self.draft.composer(inner, composer_rows);
         let border = Style::fg(render::LINE);
         let mut top = Line::new();
         top.push(frame.tl, border);
@@ -2279,7 +2273,7 @@ pub enum McpAction {
 impl Screen {
     /// Scrollable preview used by `/init`: Enter accepts, Esc declines.
     pub fn stage_input(&mut self, input: String) {
-        self.queued = input;
+        self.queued = Some(Draft::from_text(&input));
         self.submit_queued = true;
     }
 
@@ -3862,13 +3856,13 @@ mod tests {
 
     fn test_screen() -> Screen {
         Screen {
-            editor: Editor::new(),
-            pastes: Vec::new(),
-            submitted_pastes: Vec::new(),
+            draft: Draft::default(),
+            submitted_draft: None,
+            saved_draft: None,
             notice: Notice::default(),
             scroll: 0,
             details: false,
-            queued: String::new(),
+            queued: None,
             submit_queued: false,
             submitted: Vec::new(),
             nav: None,
@@ -3955,17 +3949,18 @@ mod tests {
         screen.set_input_estimate(Some(500));
         screen.reset_conversation();
         screen.paste_prompt(&"draft line\n".repeat(60));
-        assert!(screen.editor.is_empty() && screen.turn.is_none());
-        assert_eq!(screen.pastes.len(), 1);
-        assert_eq!(screen.submit(""), "");
-        assert_eq!(screen.take_pastes()[0].lines().count(), 60);
-        assert!(screen.pastes.is_empty() && screen.turn.is_none());
+        assert_eq!(screen.draft.chips(), 1);
+        assert!(screen.turn.is_none());
+        assert_eq!(screen.submit_draft(), "");
+        let taken = screen.take_draft().expect("submitted draft");
+        assert_eq!(taken.plain().lines().count(), 60);
+        assert!(screen.draft.is_empty() && screen.turn.is_none());
         assert!(screen.permission_mode() == crate::native::permissions::Mode::Auto);
         assert!(screen.stats.last.is_none());
         assert_eq!(screen.stats.turns, 0);
         assert_eq!(screen.input_estimate, None);
         assert!(!screen.submit_queued);
-        assert!(screen.queued.is_empty());
+        assert!(screen.queued.is_none());
     }
 
     #[test]

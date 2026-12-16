@@ -20,6 +20,7 @@ mod changes;
 mod commands;
 mod compact;
 mod desktop;
+mod draft;
 pub(crate) mod extensions;
 mod files;
 mod headless;
@@ -360,8 +361,8 @@ fn chat_error(history: &mut Vec<Message>, title: &str, error: impl std::fmt::Dis
 
 use actions::review_changes;
 pub use agent::run;
+#[cfg(test)]
 use commands::slash_command;
-use files::paste_label;
 use files::{attachment_choices, attachment_prefix, read_file, safe_path};
 use provider::{
     Delta, InputLimitExceeded, InterruptedStream, OutputSpaceExceeded, Reply, RequestMode,

@@ -1019,6 +1019,7 @@ pub(super) fn edit_agent_settings(
     Ok(changed)
 }
 
+#[cfg(test)]
 pub(super) fn slash_command(text: &str) -> bool {
     !text.contains('\n') && text.trim_start().starts_with('/')
 }

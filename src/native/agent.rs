@@ -554,13 +554,19 @@ impl<'a> Agent<'a> {
         input: &str,
         implementation: Option<String>,
     ) -> Option<(String, Option<String>)> {
-        let pastes = self.screen.take_pastes();
+        let draft = self.screen.take_draft();
         if self.recovery {
-            let content = std::iter::once(input)
-                .chain(pastes.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            return Some((content, None));
+            if let Some(draft) = draft {
+                return match draft.prepare_interactive(&self.directory, true) {
+                    Ok(message) => Some(message),
+                    Err(error) => {
+                        chat_error(&mut self.history, tr!("Вложение", "Attachment"), error);
+                        self.screen.restore_draft(draft);
+                        None
+                    }
+                };
+            }
+            return Some((input.to_owned(), None));
         }
         let message = if let Some(plan) = implementation {
             (
@@ -587,12 +593,20 @@ impl<'a> Agent<'a> {
                     return None;
                 }
             }
-        } else {
-            match attach_files(&self.directory, input, &pastes) {
+        } else if let Some(draft) = draft {
+            match draft.prepare_interactive(&self.directory, false) {
                 Ok(message) => message,
                 Err(error) => {
                     chat_error(&mut self.history, tr!("Вложение", "Attachment"), error);
-                    self.screen.restore_prompt(input, pastes);
+                    self.screen.restore_draft(draft);
+                    return None;
+                }
+            }
+        } else {
+            match attach_files(&self.directory, input, &[]) {
+                Ok(message) => message,
+                Err(error) => {
+                    chat_error(&mut self.history, tr!("Вложение", "Attachment"), error);
                     return None;
                 }
             }
