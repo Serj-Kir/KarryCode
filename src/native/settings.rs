@@ -138,8 +138,10 @@ pub(super) fn appearance_menu(
     packs: Option<&[(String, super::appearance::Appearance)]>,
 ) -> Result<bool> {
     let choice = match packs {
-        Some(packs) => super::appearance::choose(screen, packs, settings.appearance.as_deref())?,
-        None => Some(None),
+        Some(packs) if !packs.is_empty() => {
+            super::appearance::choose(screen, packs, settings.appearance.as_deref())?
+        }
+        _ => Some(None),
     };
     match choice {
         None => Ok(false),
@@ -303,13 +305,14 @@ pub(super) fn menu(
         } else {
             tr!("вкл.", "on")
         };
+        let theme_option = if context.packs.is_some_and(|p| !p.is_empty()) {
+            tr!("Оформление и темы", "Theme & appearance").into()
+        } else {
+            tr!("Тема оформления", "Theme").into()
+        };
         let options = [
             trf!("Язык · {}", "Language · {}", tr!("Русский", "English")),
-            tr!(
-                "Оформление и расширения языка",
-                "Appearance and language packs"
-            )
-            .into(),
+            theme_option,
             trf!("Рабочий стол · {desktop}", "Desktop control · {desktop}"),
             trf!(
                 "Саб-агенты · {} одновременно",

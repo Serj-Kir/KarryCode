@@ -5,13 +5,26 @@ use super::{
     put_line,
     render::{self, Line, Style},
 };
-use crate::native::work_plan::StepSummary;
-use std::{io, path::PathBuf};
+use crate::native::{files, permissions, work_plan::StepSummary};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::{Path, PathBuf},
+};
 use unicode_width::UnicodeWidthStr;
 
 /// Returns whether the side overview rail is shown for the current user preference and width.
 pub(in crate::native) fn visible(wanted: bool, cols: u16) -> bool {
     wanted && cols >= OVERVIEW_MIN_COLS
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) struct ExplorerEntry {
+    pub rel_path: String,
+    pub name: String,
+    pub depth: u8,
+    pub is_dir: bool,
+    pub expanded: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -20,15 +33,115 @@ pub(in crate::native) struct OverviewData {
     pub goal: String,
     pub steps: Vec<StepSummary>,
     pub changes: Vec<(PathBuf, Option<(usize, usize)>)>,
+    pub files: Vec<ExplorerEntry>,
+    pub files_scroll: usize,
+}
+
+const EXPLORER_MAX_DEPTH: u8 = 4;
+const EXPLORER_PER_DIR_CAP: usize = 120;
+const EXPLORER_TOTAL_CAP: usize = 300;
+
+/// Scans the workspace folder into a flat, display-ready file & subfolder tree.
+/// Respects protected paths, symlinks, and credential filters.
+pub(in crate::native) fn scan_explorer(
+    root: &Path,
+    expanded: &BTreeSet<String>,
+) -> Vec<ExplorerEntry> {
+    let mut out = Vec::new();
+    scan_dir(root, "", 0, expanded, &mut out);
+    out
+}
+
+fn scan_dir(
+    root: &Path,
+    rel_parent: &str,
+    depth: u8,
+    expanded: &BTreeSet<String>,
+    out: &mut Vec<ExplorerEntry>,
+) {
+    if out.len() >= EXPLORER_TOTAL_CAP || depth > EXPLORER_MAX_DEPTH {
+        return;
+    }
+    let dir_path = if rel_parent.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel_parent)
+    };
+    let Ok(read_dir) = fs::read_dir(&dir_path) else {
+        return;
+    };
+    let mut children: Vec<(bool, String, String)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let rel = if rel_parent.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_parent}/{name}")
+        };
+        let rel_path = Path::new(&rel);
+        if permissions::protected(rel_path) || files::check_not_credentials(rel_path).is_err() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if crate::safe_files::is_link(&meta) {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        if !is_dir && !meta.is_file() {
+            continue;
+        }
+        children.push((is_dir, name, rel));
+    }
+    children.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    for (is_dir, name, rel) in children.into_iter().take(EXPLORER_PER_DIR_CAP) {
+        if out.len() >= EXPLORER_TOTAL_CAP {
+            break;
+        }
+        let is_expanded = is_dir && expanded.contains(&rel);
+        out.push(ExplorerEntry {
+            rel_path: rel.clone(),
+            name,
+            depth,
+            is_dir,
+            expanded: is_expanded,
+        });
+        if is_expanded {
+            scan_dir(root, &rel, depth + 1, expanded, out);
+        }
+    }
+}
+
+/// Computes `(full_cells, half_cell)` for the Context progress bar (`bar_w * 2` sub-steps).
+pub(in crate::native) fn context_bar_steps(percent: Option<u64>, bar_w: usize) -> (usize, bool) {
+    let Some(p) = percent else {
+        return (0, false);
+    };
+    if p == 0 || bar_w == 0 {
+        return (0, false);
+    }
+    let total_half = bar_w * 2;
+    let steps = ((p.min(100) as usize) * total_half)
+        .div_ceil(100)
+        .clamp(1, total_half);
+    (steps / 2, steps % 2 == 1)
 }
 
 /// Renders the right-hand overview rail (`28` columns on wide screens) into `out`
-/// and registers hit targets for toggling, tasks, changes, and context.
+/// and registers hit targets for toggling, workspace files/folders, tasks, changes, and context.
 pub(in crate::native) fn draw_rail(
     out: &mut Vec<u8>,
     rail: Rect,
     data: &OverviewData,
     context_percent: Option<u64>,
+    over_limit: bool,
     hovered_id: Option<u64>,
     hits: &mut HitMap,
 ) -> io::Result<()> {
@@ -41,9 +154,11 @@ pub(in crate::native) fn draw_rail(
     let surf = Style::plain().with_bg(render::SURFACE);
     let hover_bg = Style::plain().with_bg(render::CHIP_BG);
     let hover_brand = Style::brand().with_bg(render::CHIP_BG).bold();
+    let hover_inv = Style::fg(render::BG).with_bg(render::BRAND).bold();
     let fg = Style::fg(render::FG).with_bg(render::SURFACE);
     let dim = Style::dim().with_bg(render::SURFACE);
     let focus = Style::brand().with_bg(render::SURFACE);
+    let warn = Style::fg(render::WARN).with_bg(render::SURFACE);
     let add = Style::fg(render::ADD).with_bg(render::SURFACE);
     let del = Style::fg(render::DEL).with_bg(render::SURFACE);
     let track = Style::fg(render::LINE).with_bg(render::SURFACE);
@@ -252,21 +367,28 @@ pub(in crate::native) fn draw_rail(
             );
             cursor_y += 1;
         }
-    } else if data.steps.is_empty() && cursor_y + 2 < footer_top {
-        // Honest idle overview: show actual workspace folder, clickable to open /cd.
+        cursor_y += 1;
+    }
+
+    // Workspace folder switcher + interactive subfolder/file picker to attach into chat
+    if cursor_y + 3 < footer_top {
         let folder_hov = hovered_id == Some(4070);
+        let mut ws_label = Line::of(
+            tr!("Рабочая папка", "Workspace"),
+            if folder_hov {
+                Style::brand().with_bg(render::SURFACE)
+            } else {
+                dim
+            },
+        );
+        let switch_hint = "▾";
+        ws_label.pad_to(inner_w.saturating_sub(switch_hint.width()), surf);
+        ws_label.push(switch_hint, if folder_hov { focus } else { dim });
         put_line(
             out,
             usize::from(inner_x),
             usize::from(cursor_y),
-            &Line::of(
-                tr!("Рабочая папка", "Workspace"),
-                if folder_hov {
-                    Style::brand().with_bg(render::SURFACE)
-                } else {
-                    dim
-                },
-            ),
+            &ws_label,
             inner_w,
         )?;
         let mut proj = Line::of(
@@ -279,28 +401,146 @@ pub(in crate::native) fn draw_rail(
         put_line(
             out,
             usize::from(inner_x),
-            usize::from(cursor_y + 2),
+            usize::from(cursor_y + 1),
             &proj,
             inner_w,
         )?;
         hits.push(
-            Rect::new(rail.x, cursor_y, rail.w, 3),
+            Rect::new(rail.x, cursor_y, rail.w, 2),
             4070,
             HitTarget::OverviewFolder,
         );
+        cursor_y += 3;
+
+        // Interactive files & subfolders list (click folder to expand, `+` or file to attach to chat)
+        if cursor_y + 1 < footer_top {
+            let max_rows = usize::from(footer_top.saturating_sub(cursor_y + 2));
+            let mut subhead = Line::of(tr!("Файлы · клик в чат", "Files · click to add"), dim);
+            if data.files.len() > max_rows && max_rows > 0 {
+                let first = data
+                    .files_scroll
+                    .min(data.files.len().saturating_sub(max_rows))
+                    + 1;
+                let counter = format!("{first}/{}", data.files.len());
+                if inner_w > counter.width() + 6 {
+                    let keep = inner_w.saturating_sub(counter.width() + 1);
+                    if subhead.width() > keep {
+                        subhead = subhead.truncate(keep);
+                    }
+                    subhead.pad_to(inner_w.saturating_sub(counter.width()), surf);
+                    subhead.push(counter, dim);
+                }
+            }
+            put_line(
+                out,
+                usize::from(inner_x),
+                usize::from(cursor_y),
+                &subhead,
+                inner_w,
+            )?;
+            cursor_y += 1;
+
+            if data.files.is_empty() {
+                if cursor_y < footer_top {
+                    put_line(
+                        out,
+                        usize::from(inner_x),
+                        usize::from(cursor_y),
+                        &Line::of(tr!("(пусто)", "(empty)"), dim),
+                        inner_w,
+                    )?;
+                }
+            } else if max_rows > 0 {
+                let scroll = data
+                    .files_scroll
+                    .min(data.files.len().saturating_sub(max_rows));
+                let attach_w = 3usize; // " + "
+                let main_w = inner_w.saturating_sub(attach_w).max(6);
+                for (vis, entry) in data.files.iter().skip(scroll).take(max_rows).enumerate() {
+                    let y = cursor_y + vis as u16;
+                    if y >= footer_top {
+                        break;
+                    }
+                    let row_id = 4200 + vis as u64 * 2;
+                    let add_id = row_id + 1;
+                    let row_hov = hovered_id == Some(row_id);
+                    let add_hov = hovered_id == Some(add_id);
+                    let indent = "  ".repeat(usize::from(entry.depth.min(3)));
+                    if entry.is_dir {
+                        let arrow = if entry.expanded { "▾ " } else { "▸ " };
+                        let label = format!("{indent}{arrow}{}/", entry.name);
+                        let row_style = if row_hov { hover_brand } else { fg };
+                        let row_fill = if row_hov { hover_bg } else { surf };
+                        let mut line = Line::of(clip(&label, main_w), row_style);
+                        line.pad_to(main_w, row_fill);
+                        let add_style = if add_hov {
+                            hover_inv
+                        } else if row_hov {
+                            Style::brand().with_bg(render::CHIP_BG)
+                        } else {
+                            dim
+                        };
+                        line.push(" + ", add_style);
+                        put_line(out, usize::from(inner_x), usize::from(y), &line, inner_w)?;
+                        hits.push(
+                            Rect::new(rail.x, y, (inner_x - rail.x) + main_w as u16, 1),
+                            row_id,
+                            HitTarget::OverviewToggleDir(entry.rel_path.clone()),
+                        );
+                        hits.push(
+                            Rect::new(inner_x + main_w as u16, y, attach_w as u16 + 1, 1),
+                            add_id,
+                            HitTarget::OverviewAttachDir(entry.rel_path.clone()),
+                        );
+                    } else {
+                        let label = format!("{indent}  {}", entry.name);
+                        let row_style = if row_hov { hover_brand } else { dim };
+                        let row_fill = if row_hov { hover_bg } else { surf };
+                        let name_budget = if row_hov { main_w } else { inner_w };
+                        let mut line = Line::of(clip(&label, name_budget), row_style);
+                        if row_hov {
+                            line.pad_to(main_w, row_fill);
+                            line.push(" + ", hover_inv);
+                        } else {
+                            line.pad_to(inner_w, surf);
+                        }
+                        put_line(out, usize::from(inner_x), usize::from(y), &line, inner_w)?;
+                        hits.push(
+                            Rect::new(rail.x, y, rail.w, 1),
+                            row_id,
+                            HitTarget::OverviewAttachFile(entry.rel_path.clone()),
+                        );
+                    }
+                }
+            }
+        }
     }
 
-    // Bottom Context readout + progress bar
+    // Bottom Context readout + smooth sub-cell progress bar
     if footer_top >= rail.y + 2 {
         let ctx_hov = hovered_id == Some(4090);
-        let pct_label = context_percent.map_or("—".to_owned(), |p| format!("{}%", p.min(100)));
+        let pct_warn = over_limit || context_percent.is_some_and(|p| p >= 85);
+        let pct_label = match context_percent {
+            Some(_) if over_limit => "100%+".to_owned(),
+            Some(p) => format!("{}%", p.min(100)),
+            None => "—".to_owned(),
+        };
         let mut ctx_line = Line::of(
             tr!("Контекст", "Context"),
             if ctx_hov { hover_brand } else { dim },
         );
         let pad_to = inner_w.saturating_sub(pct_label.width());
         ctx_line.pad_to(pad_to, if ctx_hov { hover_bg } else { surf });
-        ctx_line.push(pct_label, if ctx_hov { hover_brand } else { focus });
+        ctx_line.push(
+            pct_label,
+            if ctx_hov {
+                hover_brand
+            } else if pct_warn {
+                warn.bold()
+            } else {
+                focus
+            },
+        );
         put_line(
             out,
             usize::from(inner_x),
@@ -309,16 +549,25 @@ pub(in crate::native) fn draw_rail(
             inner_w,
         )?;
         let bar_w = inner_w.min(22);
-        let fill = context_percent
-            .map(|p| ((p.min(100) as usize) * bar_w + 50) / 100)
-            .unwrap_or(0)
-            .min(bar_w);
+        let (full, half) = context_bar_steps(
+            if over_limit {
+                Some(100)
+            } else {
+                context_percent
+            },
+            bar_w,
+        );
+        let fill_style = if pct_warn { warn } else { focus };
         let mut bar = Line::new();
-        if fill > 0 {
-            bar.push("━".repeat(fill), focus);
+        if full > 0 {
+            bar.push("━".repeat(full), fill_style);
         }
-        if bar_w > fill {
-            bar.push("─".repeat(bar_w - fill), track);
+        if half {
+            bar.push("╸", fill_style);
+        }
+        let empty = bar_w.saturating_sub(full + usize::from(half));
+        if empty > 0 {
+            bar.push("─".repeat(empty), track);
         }
         put_line(
             out,
@@ -351,5 +600,50 @@ mod tests {
             [false, true, false, true]
         );
         assert!(!visible(false, 120));
+    }
+
+    #[test]
+    fn context_bar_fills_visibly_from_one_percent_to_full() {
+        assert_eq!(context_bar_steps(None, 22), (0, false));
+        assert_eq!(context_bar_steps(Some(0), 22), (0, false));
+        // Even 1–2% must visibly fill at least half a cell (never appear dead/empty).
+        assert_eq!(context_bar_steps(Some(1), 22), (0, true));
+        assert_eq!(context_bar_steps(Some(2), 22), (0, true));
+        assert_eq!(context_bar_steps(Some(3), 22), (1, false));
+        assert_eq!(context_bar_steps(Some(50), 22), (11, false));
+        assert_eq!(context_bar_steps(Some(100), 22), (22, false));
+    }
+
+    #[test]
+    fn explorer_lists_folders_before_files_and_expands_subfolders() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir_all(dir.path().join("src/nested"))?;
+        fs::write(dir.path().join("src/main.rs"), "fn main() {}")?;
+        fs::write(dir.path().join("src/nested/mod.rs"), "")?;
+        fs::write(dir.path().join("README.md"), "# hi")?;
+        fs::write(dir.path().join(".env"), "SECRET=1")?;
+
+        let mut expanded = BTreeSet::new();
+        let top = scan_explorer(dir.path(), &expanded);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].rel_path, "src");
+        assert!(top[0].is_dir && !top[0].expanded);
+        assert_eq!(top[1].rel_path, "README.md");
+        assert!(!top[1].is_dir);
+
+        expanded.insert("src".into());
+        let open = scan_explorer(dir.path(), &expanded);
+        assert_eq!(
+            open.iter()
+                .map(|e| (e.rel_path.as_str(), e.depth, e.is_dir))
+                .collect::<Vec<_>>(),
+            vec![
+                ("src", 0, true),
+                ("src/nested", 1, true),
+                ("src/main.rs", 1, false),
+                ("README.md", 0, false),
+            ]
+        );
+        Ok(())
     }
 }

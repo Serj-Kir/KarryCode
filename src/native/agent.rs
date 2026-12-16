@@ -239,11 +239,15 @@ impl<'a> Agent<'a> {
             mcp::Hub::load(directory)
         };
         if recovery {
+            screen.set_temporary(true);
             screen.localized_notice(
                 "Безопасный запуск. Временный чат без инструментов. /help — команды, /exit — выход.",
                 "Recovery mode. Temporary chat without tools. /help for commands, /exit to quit.",
             );
-        } else if state.connections.is_empty() {
+        } else {
+            screen.set_temporary(temporary);
+        }
+        if !recovery && state.connections.is_empty() {
             screen.localized_notice(
                 "Сначала добавь подключение в /provider, затем модель в /model.",
                 "Add a connection in /provider, then add a model in /model.",
@@ -736,20 +740,32 @@ impl<'a> Agent<'a> {
             .iter()
             .map(|&id| {
                 if id == self.session_id {
+                    let title = if self.temporary && self.history.is_empty() {
+                        tr!("Временный чат", "Temporary").to_owned()
+                    } else {
+                        tabs::session_title(&self.history)
+                    };
                     tabs::TabBarItem {
-                        title: tabs::session_title(&self.history),
+                        title,
                         active: true,
                         busy: self.tabs.is_busy(id),
                         asking: false,
                         conflict: false,
+                        temporary: self.temporary,
                     }
                 } else if let Some(st) = self.tab_states.get(&id) {
+                    let title = if st.temporary && st.history.is_empty() {
+                        tr!("Временный чат", "Temporary").to_owned()
+                    } else {
+                        tabs::session_title(&st.history)
+                    };
                     tabs::TabBarItem {
-                        title: tabs::session_title(&st.history),
+                        title,
                         active: false,
                         busy: self.tabs.is_busy(id),
                         asking: st.ui.pending_questions.is_some(),
                         conflict: false,
+                        temporary: st.temporary,
                     }
                 } else {
                     tabs::TabBarItem {
@@ -758,6 +774,7 @@ impl<'a> Agent<'a> {
                         busy: self.tabs.is_busy(id),
                         asking: false,
                         conflict: false,
+                        temporary: false,
                     }
                 }
             })
@@ -830,6 +847,7 @@ impl<'a> Agent<'a> {
         self.browser_enabled = next.browser_enabled;
         self.screen.load_tab_ui(next.ui);
         self.screen.set_planning(self.planning);
+        self.screen.set_temporary(self.temporary);
         if let Some(idx) = self.find_session_index(self.session_id) {
             self.index = idx;
         }

@@ -521,6 +521,8 @@ pub struct Screen {
     pending_questions: Option<(super::questions::Questions, bool)>,
     overview_wanted: bool,
     overview: overview::OverviewData,
+    explorer_root: std::path::PathBuf,
+    explorer_expanded: std::collections::BTreeSet<String>,
     change_log: super::changes::ChangeLog,
     draft_layout: Option<(u16, u16, super::draft::InlineLayout)>,
     caret_pos: (u16, u16),
@@ -531,6 +533,7 @@ pub struct Screen {
     permission_mode: super::permissions::Mode,
     dialog_mode: DialogMode,
     recovery: bool,
+    temporary: bool,
     approval_card: bool,
     tab_bar: Vec<super::tabs::TabBarItem>,
     tab_bar_has_closed: bool,
@@ -567,6 +570,7 @@ pub(in crate::native) struct TabUiState {
     notice: Notice,
     session_key: u128,
     input_estimate: Option<u32>,
+    temporary: bool,
 }
 
 impl TabUiState {
@@ -595,6 +599,7 @@ impl TabUiState {
             notice: Notice::default(),
             session_key,
             input_estimate: None,
+            temporary: false,
         }
     }
 }
@@ -704,6 +709,8 @@ impl Screen {
             pending_questions: None,
             overview_wanted: true,
             overview: overview::OverviewData::default(),
+            explorer_root: std::path::PathBuf::new(),
+            explorer_expanded: std::collections::BTreeSet::new(),
             change_log: crate::native::changes::ChangeLog::default(),
             draft_layout: None,
             caret_pos: (0, 0),
@@ -714,6 +721,7 @@ impl Screen {
             permission_mode: Default::default(),
             dialog_mode: DialogMode::Agent,
             recovery: false,
+            temporary: false,
             approval_card: false,
             tab_bar: Vec::new(),
             tab_bar_has_closed: false,
@@ -787,6 +795,10 @@ impl Screen {
         self.tab_bar_has_closed = has_closed;
     }
 
+    pub(in crate::native) fn set_temporary(&mut self, temporary: bool) {
+        self.temporary = temporary;
+    }
+
     pub(in crate::native) fn set_session_key(&mut self, key: u128) {
         self.session_key = key;
     }
@@ -816,6 +828,7 @@ impl Screen {
             notice: std::mem::take(&mut self.notice),
             session_key: self.session_key,
             input_estimate: self.input_estimate.take(),
+            temporary: self.temporary,
         }
     }
 
@@ -846,6 +859,7 @@ impl Screen {
         self.notice = ui.notice;
         self.session_key = ui.session_key;
         self.input_estimate = ui.input_estimate;
+        self.temporary = ui.temporary || self.recovery;
         self.turn = None;
         self.probe_status = None;
         self.history_actions.clear();
@@ -1255,16 +1269,37 @@ impl Screen {
         self.change_log.clear();
     }
 
+    fn ensure_explorer_loaded(&mut self, directory: &Path) {
+        if self.explorer_root != directory {
+            self.explorer_root = directory.to_path_buf();
+            self.explorer_expanded.clear();
+            self.overview.files_scroll = 0;
+            self.overview.files = overview::scan_explorer(directory, &self.explorer_expanded);
+        }
+    }
+
     pub(super) fn sync_overview(&mut self, plan: &super::work_plan::WorkPlan, directory: &Path) {
         let project = directory
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| crate::folders::display(directory));
+        if self.explorer_root != directory {
+            self.explorer_root = directory.to_path_buf();
+            self.explorer_expanded.clear();
+            self.overview.files_scroll = 0;
+        }
+        let files = overview::scan_explorer(directory, &self.explorer_expanded);
+        let files_scroll = self
+            .overview
+            .files_scroll
+            .min(files.len().saturating_sub(1));
         self.overview = overview::OverviewData {
             project,
             goal: plan.goal().to_owned(),
             steps: plan.step_summaries(),
             changes: self.change_log.entries(),
+            files,
+            files_scroll,
         };
     }
 
@@ -2429,6 +2464,20 @@ impl Screen {
                     Some(input::UiAction::ScrollTabs(delta)) => {
                         self.scroll_tab_bar(if delta < 0 { -1 } else { 1 });
                     }
+                    Some(input::UiAction::ScrollRail(delta)) => {
+                        let step = usize::from(delta.unsigned_abs()).max(2);
+                        let max_scroll = self.overview.files.len().saturating_sub(1);
+                        if delta < 0 {
+                            self.overview.files_scroll =
+                                self.overview.files_scroll.saturating_sub(step);
+                        } else {
+                            self.overview.files_scroll = self
+                                .overview
+                                .files_scroll
+                                .saturating_add(step)
+                                .min(max_scroll);
+                        }
+                    }
                     Some(input::UiAction::ScrollHistory(delta)) => {
                         let step = usize::from(delta.unsigned_abs()).max(3);
                         self.scroll_anchor = None;
@@ -2547,6 +2596,10 @@ impl Screen {
                 (trf!("Вставка · {} строк", "Paste · {} lines", count), body)
             }
             Part::File(path) => (tr!("Файл", "File").to_owned(), path),
+            Part::Directory(path) => (
+                tr!("Папка", "Folder").to_owned(),
+                format!("{}/", path.trim_end_matches('/')),
+            ),
             Part::Reference { path, size } => (
                 tr!("Ссылка на файл", "File reference").to_owned(),
                 format!("{path}\n{}", super::draft::human_bytes(size)),
@@ -2692,6 +2745,26 @@ impl Screen {
                 Ok(None)
             }
             input::HitTarget::OverviewFolder => Ok(Some("/cd".into())),
+            input::HitTarget::OverviewToggleDir(rel) => {
+                if !self.explorer_expanded.remove(&rel) {
+                    self.explorer_expanded.insert(rel);
+                }
+                self.overview.files = overview::scan_explorer(directory, &self.explorer_expanded);
+                self.overview.files_scroll = self
+                    .overview
+                    .files_scroll
+                    .min(self.overview.files.len().saturating_sub(1));
+                self.hits.invalidate();
+                Ok(None)
+            }
+            input::HitTarget::OverviewAttachDir(rel) => {
+                self.attach_explorer_entry(directory, &rel);
+                Ok(None)
+            }
+            input::HitTarget::OverviewAttachFile(rel) => {
+                self.attach_explorer_entry(directory, &rel);
+                Ok(None)
+            }
             input::HitTarget::OverviewContext | input::HitTarget::ContextHint => {
                 self.status_panel(model, directory)?;
                 Ok(None)
@@ -2760,6 +2833,59 @@ impl Screen {
     #[allow(dead_code)]
     pub(super) fn tool_started(&mut self, key: super::events::OpKey) {
         self.details.started(key);
+    }
+
+    fn attach_explorer_entry(&mut self, directory: &Path, rel: &str) {
+        let clean = rel.trim_end_matches('/').to_owned();
+        if clean.is_empty() {
+            return;
+        }
+        match super::files::inspect(directory, &clean) {
+            Ok(super::files::Kind::Directory) => {
+                self.draft.insert_part(Part::Directory(clean));
+                self.focus = input::Focus::Editor;
+                self.selection = None;
+                self.menu_closed = true;
+                self.armed = false;
+            }
+            Ok(super::files::Kind::Text) => {
+                self.draft.insert_part(Part::File(clean));
+                self.focus = input::Focus::Editor;
+                self.selection = None;
+                self.menu_closed = true;
+                self.armed = false;
+            }
+            Ok(super::files::Kind::Large(size)) => {
+                let part = if self.dialog_mode() == DialogMode::Agent {
+                    Part::Reference { path: clean, size }
+                } else {
+                    Part::File(clean)
+                };
+                self.draft.insert_part(part);
+                self.focus = input::Focus::Editor;
+                self.selection = None;
+                self.menu_closed = true;
+                self.armed = false;
+            }
+            Ok(super::files::Kind::Image) => {
+                let label = Path::new(&clean)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| clean.clone());
+                self.draft.insert_part(Part::Image(super::draft::ImagePart {
+                    label,
+                    path: Some(clean),
+                    decoded: None,
+                }));
+                self.focus = input::Focus::Editor;
+                self.selection = None;
+                self.menu_closed = true;
+                self.armed = false;
+            }
+            Err(error) => {
+                self.notice(&error.to_string());
+            }
+        }
     }
 
     fn attach_menu(&mut self, directory: &Path) -> Result<()> {
@@ -4244,11 +4370,16 @@ impl Screen {
             let fallback_items;
             let items: &[super::tabs::TabBarItem] = if self.tab_bar.is_empty() {
                 fallback_items = [super::tabs::TabBarItem {
-                    title: super::tabs::session_title(history),
+                    title: if self.temporary && history.is_empty() {
+                        tr!("Временный чат", "Temporary").to_owned()
+                    } else {
+                        super::tabs::session_title(history)
+                    },
                     active: true,
                     busy: streaming,
                     asking: self.pending_questions.is_some(),
                     conflict: false,
+                    temporary: self.temporary,
                 }];
                 &fallback_items
             } else {
@@ -4304,18 +4435,27 @@ impl Screen {
                     "? "
                 } else if item.busy {
                     "◉ "
+                } else if item.temporary {
+                    "◌ "
                 } else {
                     ""
                 };
                 let body_w = slot_w.saturating_sub(3).max(4);
                 let raw_title = if j == active_idx && item.title.is_empty() {
-                    super::tabs::session_title(history)
+                    if item.temporary && history.is_empty() {
+                        tr!("Временный чат", "Temporary").to_owned()
+                    } else {
+                        super::tabs::session_title(history)
+                    }
                 } else {
                     item.title.clone()
                 };
                 let shown = clip(&format!("{mark}{raw_title}"), body_w.saturating_sub(2));
                 let text_style = if item.conflict {
                     Style::fg(render::WARN).with_bg(bg).bold()
+                } else if item.temporary && mark == "◌ " {
+                    let s = Style::fg(render::WARN).with_bg(bg);
+                    if item.active || tab_hov { s.bold() } else { s }
                 } else if !mark.is_empty() {
                     let s = Style::brand().with_bg(bg);
                     if item.active || tab_hov { s.bold() } else { s }
@@ -4472,12 +4612,37 @@ impl Screen {
             }
         }
 
-        // Single-line notice or >300ms isolation probe status sits inside bottom row of history
-        // without shifting the composer frame.
-        let notice = self
-            .probe_status
-            .clone()
-            .unwrap_or_else(|| self.notice.text().to_owned());
+        // Single-line notice, pinned non-dismissible temporary-chat banner, or probe status
+        // sits inside the bottom row of history without shifting the composer frame.
+        let (notice, notice_dismissible, notice_warn) = if let Some(probe) = &self.probe_status {
+            (probe.clone(), false, true)
+        } else if self.temporary {
+            let transient = self.notice.text();
+            if transient.is_empty() {
+                (
+                    tr!(
+                        "◌ Временный чат · История не сохраняется",
+                        "◌ Temporary chat · History will not be saved"
+                    )
+                    .to_owned(),
+                    false,
+                    true,
+                )
+            } else {
+                (
+                    trf!(
+                        "◌ Временный чат · {transient}",
+                        "◌ Temporary chat · {transient}"
+                    ),
+                    true,
+                    true,
+                )
+            }
+        } else {
+            let text = self.notice.text().to_owned();
+            let dismissible = !text.is_empty();
+            (text, dismissible, false)
+        };
         let notice_y = if !notice.is_empty() && hist_h >= 2 {
             hist_h -= 1;
             Some(hist_y + hist_h)
@@ -4653,10 +4818,10 @@ impl Screen {
         }
 
         if let Some(y) = notice_y {
-            let notice_hov = self.probe_status.is_none() && self.is_hovered(1028);
+            let notice_hov = notice_dismissible && self.is_hovered(1028);
             let mut line = Line::of(
                 notice,
-                if self.probe_status.is_some() {
+                if notice_warn && !notice_hov {
                     Style::fg(render::WARN)
                 } else if notice_hov {
                     Style::fg(render::FG).with_bg(render::CHIP_BG)
@@ -4670,7 +4835,7 @@ impl Screen {
             }
             let nw = line.width();
             put_line(&mut self.frame_out, hist_x, y, &line, hist_w)?;
-            if self.probe_status.is_none() && nw > 0 {
+            if notice_dismissible && nw > 0 {
                 self.hits.push(
                     layout::Rect::new(hist_x as u16, y as u16, nw as u16, 1),
                     1028,
@@ -4687,13 +4852,15 @@ impl Screen {
         }
 
         // Right overview rail on wide screens (>= 100 cols)
+        let (live_ctx_pct, live_ctx_over) = self.live_context_usage(directory);
         if let Some(rail) = frame.rail {
-            let pct = self.input_percentage();
+            self.ensure_explorer_loaded(directory);
             overview::draw_rail(
                 &mut self.frame_out,
                 rail,
                 &self.overview,
-                pct,
+                live_ctx_pct,
+                live_ctx_over,
                 self.hovered_id,
                 &mut self.hits,
             )?;
@@ -5013,10 +5180,7 @@ impl Screen {
                 // Only show ctx % in the bottom hints bar when the Overview rail is hidden
                 // (avoids duplicating Context % right under the rail, matching overview.png).
                 if frame.rail.is_none() {
-                    let over_limit = self
-                        .input_estimate
-                        .is_some_and(|used| used > self.input_limit);
-                    let indicator = render::context_indicator(self.input_percentage(), over_limit);
+                    let indicator = render::context_indicator(live_ctx_pct, live_ctx_over);
                     let ind_w = indicator.width();
                     if hints.width() + ind_w < hint_w {
                         let ind_start = hint_w.saturating_sub(ind_w);
@@ -5195,6 +5359,16 @@ impl Screen {
     fn input_percentage(&self) -> Option<u64> {
         self.input_estimate
             .map(|used| u64::from(used) * 100 / u64::from(self.input_limit.max(1)))
+    }
+
+    fn live_context_usage(&self, directory: &Path) -> (Option<u64>, bool) {
+        let Some(base) = self.input_estimate else {
+            return (None, false);
+        };
+        let extra = self.draft.estimated_extra_tokens(directory);
+        let used = base.saturating_add(extra);
+        let pct = u64::from(used) * 100 / u64::from(self.input_limit.max(1));
+        (Some(pct), used > self.input_limit)
     }
 
     #[cfg(test)]
@@ -8640,6 +8814,8 @@ mod tests {
             pending_questions: None,
             overview_wanted: true,
             overview: overview::OverviewData::default(),
+            explorer_root: std::path::PathBuf::new(),
+            explorer_expanded: std::collections::BTreeSet::new(),
             change_log: crate::native::changes::ChangeLog::default(),
             draft_layout: None,
             caret_pos: (0, 0),
@@ -8650,6 +8826,7 @@ mod tests {
             permission_mode: crate::native::permissions::Mode::Ask,
             dialog_mode: crate::native::permissions::DialogMode::Agent,
             recovery: false,
+            temporary: false,
             approval_card: false,
             tab_bar: Vec::new(),
             tab_bar_has_closed: false,

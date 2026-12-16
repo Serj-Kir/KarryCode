@@ -80,6 +80,7 @@ pub(in crate::native) struct TabBarItem {
     pub busy: bool,
     pub asking: bool,
     pub conflict: bool,
+    pub temporary: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

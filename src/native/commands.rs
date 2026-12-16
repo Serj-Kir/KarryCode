@@ -734,10 +734,8 @@ impl Agent<'_> {
                 let st = tabs::TabState::fresh(id, self.directory.clone(), true);
                 self.tab_states.insert(id, st);
                 self.activate_tab_state(id)?;
-                self.screen.notice(tr!(
-                    "Временный чат. История не сохраняется.",
-                    "Temporary chat. History will not be saved."
-                ));
+                self.sync_tab_bar();
+                self.screen.notice("");
                 return Ok(Flow::Next);
             }
             ("/clear", _) => {

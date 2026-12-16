@@ -377,10 +377,10 @@ pub(super) fn choose(
     packs: &[(String, Appearance)],
     applied: Option<&str>,
 ) -> Result<Option<Option<String>>> {
-    let mut options = vec![
-        tr!("Встроенные темы", "Built-in themes").into(),
-        tr!("Словарь интерфейса", "Interface strings").into(),
-    ];
+    if packs.is_empty() {
+        return Ok(Some(None));
+    }
+    let mut options = vec![tr!("Встроенные темы", "Built-in themes").into()];
     options.extend(packs.iter().map(|(id, pack)| {
         format!(
             "{} {}",
@@ -392,25 +392,11 @@ pub(super) fn choose(
             pack.name()
         )
     }));
-    match screen.choose(
-        tr!("Оформление и язык", "Appearance and language"),
-        &options,
-    )? {
+    match screen.choose(tr!("Тема и оформление", "Theme & appearance"), &options)? {
         None => Ok(None),
         Some(0) => Ok(Some(None)),
-        Some(1) => {
-            let text = crate::language::MESSAGES
-                .iter()
-                .map(|(source, _)| {
-                    format!("\"{}\" = {:?}", crate::language::message_id(source), source)
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            screen.report(tr!("ID строк интерфейса", "Interface string IDs"), &text)?;
-            Ok(None)
-        }
         Some(index) => {
-            let (id, pack) = &packs[index - 2];
+            let (id, pack) = &packs[index - 1];
             if screen.preview_appearance(pack, &pack.description())? {
                 Ok(Some(Some(id.clone())))
             } else {

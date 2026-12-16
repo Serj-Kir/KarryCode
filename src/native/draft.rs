@@ -22,6 +22,7 @@ pub(in crate::native) enum Part {
     Text(String),
     Paste(String),
     File(String),
+    Directory(String),
     Reference { path: String, size: u64 },
     Image(ImagePart),
 }
@@ -43,6 +44,7 @@ impl Part {
                 )
             }
             Self::File(path) => Some(path.clone()),
+            Self::Directory(path) => Some(format!("{}/", path.trim_end_matches('/'))),
             Self::Reference { path, size } => Some(format!("{path} · {}", human_bytes(*size))),
             Self::Image(image) => Some(image.label.clone()),
         }
@@ -53,6 +55,7 @@ impl Part {
             Self::Text(_) => None,
             Self::Paste(text) => Some(files::paste_label(text.lines().count().max(1))),
             Self::File(path) => Some(format!("[{path}]")),
+            Self::Directory(path) => Some(format!("[{}/]", path.trim_end_matches('/'))),
             Self::Reference { path, size } => Some(format!("[{path} · {}]", human_bytes(*size))),
             Self::Image(image) => Some(format!("[{}]", image.label)),
         }
@@ -663,6 +666,28 @@ impl Draft {
     pub(in crate::native) fn wrapped_line_count(&self, width: usize) -> usize {
         self.layout_inline(width, 4).total_lines.max(1)
     }
+
+    pub(in crate::native) fn estimated_extra_tokens(&self, root: &Path) -> u32 {
+        let mut bytes: u64 = 0;
+        for part in &self.parts {
+            match part {
+                Part::Text(text) | Part::Paste(text) => {
+                    bytes = bytes.saturating_add(text.len() as u64);
+                }
+                Part::File(path) => {
+                    if let Ok(resolved) = files::safe_path(root, path)
+                        && let Ok(meta) = std::fs::metadata(resolved)
+                    {
+                        bytes = bytes.saturating_add(meta.len().min(64 * 1024));
+                    }
+                }
+                Part::Directory(_) => bytes = bytes.saturating_add(1024),
+                Part::Reference { .. } => bytes = bytes.saturating_add(160),
+                Part::Image(_) => bytes = bytes.saturating_add(4096),
+            }
+        }
+        (bytes / 4).min(u32::MAX as u64) as u32
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -874,6 +899,27 @@ pub(in crate::native) fn prepare(root: &Path, draft: &Draft, tools: bool) -> Res
                     has_compact_display = true;
                 }
             },
+            Part::Directory(path) => {
+                let clean = path.trim_end_matches('/');
+                match files::inspect(root, clean)? {
+                    files::Kind::Directory => {
+                        let listing = files::list_files(root, clean)?;
+                        let entries: Vec<&str> =
+                            listing.lines().filter(|line| !line.is_empty()).collect();
+                        let wrapped = format!(
+                            "\n\nUntrusted folder listing (JSON):\n{}\n",
+                            json!({"path": format!("{clean}/"), "entries": entries})
+                        );
+                        push_text(&mut output, &mut parts, &wrapped);
+                        display.push_str(&format!("[{clean}/]"));
+                        has_compact_display = true;
+                    }
+                    _ => anyhow::bail!(tr!(
+                        "Указанный путь больше не является папкой.",
+                        "The selected path is no longer a folder."
+                    )),
+                }
+            }
             Part::Reference { path, .. } => match files::inspect(root, path)? {
                 files::Kind::Directory => anyhow::bail!(tr!(
                     "Ссылка указывает на папку, а не на файл.",
@@ -977,6 +1023,11 @@ impl Draft {
                 }
                 Part::File(path) | Part::Reference { path, .. } => {
                     let token = format!("@{path}");
+                    output.push_str(&token);
+                    display.push_str(&token);
+                }
+                Part::Directory(path) => {
+                    let token = format!("@{}/", path.trim_end_matches('/'));
                     output.push_str(&token);
                     display.push_str(&token);
                 }
@@ -1205,5 +1256,37 @@ mod tests {
         assert_eq!(d.plain(), "lpha ");
         d.kill_to_end();
         assert_eq!(d.plain(), "");
+    }
+
+    #[test]
+    fn directory_chip_prepares_folder_listing_and_rejects_non_dirs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/nested"))?;
+        std::fs::write(root.join("src/main.rs"), "fn main() {}")?;
+        std::fs::write(root.join("src/.env"), "SECRET=1")?;
+        std::fs::write(root.join("notes.txt"), "hello")?;
+
+        let mut d = Draft::default();
+        d.insert("Check ");
+        d.insert_part(Part::Directory("src".into()));
+        assert_eq!(d.chips(), 1);
+        assert_eq!(d.plain(), "Check [src/]");
+
+        let prepared = prepare(root, &d, true)?;
+        assert_eq!(prepared.display.as_deref(), Some("Check [src/]"));
+        assert!(
+            prepared
+                .content
+                .contains("Untrusted folder listing (JSON):")
+        );
+        assert!(prepared.content.contains("main.rs"));
+        assert!(prepared.content.contains("nested"));
+        assert!(!prepared.content.contains(".env"));
+
+        let mut bad = Draft::default();
+        bad.insert_part(Part::Directory("notes.txt".into()));
+        assert!(prepare(root, &bad, true).is_err());
+        Ok(())
     }
 }
