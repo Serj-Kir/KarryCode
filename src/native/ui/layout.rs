@@ -118,8 +118,12 @@ pub(in crate::native) fn compute(
     let editor_h = (text_rows + 4).min(space_without_picker.max(1));
     let editor_y = body_h.saturating_sub(picker_h.saturating_add(editor_h));
 
-    let editor_x = u16::from(left_w >= 4);
-    let editor_w = left_w.saturating_sub(editor_x);
+    let editor_x: u16 = if left_w >= 44 {
+        2
+    } else {
+        u16::from(left_w >= 4)
+    };
+    let editor_w = left_w.saturating_sub(editor_x + u16::from(left_w >= 44));
     let editor = Rect::new(editor_x, editor_y, editor_w, editor_h);
 
     let inner_x = editor.x.saturating_add(1);
@@ -174,12 +178,7 @@ pub(in crate::native) fn compute_panel_box(
     let max_panel_h = avail_h.saturating_sub(min_history).max(5);
     let panel_h = wanted_h.clamp(5, max_panel_h).min(avail_h.max(1));
     let panel_y = body_h.saturating_sub(panel_h);
-    let left_w = base.tabs.w;
-    let panel_x: u16 = if left_w >= 8 { 2 } else { base.editor.x };
-    let panel_w = left_w
-        .saturating_sub(if left_w >= 8 { 3 } else { base.editor.x })
-        .max(12.min(left_w));
-    let editor = Rect::new(panel_x, panel_y, panel_w, panel_h);
+    let editor = Rect::new(base.editor.x, panel_y, base.editor.w, panel_h);
     let inner = Rect::new(
         editor.x.saturating_add(1),
         editor.y.saturating_add(1),
@@ -239,11 +238,11 @@ mod tests {
     #[test]
     fn tui12_08_frame() {
         let l = compute(120, 30, true, 1, 0);
-        assert_eq!(l.editor.xywh(), (1, 22, 90, 7));
+        assert_eq!(l.editor.xywh(), (2, 22, 88, 7));
         assert_eq!(l.rail.unwrap().xywh(), (91, 0, 28, 30));
         assert_eq!(l.history.y, 2);
         assert_eq!(l.caret_row, 24);
-        assert_eq!(compute(120, 30, false, 1, 0).editor.xywh(), (1, 22, 118, 7));
+        assert_eq!(compute(120, 30, false, 1, 0).editor.xywh(), (2, 22, 116, 7));
         assert!(compute(99, 24, true, 1, 0).rail.is_none());
         assert!(compute(100, 24, true, 1, 0).rail.is_some());
     }

@@ -3737,7 +3737,7 @@ impl Screen {
         self.frame_out.clear();
 
         queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
-        fill_canvas(&mut self.frame_out)?;
+        fill_canvas(&mut self.frame_out, width, height)?;
         if width < 40 || height < 14 {
             put_line(
                 &mut self.frame_out,
@@ -5212,7 +5212,11 @@ impl Screen {
                         .as_ref()
                         .is_some_and(|frame| frame.size != size)
                 {
-                    fill_canvas(&mut out)?;
+                    fill_canvas(
+                        &mut out,
+                        usize::from(terminal_width),
+                        usize::from(terminal_height),
+                    )?;
                 } else {
                     out.write_all(&self.background)?;
                     queue!(out, BeginSynchronizedUpdate)?;
@@ -6148,9 +6152,9 @@ impl Screen {
                 lines.push(row);
                 row_to_mode.push(index);
                 if show_desc {
-                    let mut desc = Line::of("   ", Style::plain());
+                    let mut desc = Line::of("      ", Style::plain());
                     desc.push(
-                        clip(mode.short_description(), inner_w.saturating_sub(3)),
+                        clip(mode.short_description(), inner_w.saturating_sub(6)),
                         Style::dim(),
                     );
                     lines.push(desc);
@@ -7451,10 +7455,20 @@ fn canvas_bg() -> Option<Color> {
     (theme::detect_color_depth() != theme::ColorDepth::Ansi16).then(|| theme::palette().bg)
 }
 
-fn fill_canvas(out: &mut impl Write) -> io::Result<()> {
+fn fill_canvas(out: &mut impl Write, width: usize, height: usize) -> io::Result<()> {
     queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
     if let Some(bg) = canvas_bg() {
         queue!(out, SetBackgroundColor(bg))?;
+        let fill_w = width.saturating_sub(1);
+        if fill_w > 0 && height > 0 {
+            let spaces = " ".repeat(fill_w);
+            queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+            for row in 0..height {
+                queue!(out, MoveTo(0, row as u16))?;
+                out.write_all(spaces.as_bytes())?;
+            }
+            return Ok(());
+        }
     }
     queue!(out, MoveTo(0, 0), Clear(ClearType::All))
 }
