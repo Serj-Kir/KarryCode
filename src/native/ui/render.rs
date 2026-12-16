@@ -45,6 +45,52 @@ pub const WARN: Color = Color::Rgb {
     g: 168,
     b: 120,
 };
+/// Semantic surface & diff markers mapped through `theme::resolve`.
+pub const BG: Color = Color::Rgb {
+    r: 20,
+    g: 22,
+    b: 25,
+};
+pub const SURFACE: Color = Color::Rgb {
+    r: 29,
+    g: 32,
+    b: 37,
+};
+pub const INPUT_BG: Color = Color::Rgb {
+    r: 24,
+    g: 28,
+    b: 33,
+};
+pub const INPUT_FG: Color = Color::Rgb {
+    r: 242,
+    g: 245,
+    b: 250,
+};
+pub const SETTINGS_BG: Color = Color::Rgb {
+    r: 32,
+    g: 38,
+    b: 46,
+};
+pub const DIVIDER: Color = Color::Rgb {
+    r: 52,
+    g: 63,
+    b: 78,
+};
+pub const CHIP_BG: Color = Color::Rgb {
+    r: 44,
+    g: 54,
+    b: 67,
+};
+pub const ADD: Color = Color::Rgb {
+    r: 142,
+    g: 211,
+    b: 180,
+};
+pub const DEL: Color = Color::Rgb {
+    r: 212,
+    g: 161,
+    b: 190,
+};
 pub const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const MARK: usize = 16;
@@ -392,17 +438,39 @@ impl Flow {
     }
 }
 
-/// Echo of a submitted prompt: a green glyph and the text in the foreground.
+/// Echo of a submitted prompt: left accent bar on a subtle surface fill.
 pub fn user(text: &str, width: usize) -> Vec<Line> {
     let mut rows = Vec::new();
-    for (index, raw) in text.split('\n').enumerate() {
+    let bar_style = Style::brand().with_bg(SURFACE).bold();
+    let text_style = Style::fg(FG).with_bg(SURFACE);
+    let fill_style = Style::plain().with_bg(SURFACE);
+    for raw in text.split('\n') {
         let start = rows.len();
-        let prefix = if index == 0 {
-            Line::of("› ", Style::brand())
+        let body = Line::of(raw, text_style);
+        let indent = 2usize;
+        if body.is_blank() || indent >= width {
+            let mut line = Line::of("▎ ", bar_style);
+            line.pad_to(width, fill_style);
+            line.copy_start = indent;
+            line.copy_end = Some(indent);
+            rows.push(line.truncate(width));
         } else {
-            Line::of("  ", Style::plain())
-        };
-        block(&mut rows, prefix, Line::of(raw, Style::fg(FG)), width);
+            let mut wrapped = wrap(&body, width - indent);
+            if wrapped.is_empty() {
+                wrapped.push(Line::new());
+            }
+            for row in wrapped {
+                let mut line = Line::of("▎ ", bar_style);
+                line.continuation = row.continuation;
+                line.extend(row);
+                let copy_end = line.width().min(width);
+                line.pad_to(width, fill_style);
+                let mut line = line.truncate(width);
+                line.copy_start = indent;
+                line.copy_end = Some(copy_end);
+                rows.push(line);
+            }
+        }
         if let Some(first) = rows.get_mut(start) {
             first.original = Some(
                 raw.chars()
@@ -414,11 +482,10 @@ pub fn user(text: &str, width: usize) -> Vec<Line> {
     rows
 }
 
-/// Assistant reply: a green bullet for the first paragraph, shaded code blocks.
+/// Assistant reply: starts flush with the feed margin (no avatar indent or speaker prefix).
 pub fn assistant(text: &str, width: usize) -> Vec<Line> {
     let mut rows = Vec::new();
     let mut code = false;
-    let mut bullet = true;
     for raw in text.split('\n') {
         let first_row = rows.len();
         let source = raw;
@@ -472,29 +539,17 @@ pub fn assistant(text: &str, width: usize) -> Vec<Line> {
             }
             continue;
         }
-        let first = bullet;
-        bullet = false;
         if let Some(item) = list_item(trimmed) {
-            block(
-                &mut rows,
-                Line::of("  • ", Style::dim()),
-                inline(item),
-                width,
-            );
+            block(&mut rows, Line::of("• ", Style::dim()), inline(item), width);
         } else if let Some(heading) = heading(trimmed) {
             block(
                 &mut rows,
-                Line::of("  ", Style::plain()),
+                Line::new(),
                 inline(heading).map_style(|style| style.bold().with_fg(FG)),
                 width,
             );
         } else {
-            let prefix = if first {
-                Line::of("● ", Style::brand())
-            } else {
-                Line::of("  ", Style::plain())
-            };
-            block(&mut rows, prefix, inline(trimmed), width);
+            block(&mut rows, Line::new(), inline(trimmed), width);
         }
         if let Some(first) = rows.get_mut(first_row) {
             first.original = Some(
@@ -986,13 +1041,15 @@ mod tests {
     }
 
     #[test]
-    fn bullet_marks_only_the_first_paragraph() {
+    fn assistant_starts_flush_without_avatar_indent() {
         let rows = assistant("first\n\nsecond", 30);
-        let bullets: Vec<_> = rows
-            .iter()
-            .filter(|row| row.plain_text().starts_with("● "))
-            .collect();
-        assert_eq!(bullets.len(), 1);
+        assert_eq!(rows[0].plain_text(), "first");
+        assert_eq!(rows[2].plain_text(), "second");
+        assert!(rows.iter().all(|row| !row.plain_text().starts_with("● ")));
+        assert!(rows.iter().all(|row| !row.plain_text().starts_with("K.")));
+        let user_rows = user("hello", 20);
+        assert!(user_rows[0].plain_text().starts_with("▎ hello"));
+        assert_eq!(user_rows[0].width(), 20);
     }
 
     #[test]

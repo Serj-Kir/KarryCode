@@ -48,7 +48,6 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const MENU_LIMIT: usize = 6;
 const CTX_TOKENS: u32 = 128_000;
 const INPUT_LIMIT: usize = 64 * 1024;
 #[cfg(windows)]
@@ -447,6 +446,7 @@ impl Notice {
         }
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.text().is_empty()
     }
@@ -498,6 +498,13 @@ pub struct Screen {
     layout: layout::Layout,
     hits: input::HitMap,
     focus: input::Focus,
+    overview_wanted: bool,
+    draft_layout: Option<(u16, u16, super::draft::InlineLayout)>,
+    caret_pos: (u16, u16),
+    frame_out: Vec<u8>,
+    last_model: String,
+    last_streaming: bool,
+    header_rect: Option<layout::Rect>,
     permission_mode: super::permissions::Mode,
     dialog_mode: DialogMode,
     recovery: bool,
@@ -570,11 +577,11 @@ impl Screen {
             armed: false,
             diagnose: false,
             planning: false,
-            header_hidden: false,
+            header_hidden: true,
             escape: EscapeGate::default(),
             #[cfg(unix)]
             enhanced_keys: false,
-            theme: theme::Theme::Sage,
+            theme: theme::Theme::Neutral,
             appearance: None,
             custom_locale: false,
             tick: 0,
@@ -595,6 +602,13 @@ impl Screen {
             layout: layout::Layout::default(),
             hits: input::HitMap::default(),
             focus: input::Focus::Editor,
+            overview_wanted: false,
+            draft_layout: None,
+            caret_pos: (0, 0),
+            frame_out: Vec::new(),
+            last_model: String::new(),
+            last_streaming: false,
+            header_rect: None,
             permission_mode: Default::default(),
             dialog_mode: DialogMode::Agent,
             recovery: false,
@@ -1016,7 +1030,17 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => {
-                    let _ = self.chat_mouse(mouse, count);
+                    if let Some(target) = self.chat_mouse(mouse, count) {
+                        if let Some(command) = self.handle_hit(target, directory, model)? {
+                            return Ok(Some(command));
+                        }
+                    } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                        && self
+                            .header_rect
+                            .is_some_and(|r| r.contains(mouse.column, mouse.row))
+                    {
+                        self.header_hidden = true;
+                    }
                 }
                 Event::Resize(_, _) => {
                     self.hits.invalidate();
@@ -1201,7 +1225,12 @@ impl Screen {
                     }
                 }
                 Event::Mouse(mouse) => {
-                    let _ = self.chat_mouse(mouse, items.len());
+                    if let Some(target) = self.chat_mouse(mouse, items.len())
+                        && let Some(command) = self.handle_hit(target, directory, model)?
+                        && !command.is_empty()
+                    {
+                        return Ok(StreamControl::Command(command));
+                    }
                 }
                 Event::Resize(_, _) => {
                     self.hits.invalidate();
@@ -1427,6 +1456,10 @@ impl Screen {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.hits.mouse_down(mouse.column, mouse.row) {
                     self.selection = None;
+                } else if self.layout.text.contains(mouse.column, mouse.row) {
+                    self.selection = None;
+                    self.focus = input::Focus::Editor;
+                    self.place_caret_at(mouse.column, mouse.row);
                 } else {
                     self.selection = self.viewport.as_ref().and_then(|view| view.begin(mouse));
                 }
@@ -1490,6 +1523,451 @@ impl Screen {
         true
     }
 
+    fn place_caret_at(&mut self, col: u16, row: u16) {
+        let Some((content_x, first_row, layout)) = &self.draft_layout else {
+            return;
+        };
+        if layout.lines.is_empty() {
+            return;
+        }
+        let vis_row = if row < *first_row {
+            0
+        } else {
+            usize::from(row - *first_row).min(layout.lines.len().saturating_sub(1))
+        };
+        let target_col = usize::from(col.saturating_sub(*content_x));
+        if let Some(stop) = layout.stop_at(vis_row, target_col) {
+            self.draft.set_caret(stop);
+        }
+    }
+
+    fn inspect_chip(&mut self, part_index: usize) -> Result<()> {
+        let Some(part) = self.draft.part(part_index).cloned() else {
+            return Ok(());
+        };
+        let (title, text) = match part {
+            Part::Paste(body) => {
+                let count = body.lines().count().max(1);
+                (trf!("Вставка · {} строк", "Paste · {} lines", count), body)
+            }
+            Part::File(path) => (tr!("Файл", "File").to_owned(), path),
+            Part::Reference { path, size } => (
+                tr!("Ссылка на файл", "File reference").to_owned(),
+                format!("{path}\n{}", super::draft::human_bytes(size)),
+            ),
+            Part::Image(image) => (
+                tr!("Изображение", "Image").to_owned(),
+                image.path.unwrap_or(image.label),
+            ),
+            Part::Text(_) => return Ok(()),
+        };
+        let width = usize::from(terminal::size()?.0)
+            .saturating_sub(8)
+            .clamp(36, 96)
+            .saturating_sub(4);
+        let mut lines = Vec::new();
+        for raw in text.lines() {
+            if raw.is_empty() {
+                lines.push(Line::new());
+            } else {
+                lines.extend(render::wrap(&Line::of(raw, Style::fg(render::FG)), width));
+            }
+        }
+        if lines.is_empty() {
+            lines.push(Line::new());
+        }
+        self.overlay(&title, lines)
+    }
+
+    fn handle_hit(
+        &mut self,
+        target: input::HitTarget,
+        directory: &Path,
+        model: &str,
+    ) -> Result<Option<String>> {
+        match target {
+            input::HitTarget::ComposerAdd => {
+                let prefix = self.draft.completion_prefix();
+                if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) {
+                    self.draft.insert(" @");
+                } else {
+                    self.draft.insert("@");
+                }
+                self.menu_closed = false;
+                self.selected = 0;
+                Ok(None)
+            }
+            input::HitTarget::ComposerSubmit => {
+                if self.draft.is_empty()
+                    || (self.draft.chips() == 0 && self.draft.plain().trim().is_empty())
+                {
+                    return Ok(None);
+                }
+                if let Some(command) = self.draft.slash_command()
+                    && super::catalog::parse(&command).is_some_and(|(key, _)| key == "/status")
+                {
+                    let _ = self.submit_draft();
+                    self.status_panel(model, directory)?;
+                    return Ok(None);
+                }
+                Ok(Some(self.submit_draft()))
+            }
+            input::HitTarget::ChipInspect(part_index) => {
+                self.inspect_chip(part_index)?;
+                Ok(None)
+            }
+            input::HitTarget::ChipRemove(part_index) => {
+                if self.draft.remove_part(part_index) {
+                    self.selection = None;
+                    self.selected = 0;
+                    self.menu_closed = false;
+                    self.armed = false;
+                }
+                Ok(None)
+            }
+            input::HitTarget::ModelButton => Ok(Some("/model".into())),
+            input::HitTarget::ReasoningButton => Ok(Some("/reasoning".into())),
+            input::HitTarget::AccessButton => Ok(Some("/permissions".into())),
+            input::HitTarget::CommandsButton => {
+                if self.draft.is_empty() {
+                    self.draft.insert("/");
+                }
+                self.menu_closed = false;
+                self.selected = 0;
+                Ok(None)
+            }
+            input::HitTarget::PickerItem(index) => {
+                let items = self.menu(directory);
+                if let Some((name, _)) = items.get(index)
+                    && let Some(command) = self.complete(directory, name)
+                {
+                    if super::catalog::parse(&command).is_some_and(|(key, _)| key == "/status") {
+                        self.status_panel(model, directory)?;
+                        return Ok(None);
+                    }
+                    self.submitted_draft = None;
+                    return Ok(Some(command));
+                }
+                self.selected = 0;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(in crate::native) fn draw_draft(&mut self, layout: &layout::Layout) -> Result<()> {
+        let ed = layout.editor;
+        if ed.w < 6 || ed.h < 5 {
+            return Ok(());
+        }
+        let border_style = Style::fg(render::LINE);
+        let input_bg = Style::plain().with_bg(render::INPUT_BG);
+        let input_fg = Style::fg(render::INPUT_FG).with_bg(render::INPUT_BG);
+        let dim_input = Style::dim().with_bg(render::INPUT_BG);
+        let focus_input = Style::brand().with_bg(render::INPUT_BG);
+        let frame = self
+            .appearance
+            .as_ref()
+            .map_or(super::appearance::Border::default(), |a| a.layout().border)
+            .frame();
+        let inner_w = usize::from(ed.w).saturating_sub(2);
+        let content_x = ed.x.saturating_add(4);
+        let content_w = inner_w.saturating_sub(6).max(1);
+        let text_rows = usize::from(layout.text.h).max(1);
+
+        // Top border
+        let mut top = Line::of(frame.tl, border_style);
+        if self.planning {
+            top.push(frame.line, border_style);
+            top.push(
+                tr!(" ПЛАН ", " PLAN "),
+                Style::fg(render::BG).with_bg(render::BRAND).bold(),
+            );
+        }
+        top.push(
+            frame
+                .line
+                .repeat(usize::from(ed.w).saturating_sub(top.width() + 1)),
+            border_style,
+        );
+        top.push(frame.tr, border_style);
+        put_line(
+            &mut self.frame_out,
+            usize::from(ed.x),
+            usize::from(ed.y),
+            &top,
+            usize::from(ed.w),
+        )?;
+
+        // Text + chips rows inside INPUT_BG
+        let inline = self.draft.layout_inline(content_w, text_rows);
+        let first_text_row = if inline.total_lines <= 1 && layout.text.h >= 3 {
+            layout.caret_row
+        } else {
+            layout.text.y
+        };
+        let is_empty = self.draft.is_empty();
+        let can_submit =
+            !is_empty && (self.draft.chips() > 0 || !self.draft.plain().trim().is_empty());
+
+        for offset in 0..layout.text.h {
+            let screen_row = layout.text.y + offset;
+            let mut row = Line::of(frame.side, border_style);
+            let is_primary = screen_row == first_text_row;
+            if is_primary {
+                row.push(" ", input_bg);
+                row.push("+", focus_input);
+                row.push(" ", input_bg);
+                self.hits.push(
+                    layout::Rect::new(ed.x + 1, screen_row, 3, 1),
+                    1001,
+                    input::HitTarget::ComposerAdd,
+                );
+            } else {
+                row.push("   ", input_bg);
+            }
+
+            let line_idx = screen_row.checked_sub(first_text_row).map(usize::from);
+            if is_empty && is_primary {
+                row.push("▏", focus_input.bold());
+                row.push(" ", input_bg);
+                let placeholder = tr!("Напиши сообщение…", "Write a message…");
+                row.push(clip(placeholder, content_w.saturating_sub(2)), dim_input);
+            } else if let Some(idx) = line_idx
+                && let Some(line) = inline.lines.get(idx)
+            {
+                let mut used = 0usize;
+                for span in &line.spans {
+                    match span.kind {
+                        super::draft::InlineKind::Text { stop } => {
+                            let is_caret = stop == inline.caret_stop;
+                            if is_caret && span.text == " " {
+                                row.push("▏", focus_input.bold());
+                            } else {
+                                let style = if is_caret {
+                                    Style::fg(render::BG).with_bg(render::BRAND)
+                                } else {
+                                    input_fg
+                                };
+                                row.push(span.text.as_str(), style);
+                            }
+                        }
+                        super::draft::InlineKind::ChipBody { part, stop } => {
+                            let style = if stop == inline.caret_stop {
+                                Style::fg(render::BG).with_bg(render::BRAND)
+                            } else {
+                                Style::brand().with_bg(render::CHIP_BG)
+                            };
+                            row.push(span.text.as_str(), style);
+                            self.hits.push(
+                                layout::Rect::new(
+                                    content_x + span.col as u16,
+                                    screen_row,
+                                    span.width as u16,
+                                    1,
+                                ),
+                                2000 + part as u64 * 2,
+                                input::HitTarget::ChipInspect(part),
+                            );
+                        }
+                        super::draft::InlineKind::ChipClose { part, .. } => {
+                            row.push(span.text.as_str(), Style::dim().with_bg(render::CHIP_BG));
+                            self.hits.push(
+                                layout::Rect::new(
+                                    content_x + span.col as u16,
+                                    screen_row,
+                                    span.width as u16,
+                                    1,
+                                ),
+                                2000 + part as u64 * 2 + 1,
+                                input::HitTarget::ChipRemove(part),
+                            );
+                        }
+                    }
+                    used += span.width;
+                }
+                // Thin caret marker when caret is at end of this line
+                if idx == inline.caret_row && inline.caret_col == used && used < content_w {
+                    row.push("▏", focus_input.bold());
+                }
+            }
+
+            let target_before_submit = 1 + 3 + content_w;
+            if row.width() > target_before_submit {
+                row = row.truncate(target_before_submit);
+            }
+            row.pad_to(target_before_submit, input_bg);
+
+            if is_primary {
+                row.push(" ", input_bg);
+                row.push(
+                    "↵",
+                    if can_submit {
+                        focus_input
+                    } else {
+                        Style::fg(render::LINE).with_bg(render::INPUT_BG)
+                    },
+                );
+                row.push(" ", input_bg);
+                self.hits.push(
+                    layout::Rect::new(ed.right().saturating_sub(4), screen_row, 3, 1),
+                    1002,
+                    input::HitTarget::ComposerSubmit,
+                );
+            } else {
+                row.push("   ", input_bg);
+            }
+            row.push(frame.side, border_style);
+            put_line(
+                &mut self.frame_out,
+                usize::from(ed.x),
+                usize::from(screen_row),
+                &row,
+                usize::from(ed.w),
+            )?;
+        }
+
+        // Caret position for terminal cursor
+        let caret_y = if is_empty {
+            first_text_row
+        } else {
+            (first_text_row + inline.caret_row as u16).min(layout.text.bottom().saturating_sub(1))
+        };
+        let caret_x = if is_empty {
+            content_x
+        } else {
+            content_x + (inline.caret_col.min(content_w.saturating_sub(1)) as u16)
+        };
+        self.caret_pos = (caret_x, caret_y);
+        self.draft_layout = Some((content_x, first_text_row, inline));
+
+        // Thin divider line between input and settings (inset 2 cells from borders, inert)
+        let mut div = Line::of(frame.side, border_style);
+        let pad = if inner_w >= 6 { 2 } else { 1 };
+        div.push(" ".repeat(pad), input_bg);
+        div.push(
+            "─".repeat(inner_w.saturating_sub(pad * 2)),
+            Style::fg(render::DIVIDER).with_bg(render::INPUT_BG),
+        );
+        div.push(" ".repeat(pad), input_bg);
+        div.push(frame.side, border_style);
+        put_line(
+            &mut self.frame_out,
+            usize::from(ed.x),
+            usize::from(layout.divider_row),
+            &div,
+            usize::from(ed.w),
+        )?;
+
+        // Settings row inside SETTINGS_BG: bold model ▾ · focus reasoning ▾ ... [Access ▾]
+        let set_bg = Style::plain().with_bg(render::SETTINGS_BG);
+        let set_dim = Style::dim().with_bg(render::SETTINGS_BG);
+        let set_model = Style::fg(render::FG).with_bg(render::SETTINGS_BG).bold();
+        let set_focus = Style::brand().with_bg(render::SETTINGS_BG).bold();
+        let badge_style = Style::brand().with_bg(render::CHIP_BG).bold();
+        let mode_label = match self.permission_mode {
+            super::permissions::Mode::Ask => "Ask",
+            super::permissions::Mode::Auto => "Auto",
+            super::permissions::Mode::Full => "Full Access",
+        };
+        let badge_text = format!(" {mode_label} ▾ ");
+        let badge_w = badge_text.width();
+        let left_pad = if inner_w >= 48 { 2 } else { 1 };
+        let left_budget = inner_w.saturating_sub(badge_w + left_pad + 3);
+
+        let short_model = self
+            .last_model
+            .rsplit(" / ")
+            .next()
+            .unwrap_or(&self.last_model);
+        let model_name = clip(short_model, left_budget.saturating_sub(16).max(8));
+        let model_w = model_name.width() + 2;
+
+        let reason_label = match self.reasoning {
+            super::Reasoning::Off => tr!("выкл", "off"),
+            super::Reasoning::ProviderDefault => tr!("по умолчанию", "default"),
+            other => other.label(),
+        };
+        let reason_text = format!("{reason_label} ▾");
+        let reason_w = reason_text.width();
+
+        let mut settings_line = Line::of(frame.side, border_style);
+        settings_line.push(" ".repeat(left_pad), set_bg);
+        let model_x = ed.x + 1 + left_pad as u16;
+        settings_line.push(&model_name, set_model);
+        settings_line.push(" ▾", set_dim);
+        self.hits.push(
+            layout::Rect::new(model_x, layout.settings.y, model_w as u16, 1),
+            1010,
+            input::HitTarget::ModelButton,
+        );
+        if model_w + 5 + reason_w <= left_budget {
+            settings_line.push(
+                "  ·  ",
+                Style::fg(render::LINE).with_bg(render::SETTINGS_BG),
+            );
+            let reason_x = model_x + model_w as u16 + 5;
+            settings_line.push(&reason_text, set_focus);
+            self.hits.push(
+                layout::Rect::new(reason_x, layout.settings.y, reason_w as u16, 1),
+                1011,
+                input::HitTarget::ReasoningButton,
+            );
+        }
+        // Explicitly show special modes only (never "Agent"/"Агент" in normal mode).
+        let special = if self.recovery {
+            Some(tr!("Восстановление", "Recovery"))
+        } else if self.planning {
+            Some(tr!("План", "Plan"))
+        } else if self.dialog_mode() == DialogMode::Chat {
+            Some(tr!("Только чат", "Chat only"))
+        } else if self.diagnose {
+            Some(tr!("Диагностика", "Diagnose"))
+        } else {
+            None
+        };
+        if let Some(tag) = special {
+            let extra = format!("  ·  {tag}");
+            if settings_line.width() + extra.width() <= 1 + left_budget {
+                settings_line.push(extra, Style::fg(render::WARN).with_bg(render::SETTINGS_BG));
+            }
+        }
+        let target_before_badge = usize::from(ed.w).saturating_sub(badge_w + 2);
+        if settings_line.width() > target_before_badge {
+            settings_line = settings_line.truncate(target_before_badge);
+        }
+        settings_line.pad_to(target_before_badge, set_bg);
+        let badge_x = ed.x + target_before_badge as u16;
+        settings_line.push(&badge_text, badge_style);
+        self.hits.push(
+            layout::Rect::new(badge_x, layout.settings.y, badge_w as u16, 1),
+            1012,
+            input::HitTarget::AccessButton,
+        );
+        settings_line.push(" ", set_bg);
+        settings_line.push(frame.side, border_style);
+        put_line(
+            &mut self.frame_out,
+            usize::from(ed.x),
+            usize::from(layout.settings.y),
+            &settings_line,
+            usize::from(ed.w),
+        )?;
+
+        // Bottom border
+        let mut foot = Line::of(frame.bl, border_style);
+        foot.push(frame.line.repeat(inner_w), border_style);
+        foot.push(frame.br, border_style);
+        put_line(
+            &mut self.frame_out,
+            usize::from(ed.x),
+            usize::from(ed.bottom().saturating_sub(1)),
+            &foot,
+            usize::from(ed.w),
+        )?;
+        Ok(())
+    }
+
     fn draw(
         &mut self,
         history: &[Message],
@@ -1505,16 +1983,17 @@ impl Screen {
         let height = usize::from(terminal_height);
         self.panel_frame = None;
         self.viewport = None;
-        let mut out = Vec::new();
-        queue!(
-            out,
-            BeginSynchronizedUpdate,
-            MoveTo(0, 0),
-            Clear(ClearType::All)
-        )?;
+        self.header_rect = None;
+        self.last_model = model.to_owned();
+        let streaming = pending.is_some();
+        self.last_streaming = streaming;
+        self.frame_out.clear();
+
+        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        fill_canvas(&mut self.frame_out)?;
         if width < 40 || height < 14 {
             put_line(
-                &mut out,
+                &mut self.frame_out,
                 0,
                 0,
                 &Line::of(
@@ -1526,77 +2005,137 @@ impl Screen {
                 ),
                 width,
             )?;
-            queue!(out, EndSynchronizedUpdate)?;
+            queue!(self.frame_out, EndSynchronizedUpdate)?;
             let mut stdout = io::stdout().lock();
-            stdout.write_all(&out)?;
+            stdout.write_all(&self.frame_out)?;
             stdout.flush()?;
-            self.background = out;
+            self.background = self.frame_out.clone();
             return Ok(());
         }
-        let layout = self
+
+        let menu = self.menu(directory);
+        let choices = if menu.is_empty() {
+            0
+        } else {
+            let max_items = if terminal_height >= 20 {
+                4
+            } else if terminal_height >= 17 {
+                3
+            } else {
+                2
+            };
+            menu.len().clamp(1, max_items) as u16
+        };
+        let approx = layout::compute(
+            terminal_width,
+            terminal_height,
+            self.overview_wanted,
+            1,
+            choices,
+        );
+        let content_w = usize::from(approx.text.w).saturating_sub(6).max(4);
+        let wrapped_lines = self.draft.wrapped_line_count(content_w);
+        let frame = layout::compute(
+            terminal_width,
+            terminal_height,
+            self.overview_wanted,
+            wrapped_lines,
+            choices,
+        );
+        let frame_changed = self.layout != frame;
+        self.layout = frame;
+        self.hits.begin_frame(frame_changed);
+
+        // Single top tab bar (y = 0) across full width on SURFACE fill (#1D2025)
+        if frame.tabs.h > 0 {
+            let tab_title = first_session_title(history);
+            let bar_bg = Style::plain().with_bg(render::SURFACE);
+            let active_tab_bg = Style::fg(render::FG).with_bg(render::CHIP_BG).bold();
+            let active_tab_close = Style::brand().with_bg(render::CHIP_BG);
+            let mut tabs = Line::of(" ", bar_bg);
+            tabs.push(format!(" {} ", clip(&tab_title, 18)), active_tab_bg);
+            tabs.push(" × ", active_tab_close);
+            tabs.push(" ", bar_bg);
+            tabs.push(" + ", Style::brand().with_bg(render::SURFACE).bold());
+            let right_label = if frame.rail.is_none() {
+                tr!(" Обзор ▸ ", " Overview ▸ ")
+            } else {
+                ""
+            };
+            let tab_w = usize::from(frame.tabs.w);
+            if !right_label.is_empty() && tabs.width() + right_label.width() + 2 <= tab_w {
+                let right_start = tab_w.saturating_sub(right_label.width() + 1);
+                tabs.pad_to(right_start, bar_bg);
+                tabs.push(right_label, Style::brand().with_bg(render::SURFACE));
+                self.hits.push(
+                    layout::Rect::new(
+                        frame.tabs.x + right_start as u16,
+                        frame.tabs.y,
+                        right_label.width() as u16,
+                        1,
+                    ),
+                    1020,
+                    input::HitTarget::OverviewToggle,
+                );
+            }
+            tabs.pad_to(tab_w, bar_bg);
+            put_line(
+                &mut self.frame_out,
+                usize::from(frame.tabs.x),
+                usize::from(frame.tabs.y),
+                &tabs,
+                tab_w,
+            )?;
+        }
+
+        // Optional compact header: hidden by default until `/header`, or explicit extension pack header.
+        let ext_header = self
             .appearance
             .as_ref()
-            .map(|appearance| appearance.layout());
-        let max_width = layout.map_or(120, |layout| layout.max_width);
-        let width_limit = width.saturating_sub(4).clamp(40, max_width);
-        let content = width_limit;
-        let margin = (width - content) / 2;
-        let header_mode = layout.map_or(super::appearance::Header::Full, |layout| layout.header);
-        let show_mark =
-            matches!(header_mode, super::appearance::Header::Full) && content >= 70 && height >= 26;
-        let header_height =
-            if self.header_hidden || matches!(header_mode, super::appearance::Header::Hidden) {
-                1 // Keep the top row for the scroll position.
-            } else {
-                self.header(&mut out, margin, content, model, directory, show_mark)?;
-                if show_mark { 10 } else { 5 }
-            };
+            .and_then(|appearance| appearance.layout().header);
+        let show_header = match ext_header {
+            Some(super::appearance::Header::Hidden) => false,
+            Some(super::appearance::Header::Full | super::appearance::Header::Compact) => {
+                !self.header_hidden || self.appearance.is_some()
+            }
+            None => !self.header_hidden,
+        };
+        let mut hist_y = usize::from(frame.history.y);
+        let mut hist_h = usize::from(frame.history.h);
+        let hist_x = usize::from(frame.history.x);
+        let hist_w = usize::from(frame.history.w);
+        if show_header && hist_h >= 6 {
+            let show_mark = matches!(ext_header, None | Some(super::appearance::Header::Full))
+                && hist_w >= 70
+                && hist_h >= 12;
+            let header_h = if show_mark { 9 } else { 4 };
+            if hist_h > header_h + 1 {
+                self.header_at(hist_x, hist_y, hist_w, model, directory, show_mark)?;
+                self.header_rect = Some(layout::Rect::new(
+                    frame.history.x,
+                    frame.history.y,
+                    frame.history.w,
+                    header_h as u16,
+                ));
+                hist_y += header_h;
+                hist_h = hist_h.saturating_sub(header_h);
+            }
+        }
 
-        let streaming = pending.is_some();
+        // Single-line notice or >300ms isolation probe status sits inside bottom row of history
+        // without shifting the composer frame.
         let notice = self
             .probe_status
             .clone()
             .unwrap_or_else(|| self.notice.text().to_owned());
-        let menu = self.menu(directory);
-        let mut menu_rows = menu.len().clamp(1, MENU_LIMIT);
-        menu_rows = menu_rows.min(height.saturating_sub(header_height + 7).max(1));
-        let mut notice_rows = usize::from(!notice.is_empty());
-        let mut gap_rows = usize::from(layout.is_none_or(|layout| !layout.compact_spacing));
-        let composer_rows = self
-            .draft
-            .line_count()
-            .min(layout.map_or(3, |layout| layout.input_lines))
-            .min(height.saturating_sub(header_height + menu_rows + 5).max(1));
-        let (conv_rows, notice_y, box_top) = loop {
-            let top = height.saturating_sub(2 + composer_rows + menu_rows);
-            let gap = gap_rows.min(top.saturating_sub(header_height + 2));
-            let extras_end = top.saturating_sub(gap);
-            let notice = if notice_rows > 0 {
-                Some(extras_end.saturating_sub(notice_rows))
-            } else {
-                None
-            };
-            let conv_end = notice.unwrap_or(extras_end);
-            let rows = conv_end.saturating_sub(header_height);
-            if rows >= 2 {
-                break (rows, notice, top);
-            }
-            if notice_rows > 0 {
-                notice_rows = 0;
-                continue;
-            }
-            if gap_rows > 0 {
-                gap_rows = 0;
-                continue;
-            }
-            if menu_rows > 1 {
-                menu_rows -= 1;
-                continue;
-            }
-            break (rows, notice, top);
+        let notice_y = if !notice.is_empty() && hist_h >= 2 {
+            hist_h -= 1;
+            Some(hist_y + hist_h)
+        } else {
+            None
         };
 
-        if conv_rows > 0 {
+        if hist_h > 0 && hist_w > 0 {
             let key = CacheKey {
                 messages: history.len(),
                 bytes: history.iter().map(|message| message.content.len()).sum(),
@@ -1611,45 +2150,45 @@ impl Screen {
                     .sum(),
                 details: self.details,
                 reasoning_details: self.reasoning_details,
-                width: content,
+                width: hist_w,
             };
             if self.cache.as_ref().map(|cache| cache.key) != Some(key) {
-                let lines = history_lines(history, content, self.details, self.reasoning_details);
+                let lines = history_lines(history, hist_w, self.details, self.reasoning_details);
                 self.cache = Some(Cache { key, lines });
             }
             let mut pending_lines = Vec::new();
             if let Some((text, reasoning)) = pending {
-                pending_lines.extend(reasoning_lines(reasoning, content, false, true));
+                pending_lines.extend(reasoning_lines(reasoning, hist_w, false, true));
                 if !text.is_empty() {
-                    pending_lines.extend(render::assistant(text, content));
+                    pending_lines.extend(render::assistant(text, hist_w));
                 }
             }
             let total =
                 self.cache.as_ref().map_or(0, |cache| cache.lines.len()) + pending_lines.len();
-            let max_scroll = total.saturating_sub(conv_rows);
+            let max_scroll = total.saturating_sub(hist_h);
             let scroll = self.scroll.min(max_scroll);
             self.scroll = scroll;
             let end = total - scroll;
-            let start = end.saturating_sub(conv_rows);
+            let start = end.saturating_sub(hist_h);
             if let Some(cache) = &self.cache {
                 let viewport = Viewport {
-                    top: header_height,
-                    left: margin,
-                    width: content,
+                    top: hist_y,
+                    left: hist_x,
+                    width: hist_w,
                     start,
                     rows: cache
                         .lines
                         .iter()
                         .chain(pending_lines.iter())
                         .skip(start)
-                        .take(conv_rows)
+                        .take(hist_h)
                         .cloned()
                         .collect(),
                 };
                 if self
                     .selection
                     .as_ref()
-                    .is_some_and(|range| range.width() != content)
+                    .is_some_and(|range| range.width() != hist_w)
                 {
                     self.selection = None;
                 }
@@ -1659,9 +2198,15 @@ impl Screen {
                         .as_ref()
                         .and_then(|range| range.highlight(start + row, line))
                     {
-                        put_line(&mut out, margin, header_height + row, &highlight, content)?;
+                        put_line(
+                            &mut self.frame_out,
+                            hist_x,
+                            hist_y + row,
+                            &highlight,
+                            hist_w,
+                        )?;
                     } else {
-                        put_line(&mut out, margin, header_height + row, line, content)?;
+                        put_line(&mut self.frame_out, hist_x, hist_y + row, line, hist_w)?;
                     }
                 }
                 self.viewport = Some(viewport);
@@ -1670,9 +2215,9 @@ impl Screen {
                 let hint = Line::of(format!("↑ {start}"), Style::dim());
                 let used = hint.width();
                 put_line(
-                    &mut out,
-                    margin + content.saturating_sub(used),
-                    header_height.saturating_sub(1),
+                    &mut self.frame_out,
+                    hist_x + hist_w.saturating_sub(used),
+                    hist_y,
                     &hint,
                     used,
                 )?;
@@ -1681,164 +2226,53 @@ impl Screen {
 
         if let Some(y) = notice_y {
             let mut line = Line::of(
-                format!("  {notice}"),
-                if self.notice.is_empty() {
+                notice,
+                if self.probe_status.is_some() {
                     Style::fg(render::WARN)
                 } else {
                     Style::dim()
                 },
             );
-            if line.width() > content {
-                line = line.truncate(content.saturating_sub(1));
+            if line.width() > hist_w {
+                line = line.truncate(hist_w.saturating_sub(1));
                 line.push("…", Style::dim());
             }
-            put_line(&mut out, margin, y, &line, content)?;
+            put_line(&mut self.frame_out, hist_x, y, &line, hist_w)?;
         }
-        let inset = layout.map_or(0, |layout| layout.input_inset);
-        let prompt_width = content.saturating_sub(2 * inset);
-        let prompt_left = margin + inset;
-        let next_frame = layout::Layout {
-            cols: terminal_width,
-            rows: terminal_height,
-            tabs: layout::Rect::default(),
-            history: layout::Rect::new(
-                margin as u16,
-                header_height as u16,
-                content as u16,
-                conv_rows as u16,
-            ),
-            editor: layout::Rect::new(
-                prompt_left as u16,
-                box_top as u16,
-                prompt_width as u16,
-                (composer_rows + 2) as u16,
-            ),
-            text: layout::Rect::new(
-                (prompt_left + 1) as u16,
-                (box_top + 1) as u16,
-                prompt_width.saturating_sub(2) as u16,
-                composer_rows as u16,
-            ),
-            divider_row: (box_top + composer_rows + 1) as u16,
-            settings: layout::Rect::new(
-                margin as u16,
-                (box_top + composer_rows + 2) as u16,
-                content as u16,
-                1,
-            ),
-            caret_row: (box_top + 1) as u16,
-            picker: (!menu.is_empty()).then(|| {
-                layout::Rect::new(
-                    margin as u16,
-                    (box_top + composer_rows + 2) as u16,
-                    content as u16,
-                    menu_rows as u16,
-                )
-            }),
-            hints: layout::Rect::new(
-                margin as u16,
-                terminal_height.saturating_sub(1),
-                content as u16,
-                1,
-            ),
-            rail: None,
-        };
-        let frame_changed = self.layout != next_frame;
-        self.layout = next_frame;
-        self.hits.begin_frame(frame_changed);
-        let frame = layout
-            .map_or(super::appearance::Border::default(), |layout| layout.border)
-            .frame();
-        let inner = prompt_width - 6;
-        let (texts, caret_row, caret) = self.draft.composer(inner, composer_rows);
-        let border = Style::fg(render::LINE);
-        let mut top = Line::new();
-        top.push(frame.tl, border);
-        if self.planning {
-            top.push(frame.line, border);
-            top.push(
-                tr!(" ПЛАН ", " PLAN MODE "),
-                Style::fg(render::CODE).with_bg(render::BRAND).bold(),
-            );
-        }
-        top.push(
-            frame
-                .line
-                .repeat(prompt_width.saturating_sub(top.width() + 1)),
-            border,
-        );
-        top.push(frame.tr, border);
-        put_line(&mut out, prompt_left, box_top, &top, prompt_width)?;
-        for (index, text) in texts.iter().enumerate() {
-            let mut row = Line::new();
-            row.push(frame.side, border);
-            row.push(" ", border);
-            row.push(if index == 0 { "› " } else { "  " }, Style::brand());
-            row.push(text.as_str(), Style::fg(render::FG));
-            row.pad_to(prompt_width - 2, Style::plain());
-            row.push(" ", border);
-            row.push(frame.side, border);
-            put_line(
-                &mut out,
-                prompt_left,
-                box_top + 1 + index,
-                &row,
-                prompt_width,
-            )?;
-        }
-        let mut foot = Line::new();
-        foot.push(frame.bl, border);
-        foot.push(frame.line.repeat(prompt_width.saturating_sub(2)), border);
-        foot.push(frame.br, border);
-        put_line(
-            &mut out,
-            prompt_left,
-            box_top + composer_rows + 1,
-            &foot,
-            prompt_width,
-        )?;
 
-        if streaming && self.escape.active(Instant::now()) {
-            put_line(
-                &mut out,
-                margin,
-                box_top + composer_rows + 2,
-                &Line::of(
-                    tr!(
-                        "  Esc ещё раз — прервать ответ",
-                        "  Press Esc again to stop the reply"
-                    ),
-                    Style::fg(render::WARN),
-                ),
-                content,
-            )?;
-        } else if menu.is_empty() {
-            put_line(
-                &mut out,
-                margin,
-                box_top + composer_rows + 2,
-                &self.footer(model, content, streaming),
-                content,
-            )?;
-        } else {
-            let window = self.selected.saturating_sub(menu_rows.saturating_sub(1));
-            for (index, (name, description)) in menu.iter().enumerate().skip(window).take(menu_rows)
+        // Composer frame + inline draft + settings row
+        self.draw_draft(&frame)?;
+
+        // Picker list directly below composer
+        if let Some(picker) = frame.picker {
+            let visible = usize::from(picker.h);
+            let window = self.selected.saturating_sub(visible.saturating_sub(1));
+            for (row_idx, (index, (name, description))) in menu
+                .iter()
+                .enumerate()
+                .skip(window)
+                .take(visible)
+                .enumerate()
             {
                 let selected = index == self.selected;
+                let bg = if selected {
+                    Style::plain().with_bg(render::SURFACE)
+                } else {
+                    Style::plain()
+                };
                 let mut line = Line::new();
-                line.push("  ", Style::plain());
                 line.push(
                     if selected { "› " } else { "  " },
                     if selected {
-                        Style::brand()
+                        Style::brand().with_bg(render::SURFACE)
                     } else {
-                        Style::plain()
+                        bg
                     },
                 );
                 line.push(
                     format!("{name:<14}"),
                     if selected {
-                        Style::brand()
+                        Style::brand().with_bg(render::SURFACE).bold()
                     } else {
                         Style::fg(render::FG)
                     },
@@ -1846,39 +2280,112 @@ impl Screen {
                 line.push(
                     *description,
                     if selected {
-                        Style::brand()
+                        Style::fg(render::FG).with_bg(render::SURFACE)
                     } else {
                         Style::dim()
                     },
                 );
+                if selected {
+                    line.pad_to(usize::from(picker.w), bg);
+                }
+                let y = picker.y + row_idx as u16;
                 put_line(
-                    &mut out,
-                    margin,
-                    box_top + composer_rows + 2 + index - window,
+                    &mut self.frame_out,
+                    usize::from(picker.x),
+                    usize::from(y),
                     &line,
-                    content,
+                    usize::from(picker.w),
                 )?;
+                self.hits.push(
+                    layout::Rect::new(picker.x, y, picker.w, 1),
+                    3000 + index as u64,
+                    input::HitTarget::PickerItem(index),
+                );
             }
         }
 
-        let column = prompt_left + 4 + caret;
+        // Bottom context hints bar (y = rows - 1): real shortcuts only
+        if frame.hints.h > 0 {
+            let hint_w = usize::from(frame.hints.w);
+            let mut hints = Line::new();
+            hints.push(" ", Style::plain());
+            if streaming && self.escape.active(Instant::now()) {
+                hints.push(
+                    tr!(
+                        "Esc ещё раз — прервать ответ",
+                        "Press Esc again to stop the reply"
+                    ),
+                    Style::fg(render::WARN),
+                );
+            } else if streaming {
+                hints.extend(self.spinner_line(hint_w.saturating_sub(12)));
+            } else if self.armed {
+                hints.push(
+                    tr!(
+                        "Нажми Ctrl-C ещё раз, чтобы выйти",
+                        "Press Ctrl-C again to exit"
+                    ),
+                    Style::fg(render::WARN),
+                );
+            } else if self.desktop_active {
+                hints.push(
+                    tr!("F8 остановить управление окном", "F8 stop window control"),
+                    Style::fg(render::WARN).bold(),
+                );
+            } else {
+                let cmd_label = tr!("/ Команды", "/ Commands");
+                let cmd_x = frame.hints.x + 1;
+                hints.push(cmd_label, Style::dim());
+                self.hits.push(
+                    layout::Rect::new(cmd_x, frame.hints.y, cmd_label.width() as u16, 1),
+                    1030,
+                    input::HitTarget::CommandsButton,
+                );
+                let extras = [
+                    tr!("F2 Подробности", "F2 Details"),
+                    tr!("F6 Доступ", "F6 Access"),
+                ];
+                for extra in extras {
+                    if hints.width() + 3 + extra.width() + 12 <= hint_w {
+                        hints.push("   ", Style::plain());
+                        hints.push(extra, Style::dim());
+                    }
+                }
+            }
+            let over_limit = self
+                .input_estimate
+                .is_some_and(|used| used > self.input_limit);
+            let indicator = render::context_indicator(self.input_percentage(), over_limit);
+            if hints.width() + indicator.width() < hint_w {
+                hints.pad_to(hint_w.saturating_sub(indicator.width()), Style::plain());
+                hints.extend(indicator);
+            }
+            put_line(
+                &mut self.frame_out,
+                usize::from(frame.hints.x),
+                usize::from(frame.hints.y),
+                &hints,
+                hint_w,
+            )?;
+        }
+
         queue!(
-            out,
-            MoveTo(column as u16, (box_top + 1 + caret_row) as u16),
-            Show
+            self.frame_out,
+            MoveTo(self.caret_pos.0, self.caret_pos.1),
+            Show,
+            EndSynchronizedUpdate
         )?;
-        queue!(out, EndSynchronizedUpdate)?;
         let mut stdout = io::stdout().lock();
-        stdout.write_all(&out)?;
+        stdout.write_all(&self.frame_out)?;
         stdout.flush()?;
-        self.background = out;
+        self.background = self.frame_out.clone();
         Ok(())
     }
 
-    fn header(
-        &self,
-        out: &mut impl Write,
+    fn header_at(
+        &mut self,
         margin: usize,
+        top_row: usize,
         content: usize,
         model: &str,
         directory: &Path,
@@ -1892,19 +2399,37 @@ impl Screen {
             )
         } else {
             tr!(
-                "/ команды · Esc ×2 прервать · Ctrl+C выйти",
-                "/ commands · Esc twice to interrupt · Ctrl+C to quit"
+                "/header — скрыть шапку · / команды · Ctrl+C выйти",
+                "/header to hide · / commands · Ctrl+C to quit"
             )
         };
-        if !mark {
-            put_line(out, margin, 0, &self.brand_line(), content)?;
-            put_line(out, margin, 1, &self.model_line(model), content)?;
-            put_line(out, margin, 2, &Line::of(path, Style::dim()), content)?;
-            put_line(out, margin, 3, &Line::of(hint, Style::dim()), content)?;
-            return Ok(());
-        }
         let brand = self.brand_line();
         let model_line = self.model_line(model);
+        if !mark {
+            put_line(&mut self.frame_out, margin, top_row, &brand, content)?;
+            put_line(
+                &mut self.frame_out,
+                margin,
+                top_row + 1,
+                &model_line,
+                content,
+            )?;
+            put_line(
+                &mut self.frame_out,
+                margin,
+                top_row + 2,
+                &Line::of(path, Style::dim()),
+                content,
+            )?;
+            put_line(
+                &mut self.frame_out,
+                margin,
+                top_row + 3,
+                &Line::of(hint, Style::dim()),
+                content,
+            )?;
+            return Ok(());
+        }
         let path_line = Line::of(
             render::tail(&path, content.saturating_sub(20)),
             Style::dim(),
@@ -1921,17 +2446,23 @@ impl Screen {
             .appearance
             .as_ref()
             .map(|appearance| &appearance.layout().logo);
-        let mark = if let Some(rows) = logos.filter(|rows| !rows.is_empty()) {
+        let mark_lines = if let Some(rows) = logos.filter(|rows| !rows.is_empty()) {
             (0..8)
                 .map(|index| Line::of(rows.get(index).map_or("", String::as_str), Style::brand()))
                 .collect()
         } else {
             render::logo()
         };
-        for (row, mark_line) in mark.iter().enumerate() {
-            put_line(out, margin, 1 + row, mark_line, 16)?;
+        for (row, mark_line) in mark_lines.iter().enumerate() {
+            put_line(&mut self.frame_out, margin, top_row + row, mark_line, 16)?;
             if let Some(line) = info(row) {
-                put_line(out, margin + 18, 1 + row, line, content.saturating_sub(18))?;
+                put_line(
+                    &mut self.frame_out,
+                    margin + 18,
+                    top_row + row,
+                    line,
+                    content.saturating_sub(18),
+                )?;
             }
         }
         Ok(())
@@ -1985,6 +2516,7 @@ impl Screen {
             .map(|used| u64::from(used) * 100 / u64::from(self.input_limit.max(1)))
     }
 
+    #[cfg(test)]
     fn footer(&self, model: &str, width: usize, streaming: bool) -> Line {
         if self.armed && !streaming {
             return self.status_line(model, width);
@@ -2011,6 +2543,7 @@ impl Screen {
         line.truncate(width)
     }
 
+    #[cfg(test)]
     fn status_line(&self, model: &str, width: usize) -> Line {
         let model = if width < 60 {
             model.rsplit(" / ").next().unwrap_or(model)
@@ -2276,7 +2809,7 @@ impl Screen {
         let height = usize::from(terminal_height);
         let panel_width = width.saturating_sub(8).clamp(36, 96).min(width);
         let inner = panel_width.saturating_sub(4);
-        let panel_height = (body.len() + 2).min(height.saturating_sub(2)).max(4);
+        let panel_height = (body.len() + 2).min(height.saturating_sub(2)).max(3);
         let visible = panel_height.saturating_sub(2);
         let scroll = scroll.min(body.len().saturating_sub(visible));
         let left = width.saturating_sub(panel_width) / 2;
@@ -2325,18 +2858,26 @@ impl Screen {
         };
         rows.push(edge(frame.tl, frame.tr, title, title_style));
         for row in 0..visible {
+            let panel_bg = Style::plain().with_bg(render::SURFACE);
             let mut line = Line::of(frame.side, border);
-            line.push(" ", border);
+            line.push(" ", panel_bg);
             if let Some(source) = body.get(scroll + row) {
-                if source.width() > inner && inner > 1 {
-                    line.extend(source.truncate(inner - 1));
-                    line.push("…", Style::dim());
+                let tinted = source.clone().map_style(|style| {
+                    if style.bg.is_none() {
+                        style.with_bg(render::SURFACE)
+                    } else {
+                        style
+                    }
+                });
+                if tinted.width() > inner && inner > 1 {
+                    line.extend(tinted.truncate(inner - 1));
+                    line.push("…", Style::dim().with_bg(render::SURFACE));
                 } else {
-                    line.extend(source.clone());
+                    line.extend(tinted);
                 }
             }
-            line.pad_to(panel_width.saturating_sub(2), Style::plain());
-            line.push(" ", border);
+            line.pad_to(panel_width.saturating_sub(2), panel_bg);
+            line.push(" ", panel_bg);
             line.push(frame.side, border);
             rows.push(line);
         }
@@ -3861,10 +4402,38 @@ fn read_ui_event() -> io::Result<Event> {
     }
 }
 
+fn first_session_title(history: &[Message]) -> String {
+    history
+        .iter()
+        .find(|msg| msg.role == "user" && !msg.summary && !msg.content.starts_with("Tool result"))
+        .and_then(|msg| {
+            let src = msg.display.as_deref().unwrap_or(&msg.content);
+            src.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(render::sanitize)
+        })
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| tr!("Новая сессия", "New session").to_owned())
+}
+
+fn canvas_bg() -> Option<Color> {
+    (theme::detect_color_depth() != theme::ColorDepth::Ansi16).then(|| theme::palette().bg)
+}
+
+fn fill_canvas(out: &mut impl Write) -> io::Result<()> {
+    queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+    if let Some(bg) = canvas_bg() {
+        queue!(out, SetBackgroundColor(bg))?;
+    }
+    queue!(out, MoveTo(0, 0), Clear(ClearType::All))
+}
+
 fn put_line(out: &mut impl Write, x: usize, y: usize, line: &Line, width: usize) -> io::Result<()> {
     if width == 0 {
         return Ok(());
     }
+    let default_bg = canvas_bg();
     queue!(
         out,
         MoveTo(x as u16, y as u16),
@@ -3882,7 +4451,10 @@ fn put_line(out: &mut impl Write, x: usize, y: usize, line: &Line, width: usize)
             continue;
         }
         remaining = remaining.saturating_sub(text.as_str().width());
-        let style = theme::resolve(span.style);
+        let mut style = theme::resolve(span.style);
+        if style.bg.is_none() {
+            style.bg = default_bg;
+        }
         if style != current {
             apply_style(out, style, &mut current)?;
         }
@@ -3967,6 +4539,7 @@ fn receipt_line(receipt: Receipt, width: usize) -> Line {
 }
 
 /// Joins status segments with ` · ` and drops the rightmost ones that do not fit.
+#[cfg(test)]
 fn join_segments(segments: &[Line], width: usize) -> Line {
     let mut line = Line::new();
     for (index, segment) in segments.iter().enumerate() {
@@ -4309,11 +4882,11 @@ mod tests {
             armed: false,
             diagnose: false,
             planning: false,
-            header_hidden: false,
+            header_hidden: true,
             escape: EscapeGate::default(),
             #[cfg(unix)]
             enhanced_keys: false,
-            theme: theme::Theme::Sage,
+            theme: theme::Theme::Neutral,
             appearance: None,
             custom_locale: false,
             tick: 0,
@@ -4334,6 +4907,13 @@ mod tests {
             layout: layout::Layout::default(),
             hits: input::HitMap::default(),
             focus: input::Focus::Editor,
+            overview_wanted: false,
+            draft_layout: None,
+            caret_pos: (0, 0),
+            frame_out: Vec::new(),
+            last_model: String::new(),
+            last_streaming: false,
+            header_rect: None,
             permission_mode: crate::native::permissions::Mode::Ask,
             dialog_mode: crate::native::permissions::DialogMode::Agent,
             recovery: false,

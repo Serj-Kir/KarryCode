@@ -1,8 +1,5 @@
-#[allow(dead_code)]
 pub(in crate::native) const OVERVIEW_MIN_COLS: u16 = 100;
-#[allow(dead_code)]
 pub(in crate::native) const OVERVIEW_WIDTH: u16 = 28;
-#[allow(dead_code)]
 pub(in crate::native) const MAX_COMPOSER_LINES: usize = 4;
 
 /// Half-open rectangle in terminal cells: `[x .. x + w)` × `[y .. y + h)`.
@@ -60,7 +57,6 @@ pub(in crate::native) struct Layout {
 
 /// Computes all screen regions from one shared cell geometry.
 /// Leaves the last column free (`cols - 1`) to avoid auto-wrap artifacts across terminals.
-#[allow(dead_code)]
 pub(in crate::native) fn compute(
     cols: u16,
     rows: u16,
@@ -194,5 +190,16 @@ mod tests {
             }
             assert!(l.text.contains(l.text.x, l.caret_row));
         }
+    }
+
+    #[test]
+    fn tui12_08_frame() {
+        let l = compute(120, 30, true, 1, 0);
+        assert_eq!(l.editor.xywh(), (1, 22, 90, 7));
+        assert_eq!(l.rail.unwrap().xywh(), (91, 0, 28, 29));
+        assert_eq!(l.caret_row, 24);
+        assert_eq!(compute(120, 30, false, 1, 0).editor.xywh(), (1, 22, 118, 7));
+        assert!(compute(99, 24, true, 1, 0).rail.is_none());
+        assert!(compute(100, 24, true, 1, 0).rail.is_some());
     }
 }

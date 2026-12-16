@@ -67,7 +67,7 @@ pub(super) enum Header {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Layout {
-    pub header: Header,
+    pub header: Option<Header>,
     pub border: Border,
     pub compact_status: bool,
     pub compact_spacing: bool,
@@ -80,11 +80,11 @@ pub(super) struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            header: Header::Full,
+            header: None,
             border: Border::Rounded,
             compact_status: false,
             compact_spacing: false,
-            input_lines: 3,
+            input_lines: 4,
             max_width: 120,
             input_inset: 0,
             logo: vec![],

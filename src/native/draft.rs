@@ -33,6 +33,23 @@ impl Part {
         !matches!(self, Self::Text(_))
     }
 
+    pub(in crate::native) fn chip_text(&self) -> Option<String> {
+        match self {
+            Self::Text(_) => None,
+            Self::Paste(text) => {
+                let count = text.lines().count().max(1);
+                Some(
+                    files::paste_label(count)
+                        .trim_matches(|ch| ch == '[' || ch == ']')
+                        .to_owned(),
+                )
+            }
+            Self::File(path) => Some(path.clone()),
+            Self::Reference { path, size } => Some(format!("{path} · {}", human_bytes(*size))),
+            Self::Image(image) => Some(image.label.clone()),
+        }
+    }
+
     pub(in crate::native) fn chip_label(&self) -> Option<String> {
         match self {
             Self::Text(_) => None,
@@ -123,17 +140,6 @@ impl Draft {
             Part::Text(text) => text.contains('\n'),
             _ => false,
         })
-    }
-
-    pub(in crate::native) fn line_count(&self) -> usize {
-        self.parts
-            .iter()
-            .map(|part| match part {
-                Part::Text(text) => text.bytes().filter(|&b| b == b'\n').count(),
-                _ => 0,
-            })
-            .sum::<usize>()
-            + 1
     }
 
     fn total_stops(&self) -> usize {
@@ -290,6 +296,31 @@ impl Draft {
 
     pub(in crate::native) fn end(&mut self) {
         self.caret = self.total_stops();
+    }
+
+    pub(in crate::native) fn set_caret(&mut self, stop: usize) {
+        self.caret = stop.min(self.total_stops());
+    }
+
+    pub(in crate::native) fn part(&self, index: usize) -> Option<&Part> {
+        self.parts.get(index)
+    }
+
+    pub(in crate::native) fn remove_part(&mut self, part_index: usize) -> bool {
+        if part_index >= self.parts.len() {
+            return false;
+        }
+        let mut stops_before = 0usize;
+        for part in &self.parts[..part_index] {
+            stops_before += part.stops();
+        }
+        let removed_stops = self.parts[part_index].stops();
+        self.parts.remove(part_index);
+        if self.caret > stops_before {
+            self.caret = self.caret.saturating_sub(removed_stops).max(stops_before);
+        }
+        self.normalize();
+        true
     }
 
     pub(in crate::native) fn clear(&mut self) {
@@ -475,72 +506,209 @@ impl Draft {
         self.insert_part(part);
     }
 
-    /// Builds visible lines and caret `(row, col)` for the boxed composer.
-    pub(in crate::native) fn composer(
-        &self,
-        width: usize,
-        max_rows: usize,
-    ) -> (Vec<String>, usize, usize) {
+    /// Computes wrapped inline lines, chip hit regions, and caret cell coordinates.
+    pub(in crate::native) fn layout_inline(&self, width: usize, max_rows: usize) -> InlineLayout {
+        let width = width.max(4);
         let max_rows = max_rows.max(1);
-        let mut lines: Vec<Vec<(String, usize)>> = vec![Vec::new()];
-        let mut caret_line = 0usize;
-        let mut caret_index = 0usize;
+        let mut all_lines: Vec<InlineLine> = vec![InlineLine::default()];
+        let mut col = 0usize;
         let mut stop = 0usize;
+        let mut caret_line = 0usize;
+        let mut caret_col = 0usize;
+        let mut caret_found = false;
 
-        for part in &self.parts {
+        for (part_index, part) in self.parts.iter().enumerate() {
             match part {
                 Part::Text(text) => {
                     for grapheme in text.graphemes(true) {
                         if stop == self.caret {
-                            caret_line = lines.len() - 1;
-                            caret_index = lines[caret_line].len();
+                            caret_line = all_lines.len() - 1;
+                            caret_col = col;
+                            caret_found = true;
                         }
                         if grapheme == "\n" {
-                            lines.push(Vec::new());
-                        } else {
-                            let w = grapheme.width();
-                            lines.last_mut().unwrap().push((grapheme.to_owned(), w));
+                            all_lines.last_mut().unwrap().end_stop = stop;
+                            all_lines.push(InlineLine {
+                                start_stop: stop + 1,
+                                end_stop: stop + 1,
+                                ..Default::default()
+                            });
+                            col = 0;
+                            stop += 1;
+                            continue;
                         }
+                        let w = grapheme.width().max(1);
+                        if col + w > width && col > 0 {
+                            all_lines.last_mut().unwrap().end_stop = stop;
+                            all_lines.push(InlineLine {
+                                start_stop: stop,
+                                end_stop: stop,
+                                ..Default::default()
+                            });
+                            col = 0;
+                            if stop == self.caret {
+                                caret_line = all_lines.len() - 1;
+                                caret_col = 0;
+                            }
+                        }
+                        let line = all_lines.last_mut().unwrap();
+                        line.spans.push(InlineSpan {
+                            text: grapheme.to_owned(),
+                            col,
+                            width: w,
+                            kind: InlineKind::Text { stop },
+                        });
+                        line.stops.push((col, w, stop));
+                        col += w;
                         stop += 1;
+                        line.end_stop = stop;
                     }
                 }
                 other => {
-                    if stop == self.caret {
-                        caret_line = lines.len() - 1;
-                        caret_index = lines[caret_line].len();
+                    let raw_label = other.chip_text().unwrap_or_default();
+                    let close_text = "× ";
+                    let close_w = close_text.width();
+                    let max_body_w = width.saturating_sub(close_w).max(2);
+                    let mut body_label = raw_label;
+                    if body_label.width() + 2 > max_body_w {
+                        let target = max_body_w.saturating_sub(3);
+                        let mut clipped = String::new();
+                        let mut used = 0usize;
+                        for g in body_label.graphemes(true) {
+                            let gw = g.width();
+                            if used + gw > target {
+                                break;
+                            }
+                            clipped.push_str(g);
+                            used += gw;
+                        }
+                        clipped.push('…');
+                        body_label = clipped;
                     }
-                    let label = other.chip_label().unwrap_or_default();
-                    let w = label.width();
-                    lines.last_mut().unwrap().push((label, w));
+                    let body_text = format!(" {body_label} ");
+                    let body_w = body_text.width();
+                    let chip_w = body_w + close_w;
+
+                    if col + chip_w > width && col > 0 {
+                        all_lines.last_mut().unwrap().end_stop = stop;
+                        all_lines.push(InlineLine {
+                            start_stop: stop,
+                            end_stop: stop,
+                            ..Default::default()
+                        });
+                        col = 0;
+                    }
+                    if stop == self.caret {
+                        caret_line = all_lines.len() - 1;
+                        caret_col = col;
+                        caret_found = true;
+                    }
+                    let line = all_lines.last_mut().unwrap();
+                    line.spans.push(InlineSpan {
+                        text: body_text,
+                        col,
+                        width: body_w,
+                        kind: InlineKind::ChipBody {
+                            part: part_index,
+                            stop,
+                        },
+                    });
+                    line.spans.push(InlineSpan {
+                        text: close_text.to_owned(),
+                        col: col + body_w,
+                        width: close_w,
+                        kind: InlineKind::ChipClose {
+                            part: part_index,
+                            stop,
+                        },
+                    });
+                    line.stops.push((col, chip_w, stop));
+                    col += chip_w;
                     stop += 1;
+                    line.end_stop = stop;
                 }
             }
         }
-        if stop == self.caret {
-            caret_line = lines.len() - 1;
-            caret_index = lines[caret_line].len();
+        if !caret_found {
+            caret_line = all_lines.len() - 1;
+            caret_col = col.min(width.saturating_sub(1));
         }
 
-        let start = caret_line
+        let total_lines = all_lines.len();
+        let scroll_top = caret_line
             .saturating_sub(max_rows - 1)
-            .min(lines.len().saturating_sub(max_rows));
-        let mut caret_col = 0usize;
-        let rendered = lines
-            .iter()
-            .enumerate()
-            .skip(start)
+            .min(total_lines.saturating_sub(max_rows));
+        let lines = all_lines
+            .into_iter()
+            .skip(scroll_top)
             .take(max_rows)
-            .map(|(row, tokens)| {
-                if row == caret_line {
-                    let (shown, col) = slice_tokens(tokens, caret_index, width);
-                    caret_col = col;
-                    shown
-                } else {
-                    clip_tokens(tokens, width)
-                }
-            })
             .collect();
-        (rendered, caret_line - start, caret_col)
+
+        InlineLayout {
+            lines,
+            total_lines,
+            caret_row: caret_line.saturating_sub(scroll_top),
+            caret_col: caret_col.min(width.saturating_sub(1)),
+            caret_stop: self.caret,
+        }
+    }
+
+    pub(in crate::native) fn wrapped_line_count(&self, width: usize) -> usize {
+        self.layout_inline(width, 4).total_lines.max(1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) enum InlineKind {
+    Text { stop: usize },
+    ChipBody { part: usize, stop: usize },
+    ChipClose { part: usize, stop: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) struct InlineSpan {
+    pub text: String,
+    pub col: usize,
+    pub width: usize,
+    pub kind: InlineKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::native) struct InlineLine {
+    pub spans: Vec<InlineSpan>,
+    pub stops: Vec<(usize, usize, usize)>,
+    pub start_stop: usize,
+    pub end_stop: usize,
+}
+
+impl InlineLine {
+    pub(in crate::native) fn stop_at_col(&self, target_col: usize) -> usize {
+        for &(col, width, stop) in &self.stops {
+            if target_col < col + width {
+                // Click on right half of a narrow char advances caret after it.
+                if width > 1 && target_col >= col + width / 2 {
+                    return stop + 1;
+                }
+                return stop;
+            }
+        }
+        self.end_stop
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::native) struct InlineLayout {
+    pub lines: Vec<InlineLine>,
+    pub total_lines: usize,
+    pub caret_row: usize,
+    pub caret_col: usize,
+    pub caret_stop: usize,
+}
+
+impl InlineLayout {
+    pub(in crate::native) fn stop_at(&self, vis_row: usize, target_col: usize) -> Option<usize> {
+        let line = self.lines.get(vis_row)?;
+        Some(line.stop_at_col(target_col))
     }
 }
 
@@ -733,64 +901,40 @@ impl Draft {
     }
 }
 
-fn slice_tokens(tokens: &[(String, usize)], caret: usize, width: usize) -> (String, usize) {
-    if width == 0 {
-        return (String::new(), 0);
-    }
-    let mut start = caret.min(tokens.len());
-    let mut caret_col = 0usize;
-    while let Some((_, w)) = start.checked_sub(1).and_then(|i| tokens.get(i)) {
-        if caret_col + *w >= width {
-            break;
-        }
-        caret_col += *w;
-        start -= 1;
-    }
-    let mut shown = String::new();
-    let mut used = 0usize;
-    for (token, w) in &tokens[start..] {
-        if used + *w > width {
-            if used == 0 {
-                shown.push_str(&clip_graphemes(token, width));
-            }
-            break;
-        }
-        shown.push_str(token);
-        used += *w;
-    }
-    (shown, caret_col)
-}
-
-fn clip_tokens(tokens: &[(String, usize)], width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for (token, w) in tokens {
-        if used + *w > width {
-            break;
-        }
-        out.push_str(token);
-        used += *w;
-    }
-    out
-}
-
-fn clip_graphemes(text: &str, width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for grapheme in text.graphemes(true) {
-        let w = grapheme.width();
-        if used + w > width {
-            break;
-        }
-        out.push_str(grapheme);
-        used += w;
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tui12_08_inline_draft_layout_and_click() {
+        let mut d = Draft::default();
+        d.insert("a界b ");
+        d.paste(&"line\n".repeat(10));
+        d.insert(" end");
+        let l = d.layout_inline(60, 4);
+        assert_eq!(l.lines.len(), 1);
+        // "a" at col 0 (w=1), "界" at col 1 (w=2), "b" at col 3 (w=1)
+        assert_eq!(l.stop_at(0, 0), Some(0));
+        assert_eq!(l.stop_at(0, 1), Some(1));
+        assert_eq!(l.stop_at(0, 3), Some(2));
+        // Distinct chip body and close spans
+        assert!(
+            l.lines[0]
+                .spans
+                .iter()
+                .any(|s| matches!(s.kind, InlineKind::ChipBody { part: 1, .. }))
+        );
+        assert!(
+            l.lines[0]
+                .spans
+                .iter()
+                .any(|s| matches!(s.kind, InlineKind::ChipClose { part: 1, .. }))
+        );
+        // Removing chip part 1 preserves surrounding text intact
+        assert!(d.remove_part(1));
+        assert_eq!(d.chips(), 0);
+        assert_eq!(d.plain(), "a界b  end");
+    }
 
     #[test]
     fn tui12_03_middle() {
