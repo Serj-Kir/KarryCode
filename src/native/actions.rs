@@ -538,11 +538,15 @@ impl Agent<'_> {
                         .as_str()
                         .filter(|p| !p.is_empty())
                         .unwrap_or(".");
+                    let op_key = self.keys.next_op();
                     safe_path(directory, path).and_then(|cwd| {
                         ensure!(cwd.is_dir(), "Expected a directory inside the project");
                         let (command, detail) = tasks::shell(script)?;
                         command_in_chat(
                             &mut self.screen,
+                            &self.history,
+                            label,
+                            op_key,
                             CommandRequest {
                                 root: directory,
                                 cwd: &cwd,
@@ -625,6 +629,7 @@ impl Agent<'_> {
                         .as_str()
                         .filter(|p| !p.is_empty())
                         .unwrap_or(".");
+                    let op_key = self.keys.next_op();
                     safe_path(directory, path).and_then(|cwd| {
                         ensure!(cwd.is_dir(), "Expected a directory inside the project");
                         if task.is_empty() {
@@ -636,6 +641,9 @@ impl Agent<'_> {
                         let (command, detail) = tasks::task(&cwd, task)?;
                         command_in_chat(
                             &mut self.screen,
+                            &self.history,
+                            label,
+                            op_key,
                             CommandRequest {
                                 root: directory,
                                 cwd: &cwd,
@@ -826,8 +834,36 @@ fn isolation_reason(error: &anyhow::Error) -> String {
         .collect()
 }
 
+fn clone_command(process: &std::process::Command) -> std::process::Command {
+    let mut cloned = std::process::Command::new(process.get_program());
+    cloned.args(process.get_args());
+    for (key, value) in process.get_envs() {
+        match value {
+            Some(val) => {
+                cloned.env(key, val);
+            }
+            None => {
+                cloned.env_remove(key);
+            }
+        }
+    }
+    cloned
+}
+
+fn can_launch_after_probe(
+    probe: &events::Probe,
+    expected: events::OpKey,
+    cancel: &AtomicBool,
+    approved: bool,
+) -> bool {
+    approved && !cancel.load(Ordering::Relaxed) && probe.is_accepted() && probe.key() == expected
+}
+
 fn command_in_chat(
     screen: &mut ui::Screen,
+    history: &[Message],
+    model_label: &str,
+    op_key: events::OpKey,
     request: CommandRequest<'_>,
     undo: &mut Option<changes::Batch>,
 ) -> Result<String> {
@@ -839,22 +875,36 @@ fn command_in_chat(
         detail,
         timeout,
     } = request;
-    let relative = cwd.strip_prefix(root.canonicalize()?)?;
-    let cancel = AtomicBool::new(false);
-    let sandbox = std::thread::scope(|scope| {
-        let process = &process;
-        let worker = scope.spawn(move || {
-            let workspace = sandbox::Workspace::prepare(root)?;
-            workspace.probe(relative, process)?;
-            Ok(workspace)
-        });
-        screen.wait_for_tool(
-            tr!("Проверяю песочницу", "Checking isolation"),
-            &cancel,
-            worker,
-        )
-    })?;
-    if cancel.load(Ordering::Relaxed) {
+    let relative = cwd.strip_prefix(root.canonicalize()?)?.to_path_buf();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut probe = events::Probe::new(op_key);
+    let (tx, rx) = mpsc::channel::<(events::OpKey, Result<sandbox::Workspace>)>();
+    let probe_root = root.to_path_buf();
+    let probe_rel = relative.clone();
+    let probe_cmd = clone_command(&process);
+    let probe_cancel = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        let outcome = sandbox::Workspace::prepare_cancellable(&probe_root, &probe_cancel).and_then(
+            |workspace| {
+                workspace.probe_cancellable(&probe_rel, &probe_cmd, &probe_cancel)?;
+                Ok(workspace)
+            },
+        );
+        let _ = tx.send((op_key, outcome));
+    });
+    let Some(sandbox) = screen.wait_for_probe(
+        history,
+        model_label,
+        root,
+        tr!("Проверяю песочницу", "Checking isolation"),
+        &mut probe,
+        &cancel,
+        rx,
+    )?
+    else {
+        return Ok(tr!("Команда отменена.", "Command canceled.").into());
+    };
+    if cancel.load(Ordering::Relaxed) || !probe.is_accepted() {
         return Ok(tr!("Команда отменена.", "Command canceled.").into());
     }
     let mode = match &sandbox {
@@ -869,8 +919,8 @@ fn command_in_chat(
             isolation_reason(error)
         ),
     };
-    if (sandbox.is_err() || screen.permission_mode() == permissions::Mode::Ask)
-        && !screen.review(
+    let approved = if sandbox.is_err() || screen.permission_mode() == permissions::Mode::Ask {
+        screen.review(
             if sandbox.is_err() {
                 tr!("Запустить без изоляции?", "Run without isolation?")
             } else {
@@ -885,20 +935,25 @@ fn command_in_chat(
                 detail
             ),
         )?
-    {
-        return Ok(if sandbox.is_err() {
+    } else {
+        true
+    };
+    if !can_launch_after_probe(&probe, op_key, &cancel, approved) {
+        return Ok(if !approved && sandbox.is_err() {
             tr!(
                 "Запуск без изоляции отклонён. Для проверки файлов используй встроенные read, search или glob.",
                 "Running without isolation was declined. Use built-in read, search, or glob to inspect project files."
             )
         } else {
             tr!("Команда отменена.", "Command canceled.")
-        }.into());
+        }
+        .into());
     }
     let container = sandbox.ok();
     let mut output = std::thread::scope(|scope| {
         let sandbox = container.as_ref();
-        let cancel = &cancel;
+        let cancel = cancel.as_ref();
+        let relative = relative.as_path();
         let worker = scope.spawn(move || match sandbox {
             Some(workspace) => workspace.execute(relative, &process, timeout, cancel),
             None => tasks::execute_cancellable(process, cwd, timeout, cancel),
@@ -952,4 +1007,85 @@ pub(super) fn review_changes(
     }
     *undo = Some(batch.apply()?);
     Ok(tr!("Изменения применены.", "Changes applied.").into())
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier, atomic::AtomicUsize};
+
+    #[test]
+    fn tui12_06_instant_slow_and_uninterruptible_probe_never_launches_after_cancel() {
+        let launches = Arc::new(AtomicUsize::new(0));
+        let key = events::OpKey {
+            session: 42,
+            turn: 1,
+            op: 1,
+        };
+
+        // 1. Instant success (< 300ms): not shown, accepted, still gated by approval
+        let mut p1 = events::Probe::new(key);
+        let c1 = AtomicBool::new(false);
+        assert!(!p1.visible(50));
+        assert!(p1.accept(key));
+        // Ask mode declined -> 0 launches
+        if can_launch_after_probe(&p1, key, &c1, false) {
+            launches.fetch_add(1, Ordering::SeqCst);
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        // Approved -> 1 launch
+        if can_launch_after_probe(&p1, key, &c1, true) {
+            launches.fetch_add(1, Ordering::SeqCst);
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        // 2. Slow failure (> 300ms): visible status, non-isolated declined -> 0 new launches
+        let k2 = events::OpKey { op: 2, ..key };
+        let mut p2 = events::Probe::new(k2);
+        let c2 = AtomicBool::new(false);
+        assert!(p2.visible(350));
+        assert!(p2.accept(k2));
+        if can_launch_after_probe(&p2, k2, &c2, false) {
+            launches.fetch_add(1, Ordering::SeqCst);
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        // 3. Uninterruptible background probe cancelled via Esc -> late result ignored, 0 new launches
+        let k3 = events::OpKey { op: 3, ..key };
+        let mut p3 = events::Probe::new(k3);
+        let c3 = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(2));
+        let (tx, rx) = mpsc::channel();
+        let b_bg = Arc::clone(&barrier);
+        let worker = std::thread::spawn(move || {
+            // Simulates an uninterruptible OS call that finishes after cancel
+            b_bg.wait();
+            let _ = tx.send((k3, Ok::<(), &str>(())));
+        });
+        assert!(p3.visible(310));
+        p3.cancel();
+        c3.store(true, Ordering::Relaxed);
+        assert!(!p3.visible(400));
+        // Release the uninterruptible probe after cancel
+        barrier.wait();
+        let (late_key, _late_res) = rx.recv().unwrap();
+        let accepted = p3.accept(late_key);
+        assert!(!accepted);
+        if accepted && can_launch_after_probe(&p3, k3, &c3, true) {
+            launches.fetch_add(1, Ordering::SeqCst);
+        }
+        worker.join().unwrap();
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        // 4. Stale/mismatched key from another turn -> rejected, 0 new launches
+        let k4 = events::OpKey { op: 4, ..key };
+        let mut p4 = events::Probe::new(k4);
+        let c4 = AtomicBool::new(false);
+        let stale = events::OpKey { turn: 0, ..k4 };
+        assert!(!p4.accept(stale));
+        if can_launch_after_probe(&p4, k4, &c4, true) {
+            launches.fetch_add(1, Ordering::SeqCst);
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+    }
 }

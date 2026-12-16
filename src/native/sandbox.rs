@@ -21,11 +21,20 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    #[allow(dead_code)]
     pub fn prepare(root: &Path) -> Result<Self> {
+        Self::prepare_cancellable(root, &AtomicBool::new(false))
+    }
+
+    pub fn prepare_cancellable(root: &Path, cancel: &AtomicBool) -> Result<Self> {
+        ensure!(
+            !cancel.load(std::sync::atomic::Ordering::Relaxed),
+            tr!("Команда отменена.", "Command canceled.")
+        );
         let temp = crate::platform::private_dir()?;
         let work = temp.path().join("work");
         fs::create_dir(&work)?;
-        let before = snapshot(root, Some(&work))?;
+        let before = snapshot(root, Some(&work), Some(cancel))?;
         Ok(Self { temp, before })
     }
 
@@ -105,16 +114,29 @@ impl Workspace {
         }
     }
 
+    #[allow(dead_code)]
     pub fn probe(&self, relative: &Path, command: &Command) -> Result<()> {
+        self.probe_cancellable(relative, command, &AtomicBool::new(false))
+    }
+
+    pub fn probe_cancellable(
+        &self,
+        relative: &Path,
+        command: &Command,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        ensure!(
+            !cancel.load(std::sync::atomic::Ordering::Relaxed),
+            tr!("Команда отменена.", "Command canceled.")
+        );
         #[cfg(windows)]
-        return windows::probe(self.temp.path(), relative, command);
+        return windows::probe_cancellable(self.temp.path(), relative, command, cancel, 15, false);
         #[cfg(unix)]
         {
             let _ = command;
             let mut probe = linux_command(self.temp.path(), relative)?;
             probe.arg("/bin/true");
-            let result =
-                tasks::execute_cancellable(probe, self.temp.path(), 3, &AtomicBool::new(false))?;
+            let result = tasks::execute_cancellable(probe, self.temp.path(), 3, cancel)?;
             ensure!(
                 result.success,
                 "Bubblewrap isolation is unavailable: {}",
@@ -126,7 +148,7 @@ impl Workspace {
 
     pub fn changes(&self) -> Result<Vec<Change>> {
         let work = self.temp.path().join("work");
-        let after = snapshot(&work, None)?;
+        let after = snapshot(&work, None, None)?;
         let mut changes = Vec::new();
         for (path, before) in &self.before {
             let updated = after.get(path);
@@ -148,13 +170,16 @@ impl Workspace {
     }
 }
 
-fn snapshot(root: &Path, copy_to: Option<&Path>) -> Result<Snapshot> {
+fn snapshot(root: &Path, copy_to: Option<&Path>, cancel: Option<&AtomicBool>) -> Result<Snapshot> {
     let mut text = Snapshot::new();
     let mut pending = vec![PathBuf::new()];
     let mut total = 0u64;
     let mut entries = 0usize;
     while let Some(relative) = pending.pop() {
         for result in fs::read_dir(root.join(&relative))? {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                anyhow::bail!(tr!("Команда отменена.", "Command canceled."));
+            }
             let entry = result?;
             let path = relative.join(entry.file_name());
             let metadata = fs::symlink_metadata(entry.path())?;
@@ -271,7 +296,7 @@ mod tests {
         fs::create_dir(&stage)?;
         fs::write(root.path().join("notes.txt"), "before")?;
         fs::write(root.path().join(".env"), "synthetic")?;
-        let before = snapshot(root.path(), Some(&stage))?;
+        let before = snapshot(root.path(), Some(&stage), None)?;
         assert!(!stage.join(".env").exists());
         fs::write(stage.join("notes.txt"), "changed")?;
         let workspace = Workspace { temp, before };

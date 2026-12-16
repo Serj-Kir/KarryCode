@@ -659,7 +659,7 @@ pub(in crate::native) fn parse(line: &str) -> Option<(&'static str, &str)> {
     def.accepts_arg(arg).then_some((def.key, arg))
 }
 
-pub(in crate::native) fn route<'a>(line: &'a str, scope: Scope) -> Option<(&'static str, &'a str)> {
+pub(in crate::native) fn route(line: &str, scope: Scope) -> Option<(&'static str, &str)> {
     let (key, arg) = parse(line)?;
     let def = DEFS.iter().find(|def| def.key == key)?;
     scope.allows(def).then_some((key, arg))

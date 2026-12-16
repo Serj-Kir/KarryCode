@@ -232,6 +232,7 @@ fn env_block(work: &Path, isolated_extension: bool) -> Vec<u16> {
     env
 }
 
+#[allow(dead_code)]
 pub(super) fn probe(temp: &Path, relative: &Path, command: &Command) -> Result<()> {
     probe_cancellable(temp, relative, command, &AtomicBool::new(false), 15, false)
 }
@@ -244,6 +245,10 @@ pub(super) fn probe_cancellable(
     timeout: u64,
     extension: bool,
 ) -> Result<()> {
+    ensure!(
+        !cancel.load(std::sync::atomic::Ordering::Relaxed),
+        tr!("Проверка изоляции отменена", "Isolation probe canceled")
+    );
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let exe = executable(command)?;
     let first = probe_executable(temp, relative, &exe, cancel, timeout.min(5));

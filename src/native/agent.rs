@@ -31,6 +31,7 @@ pub(super) struct Agent<'a> {
     pub(super) plan: work_plan::WorkPlan,
     pub(super) choice: Option<model_config::Choice>,
     pub(super) efforts: effort::Efforts,
+    pub(super) keys: events::KeyGen,
     pub(super) results: project_tools::Results,
     pub(super) creator: extensions::Creator,
     pub(super) authoring: bool,
@@ -294,6 +295,7 @@ impl<'a> Agent<'a> {
             wire_route,
             workspace,
             efforts,
+            keys: events::KeyGen::new(),
             directory: current_directory,
             #[cfg(windows)]
             desktop,
@@ -588,8 +590,9 @@ impl<'a> Agent<'a> {
                     &self.wire,
                     &check_tools,
                 );
-                if precheck.is_err() && !compact::needed(&turn_provider, &precheck) {
-                    let error = precheck.unwrap_err();
+                if !compact::needed(&turn_provider, &precheck)
+                    && let Err(error) = precheck
+                {
                     self.history.pop();
                     chat_error(
                         &mut self.history,
@@ -603,6 +606,7 @@ impl<'a> Agent<'a> {
                 }
             }
             self.resume_turn = false;
+            self.keys.next_turn();
             self.screen.begin_turn(submitted_at);
 
             let settings_changed = self.run_turn(&turn_resolved, &label)?;

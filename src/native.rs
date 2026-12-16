@@ -22,6 +22,7 @@ mod compact;
 mod desktop;
 mod draft;
 mod effort;
+mod events;
 pub(crate) mod extensions;
 mod files;
 mod headless;

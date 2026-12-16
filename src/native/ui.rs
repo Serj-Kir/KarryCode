@@ -459,6 +459,7 @@ pub struct Screen {
     submitted_draft: Option<Draft>,
     saved_draft: Option<Draft>,
     notice: Notice,
+    probe_status: Option<String>,
     scroll: usize,
     details: bool,
     queued: Option<Draft>,
@@ -551,6 +552,7 @@ impl Screen {
             submitted_draft: None,
             saved_draft: None,
             notice: Notice::default(),
+            probe_status: None,
             scroll: 0,
             details: false,
             queued: None,
@@ -673,6 +675,7 @@ impl Screen {
         self.turn = None;
         self.input_estimate = None;
         self.notice.clear();
+        self.probe_status = None;
         self.draft.clear();
         self.submitted_draft = None;
         self.saved_draft = None;
@@ -1430,7 +1433,10 @@ impl Screen {
             };
 
         let streaming = pending.is_some();
-        let notice = self.notice.text().to_owned();
+        let notice = self
+            .probe_status
+            .clone()
+            .unwrap_or_else(|| self.notice.text().to_owned());
         let menu = self.menu(directory);
         let mut menu_rows = menu.len().clamp(1, MENU_LIMIT);
         menu_rows = menu_rows.min(height.saturating_sub(header_height + 7).max(1));
@@ -2424,6 +2430,204 @@ impl Screen {
             return Ok(());
         }
         self.draw(history, None, model, directory)
+    }
+
+    /// Waits for a scoped isolation probe without covering the screen with a modal.
+    /// Shows a single status line above the composer after 300 ms while keeping typing,
+    /// pasting, scrolling, F6 permissions, and Esc cancellation active.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn wait_for_probe<T: Send + 'static>(
+        &mut self,
+        history: &[Message],
+        model: &str,
+        directory: &Path,
+        label: &str,
+        probe: &mut super::events::Probe,
+        cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        receiver: std::sync::mpsc::Receiver<(super::events::OpKey, T)>,
+    ) -> Result<Option<T>> {
+        if self.headless.is_some() {
+            return match receiver.recv() {
+                Ok((key, value)) => Ok(probe.accept(key).then_some(value)),
+                Err(_) => Ok(None),
+            };
+        }
+        let started = Instant::now();
+        let mut shown = false;
+        let status_text = trf!(
+            "{} · F6 — разрешения · Esc — отменить",
+            "{} · F6 permissions · Esc to cancel",
+            label
+        );
+        loop {
+            match receiver.try_recv() {
+                Ok((key, value)) => {
+                    self.probe_status = None;
+                    if shown {
+                        self.draw(history, None, model, directory)?;
+                    }
+                    return Ok(probe.accept(key).then_some(value));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.probe_status = None;
+                    if shown {
+                        self.draw(history, None, model, directory)?;
+                    }
+                    return Ok(None);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            if !shown && probe.visible(elapsed_ms) {
+                shown = true;
+                self.probe_status = Some(status_text.clone());
+                self.draw(history, None, model, directory)?;
+            }
+
+            if !event::poll(Duration::from_millis(40))? {
+                continue;
+            }
+            let ev = event::read()?;
+            if ignored_event(&ev) {
+                continue;
+            }
+            let mut redraw = false;
+            match ev {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::Esc => {
+                            probe.cancel();
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            self.probe_status = None;
+                            self.draw(history, None, model, directory)?;
+                            return Ok(None);
+                        }
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            if !self.copy_selection() {
+                                probe.cancel();
+                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                self.probe_status = None;
+                                self.draw(history, None, model, directory)?;
+                                return Ok(None);
+                            }
+                            redraw = true;
+                        }
+                        KeyCode::F(6) => {
+                            self.permissions_menu()?;
+                            redraw = true;
+                        }
+                        KeyCode::F(2) => {
+                            self.selection = None;
+                            self.details = !self.details;
+                            redraw = true;
+                        }
+                        KeyCode::F(3) => {
+                            self.selection = None;
+                            self.reasoning_details = !self.reasoning_details;
+                            redraw = true;
+                        }
+                        _ if newline_key(key) => {
+                            self.draft.insert("\n");
+                            redraw = true;
+                        }
+                        #[cfg(windows)]
+                        KeyCode::F(7) => {
+                            self.paste_clipboard();
+                            redraw = true;
+                        }
+                        #[cfg(windows)]
+                        KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.paste_clipboard();
+                            redraw = true;
+                        }
+                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            self.scroll = self.scroll.saturating_add(5);
+                            redraw = true;
+                        }
+                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            self.scroll = self.scroll.saturating_sub(5);
+                            redraw = true;
+                        }
+                        KeyCode::PageUp => {
+                            self.scroll = self.scroll.saturating_add(10);
+                            redraw = true;
+                        }
+                        KeyCode::PageDown => {
+                            self.scroll = self.scroll.saturating_sub(10);
+                            redraw = true;
+                        }
+                        KeyCode::Left => {
+                            self.draft.left();
+                            redraw = true;
+                        }
+                        KeyCode::Right => {
+                            self.draft.right();
+                            redraw = true;
+                        }
+                        KeyCode::Home => {
+                            self.draft.home();
+                            redraw = true;
+                        }
+                        KeyCode::End => {
+                            self.draft.end();
+                            redraw = true;
+                        }
+                        KeyCode::Backspace => {
+                            self.draft.backspace();
+                            redraw = true;
+                        }
+                        KeyCode::Delete => {
+                            self.draft.delete();
+                            redraw = true;
+                        }
+                        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.home();
+                            redraw = true;
+                        }
+                        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.end();
+                            redraw = true;
+                        }
+                        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.kill_to_start();
+                            redraw = true;
+                        }
+                        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.kill_to_end();
+                            redraw = true;
+                        }
+                        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.kill_word();
+                            redraw = true;
+                        }
+                        KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
+                            let mut buf = [0u8; 4];
+                            self.draft.insert(ch.encode_utf8(&mut buf));
+                            redraw = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Paste(text) => {
+                    self.selection = None;
+                    self.paste_prompt(&text);
+                    redraw = true;
+                }
+                Event::Mouse(mouse) => {
+                    self.chat_mouse(mouse);
+                    redraw = true;
+                }
+                Event::Resize(_, _) => {
+                    redraw = true;
+                }
+                _ => {}
+            }
+            if redraw {
+                self.draw(history, None, model, directory)?;
+            }
+        }
     }
 
     pub fn wait_for_tool<T>(
@@ -3890,6 +4094,7 @@ mod tests {
             submitted_draft: None,
             saved_draft: None,
             notice: Notice::default(),
+            probe_status: None,
             scroll: 0,
             details: false,
             queued: None,

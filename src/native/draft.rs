@@ -303,8 +303,7 @@ impl Draft {
         for index in 0..self.parts.len() {
             match &mut self.parts[index] {
                 Part::Text(text) => {
-                    let mut indices = text.grapheme_indices(true).peekable();
-                    while let Some((start, grapheme)) = indices.next() {
+                    for (start, grapheme) in text.grapheme_indices(true) {
                         if remaining == 0 {
                             let end = start + grapheme.len();
                             text.drain(start..end);
