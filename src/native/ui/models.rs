@@ -1,4 +1,7 @@
-use super::{Editor, Line, Screen, Style, normalize_key, read_ui_event, render, text_key};
+use super::{
+    Editor, Line, PanelClick, PanelTarget, Screen, Style, normalize_key, read_ui_event, render,
+    text_key,
+};
 use crate::native::{
     Reasoning, endpoint,
     models::{
@@ -7,9 +10,8 @@ use crate::native::{
     },
 };
 use anyhow::Result;
-use crossterm::{
-    event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
-    terminal,
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -63,25 +65,15 @@ fn cycle_vision(current: Option<bool>, left: bool) -> Option<bool> {
 }
 
 fn marked(text: &str, selected: bool) -> Line {
-    let mut line = Line::of(if selected { " › " } else { "   " }, Style::brand());
-    line.push(
-        text,
-        if selected {
-            Style::brand().bold()
-        } else {
-            Style::fg(render::FG)
-        },
-    );
-    line
-}
-
-fn panel_width() -> Result<usize> {
-    let width = usize::from(terminal::size()?.0);
-    Ok(width
-        .saturating_sub(8)
-        .clamp(36, 96)
-        .min(width)
-        .saturating_sub(4))
+    if selected {
+        let mut line = Line::of(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
+        line.push(text, Style::brand().with_bg(render::CHIP_BG).bold());
+        line
+    } else {
+        let mut line = Line::of("   ", Style::plain());
+        line.push(text, Style::fg(render::FG));
+        line
+    }
 }
 
 fn form_lines(
@@ -134,10 +126,6 @@ fn form_lines(
         })
         .collect();
     (lines, cursor)
-}
-
-fn visible_rows() -> Result<usize> {
-    Ok(usize::from(terminal::size()?.1).saturating_sub(4).max(2))
 }
 
 fn scroll_to(row: usize, current: usize, lines: usize, visible: usize) -> usize {
@@ -304,6 +292,7 @@ impl Screen {
         };
         let mut without_key = false;
         let mut error = None;
+        let mut click = PanelClick::default();
         loop {
             let same_route = saved.is_some_and(|provider| {
                 endpoint(url.text().trim()).is_ok_and(|url| url == provider.url)
@@ -334,7 +323,7 @@ impl Screen {
                 ),
                 ("API key", Field::Secret(&key, hint)),
             ];
-            let (mut lines, cursor) = form_lines(&fields, focus, panel_width()?);
+            let (mut lines, cursor) = form_lines(&fields, focus, self.panel_inner_width()?);
             if let Some(message) = &error {
                 lines.push(Line::of(format!(" ! {message}"), Style::fg(render::WARN)));
             }
@@ -348,13 +337,13 @@ impl Screen {
                 },
                 if onboarding {
                     tr!(
-                        " Tab · ←→ протокол · F4 без ключа · Enter далее · Esc ",
-                        " Tab · ←→ protocol · F4 no key · Enter next · Esc "
+                        "Tab · ←→ протокол · F4 без ключа · Enter далее · Esc",
+                        "Tab · ←→ protocol · F4 no key · Enter next · Esc"
                     )
                 } else {
                     tr!(
-                        " Tab · ←→ протокол · F4 без ключа · Enter сохранить · Esc ",
-                        " Tab · ←→ protocol · F4 no key · Enter save · Esc "
+                        "Tab · ←→ протокол · F4 без ключа · Enter сохранить · Esc",
+                        "Tab · ←→ protocol · F4 no key · Enter save · Esc"
                     )
                 },
                 &lines,
@@ -365,21 +354,30 @@ impl Screen {
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::ScrollUp => focus = (focus + fields.len() - 1) % fields.len(),
                     MouseEventKind::ScrollDown => focus = (focus + 1) % fields.len(),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let _ = click.down(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some(row) = panel.hit(mouse.column, mouse.row)
-                            && row < fields.len()
-                        {
-                            if row == 1 && focus == 1 {
-                                protocol = protocol.next(false);
-                                key.clear();
-                                without_key = false;
-                            } else {
-                                focus = row;
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Close) => return Ok(None),
+                            Some(PanelTarget::Row(row)) if row < fields.len() => {
+                                if row == 1 && focus == 1 {
+                                    protocol = protocol.next(false);
+                                    key.clear();
+                                    without_key = false;
+                                } else {
+                                    focus = row;
+                                }
                             }
+                            _ => {}
                         }
                     }
                     _ => {}
                 },
+                Event::Resize(_, _) => click.invalidate(),
                 Event::Key(event) if event.kind != KeyEventKind::Release => {
                     let event = normalize_key(event);
                     match event.code {
@@ -495,6 +493,7 @@ impl Screen {
             .position(|(_, index, _)| Some(*index) == active)
             .unwrap_or(0);
         let mut scroll = 0;
+        let mut click = PanelClick::default();
         loop {
             let mut lines = Vec::new();
             let mut group = None;
@@ -537,12 +536,16 @@ impl Screen {
                     Style::dim(),
                 ));
             }
-            scroll = scroll_to(focus, scroll, lines.len(), visible_rows()?);
+            scroll = scroll_to(focus, scroll, lines.len(), self.panel_visible_cap()?);
             let panel = self.draw_panel(
                 tr!("Модели", "Models"),
-                tr!(" A добавить · F4 каталог · F5 авто · E правка · D удалить · T тест · Enter выбрать ",
-                    " A add · F4 catalog · F5 auto · E edit · D delete · T test · Enter select "),
-                &lines, scroll, None,
+                tr!(
+                    "A добавить · F4 каталог · F5 авто · E правка · D удалить · T тест · Enter выбрать",
+                    "A add · F4 catalog · F5 auto · E edit · D delete · T test · Enter select"
+                ),
+                &lines,
+                scroll,
+                None,
             )?;
             match read_ui_event()? {
                 Event::Key(event) if event.kind != KeyEventKind::Release => {
@@ -581,16 +584,34 @@ impl Screen {
                     MouseEventKind::ScrollDown => {
                         selected = (selected + 1).min(entries.len().saturating_sub(1));
                     }
-                    MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some(hit) = panel.hit(mouse.column, mouse.row)
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(hit) = click.down(&panel, mouse.column, mouse.row)
                             && let Some(Some(entry_row)) = row_entries.get(hit)
-                            && let Some((_, index, _)) = entries.get(*entry_row)
                         {
-                            return Ok(ModelAction::Activate(*index));
+                            selected = *entry_row;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Close | PanelTarget::Outside) => {
+                                return Ok(ModelAction::Close);
+                            }
+                            Some(PanelTarget::Row(hit)) => {
+                                if let Some(Some(entry_row)) = row_entries.get(hit)
+                                    && let Some((_, index, _)) = entries.get(*entry_row)
+                                {
+                                    return Ok(ModelAction::Activate(*index));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     _ => {}
                 },
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }
@@ -606,6 +627,7 @@ impl Screen {
     ) -> Result<ModelEdit> {
         let mut form = ModelForm::new(settings, message.is_some());
         let mut scroll = 0;
+        let mut click = PanelClick::default();
         loop {
             let levels = form.settings.available_reasoning(connection);
             let fields = [
@@ -652,7 +674,7 @@ impl Screen {
                     ),
                 ),
             ];
-            let (form_rows, cursor) = form_lines(&fields, form.focus, panel_width()?);
+            let (form_rows, cursor) = form_lines(&fields, form.focus, self.panel_inner_width()?);
             let mut lines = vec![Line::of(
                 format!(" {} · {}", connection.name, connection.protocol.label()),
                 Style::dim(),
@@ -661,8 +683,13 @@ impl Screen {
             if let Some(message) = &message {
                 lines.push(Line::of(format!(" {message}"), Style::fg(render::WARN)));
             }
-            scroll = scroll_to(form.focus + 1, scroll, lines.len(), visible_rows()?);
-            self.draw_panel(
+            scroll = scroll_to(
+                form.focus + 1,
+                scroll,
+                lines.len(),
+                self.panel_visible_cap()?,
+            );
+            let panel = self.draw_panel(
                 if editing {
                     tr!("Изменить модель", "Edit model")
                 } else {
@@ -670,13 +697,13 @@ impl Screen {
                 },
                 if allow_catalog {
                     tr!(
-                        " F3 рассуждения · F4 каталог · F5 авто · Enter сохранить · Esc ",
-                        " F3 reasoning · F4 catalog · F5 auto · Enter save · Esc "
+                        "F3 рассуждения · F4 каталог · F5 авто · Enter сохранить · Esc",
+                        "F3 reasoning · F4 catalog · F5 auto · Enter save · Esc"
                     )
                 } else {
                     tr!(
-                        " Tab/↑↓ поле · F3 рассуждения · F5 авто · Enter сохранить · Esc ",
-                        " Tab/↑↓ field · F3 reasoning · F5 auto · Enter save · Esc "
+                        "Tab/↑↓ поле · F3 рассуждения · F5 авто · Enter сохранить · Esc",
+                        "Tab/↑↓ field · F3 reasoning · F5 auto · Enter save · Esc"
                     )
                 },
                 &lines,
@@ -684,6 +711,57 @@ impl Screen {
                 cursor.map(|(row, col)| (row + 1, col)),
             )?;
             match read_ui_event()? {
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        form.focus = (form.focus + ModelForm::FIELDS - 1) % ModelForm::FIELDS;
+                    }
+                    MouseEventKind::ScrollDown => {
+                        form.focus = (form.focus + 1) % ModelForm::FIELDS;
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let _ = click.down(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Close) => return Ok(ModelEdit::Cancel),
+                            Some(PanelTarget::Row(row)) => {
+                                if let Some(field_idx) = row.checked_sub(1)
+                                    && field_idx < ModelForm::FIELDS
+                                {
+                                    if field_idx == form.focus && field_idx >= 5 {
+                                        match field_idx {
+                                            5 => {
+                                                let at = levels
+                                                    .iter()
+                                                    .position(|l| *l == form.settings.reasoning)
+                                                    .unwrap_or(0);
+                                                form.settings.reasoning =
+                                                    levels[(at + 1) % levels.len()];
+                                            }
+                                            6 => {
+                                                form.settings.reasoning_api =
+                                                    form.settings.reasoning_api.next();
+                                            }
+                                            7 => {
+                                                form.settings.vision =
+                                                    cycle_vision(form.settings.vision, false);
+                                            }
+                                            _ => {}
+                                        }
+                                    } else {
+                                        form.focus = field_idx;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
                 Event::Key(event) if event.kind != KeyEventKind::Release => {
                     let event = normalize_key(event);
                     match event.code {
@@ -779,6 +857,7 @@ impl Screen {
         let mut draft = settings.clone();
         let mut selected = 0;
         let mut scroll = 0;
+        let mut click = PanelClick::default();
         loop {
             let levels: Vec<_> = draft
                 .configured_reasoning(connection)
@@ -814,7 +893,7 @@ impl Screen {
                 ));
             }
             let header_rows = lines.len();
-            let visible = visible_rows()?.saturating_sub(header_rows).max(1);
+            let visible = self.panel_visible_cap()?.saturating_sub(header_rows).max(1);
             scroll = scroll_to(selected, scroll, levels.len(), visible);
             for (index, &level) in levels.iter().enumerate().skip(scroll).take(visible) {
                 let check = if enabled.contains(&level) {
@@ -843,13 +922,13 @@ impl Screen {
             };
             let hint = if direct_save {
                 tr!(
-                    " ↑↓ · Пробел отметить · Enter сохранить · F2 API · Esc отмена ",
-                    " ↑↓ · Space toggle · Enter save · F2 API · Esc cancel "
+                    "↑↓ · Пробел отметить · Enter сохранить · F2 API · Esc отмена",
+                    "↑↓ · Space toggle · Enter save · F2 API · Esc cancel"
                 )
             } else {
                 tr!(
-                    " ↑↓ · Пробел отметить · Enter в черновик · F2 API · Esc отмена ",
-                    " ↑↓ · Space toggle · Enter apply to draft · F2 API · Esc cancel "
+                    "↑↓ · Пробел отметить · Enter в черновик · F2 API · Esc отмена",
+                    "↑↓ · Space toggle · Enter apply to draft · F2 API · Esc cancel"
                 )
             };
             let panel = self.draw_panel(title, hint, &lines, 0, None)?;
@@ -890,25 +969,42 @@ impl Screen {
                     MouseEventKind::ScrollDown => {
                         selected = (selected + 1).min(levels.len().saturating_sub(1));
                     }
-                    MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some(hit) = panel.hit(mouse.column, mouse.row)
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(hit) = click.down(&panel, mouse.column, mouse.row)
                             && let Some(offset) = hit.checked_sub(header_rows)
-                            && let Some(&level) = levels.get(scroll + offset)
+                            && scroll + offset < levels.len()
                         {
                             selected = scroll + offset;
-                            let was_enabled = enabled.contains(&level);
-                            let mut chosen = enabled;
-                            chosen.retain(|&item| {
-                                item != Reasoning::ProviderDefault && item != level
-                            });
-                            if !was_enabled {
-                                chosen.push(level);
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Close) => return Ok(false),
+                            Some(PanelTarget::Row(hit)) => {
+                                if let Some(offset) = hit.checked_sub(header_rows)
+                                    && let Some(&level) = levels.get(scroll + offset)
+                                {
+                                    selected = scroll + offset;
+                                    let was_enabled = enabled.contains(&level);
+                                    let mut chosen = enabled;
+                                    chosen.retain(|&item| {
+                                        item != Reasoning::ProviderDefault && item != level
+                                    });
+                                    if !was_enabled {
+                                        chosen.push(level);
+                                    }
+                                    draft.enabled_reasoning = Some(chosen);
+                                }
                             }
-                            draft.enabled_reasoning = Some(chosen);
+                            _ => {}
                         }
                     }
                     _ => {}
                 },
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }
@@ -1044,6 +1140,7 @@ impl Screen {
         let mut selected = 0usize;
         let mut scroll = 0;
         let mut marked_rows = vec![false; models.len()];
+        let mut click = PanelClick::default();
         loop {
             let needle = query.text().to_lowercase();
             let matches: Vec<_> = models
@@ -1064,11 +1161,15 @@ impl Screen {
             } else {
                 tr!("Поиск: ", "Search: ").into()
             };
-            let (shown, caret) = query.view(panel_width()?.saturating_sub(badge.width()).max(1));
+            let (shown, caret) = query.view(
+                self.panel_inner_width()?
+                    .saturating_sub(badge.width())
+                    .max(1),
+            );
             let mut heading = Line::of(&badge, Style::dim());
             heading.push(shown, Style::fg(render::FG));
             let mut lines = vec![heading];
-            let visible = visible_rows()? - 1;
+            let visible = self.panel_visible_cap()?.saturating_sub(1).max(1);
             scroll = scroll_to(selected, scroll, matches.len(), visible);
             for (row, (index, model)) in matches.iter().enumerate().skip(scroll).take(visible) {
                 let check = if !multiple {
@@ -1091,17 +1192,17 @@ impl Screen {
                     Style::dim(),
                 ));
             }
-            self.draw_panel(
+            let panel = self.draw_panel(
                 tr!("Каталог моделей", "Model catalog"),
                 if multiple {
                     tr!(
-                        " Текст поиск · ↑↓ выбор · Tab отметить · Enter добавить · Esc ",
-                        " Type to search · ↑↓ select · Tab mark · Enter add · Esc "
+                        "Текст поиск · ↑↓ выбор · Tab отметить · Enter добавить · Esc",
+                        "Type to search · ↑↓ select · Tab mark · Enter add · Esc"
                     )
                 } else {
                     tr!(
-                        " Текст поиск · ↑↓ выбор · Enter далее · Esc ",
-                        " Type to search · ↑↓ select · Enter next · Esc "
+                        "Текст поиск · ↑↓ выбор · Enter далее · Esc",
+                        "Type to search · ↑↓ select · Enter next · Esc"
                     )
                 },
                 &lines,
@@ -1109,6 +1210,43 @@ impl Screen {
                 Some((0, badge.width() + caret)),
             )?;
             match read_ui_event()? {
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => {
+                        selected = (selected + 1).min(matches.len().saturating_sub(1));
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(hit) = click.down(&panel, mouse.column, mouse.row)
+                            && let Some(offset) = hit.checked_sub(1)
+                            && scroll + offset < matches.len()
+                        {
+                            selected = scroll + offset;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Close) => return Ok(None),
+                            Some(PanelTarget::Row(hit)) => {
+                                if let Some(offset) = hit.checked_sub(1)
+                                    && let Some(&(index, _)) = matches.get(scroll + offset)
+                                {
+                                    selected = scroll + offset;
+                                    if multiple {
+                                        marked_rows[index] = !marked_rows[index];
+                                    } else {
+                                        return Ok(Some(vec![index]));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
                 Event::Key(event) if event.kind != KeyEventKind::Release => {
                     match normalize_key(event).code {
                         KeyCode::Up => selected = selected.saturating_sub(1),

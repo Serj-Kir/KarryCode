@@ -41,9 +41,11 @@ pub(in crate::native) enum HitTarget {
     CloseTab(usize),
     NewTab,
     RestoreTab,
+    TabScroll(i8),
     OverviewToggle,
     OverviewTasks,
     OverviewChanges,
+    OverviewFolder,
     OverviewContext,
     ComposerAdd,
     ComposerSubmit,
@@ -53,6 +55,9 @@ pub(in crate::native) enum HitTarget {
     ReasoningButton,
     AccessButton,
     CommandsButton,
+    DetailsHint,
+    ContextHint,
+    DismissNotice,
     QuestionsBadge,
     QuestionTab(usize),
     QuestionPrev,
@@ -99,6 +104,7 @@ pub(in crate::native) enum UiAction {
 #[derive(Clone, Debug)]
 struct ActivePress {
     press: Press,
+    rect: Rect,
     origin: (u16, u16),
     dragged: bool,
     target: HitTarget,
@@ -137,17 +143,18 @@ impl HitMap {
         }
     }
 
-    pub(in crate::native) fn hit(&self, col: u16, row: u16) -> Option<(u64, &HitTarget)> {
+    pub(in crate::native) fn hit(&self, col: u16, row: u16) -> Option<(u64, Rect, &HitTarget)> {
         self.regions
             .iter()
             .rev()
             .find(|(rect, _, _)| rect.contains(col, row))
-            .map(|(_, id, target)| (*id, target))
+            .map(|(rect, id, target)| (*id, *rect, target))
     }
 
     pub(in crate::native) fn mouse_down(&mut self, col: u16, row: u16) -> bool {
-        self.active = self.hit(col, row).map(|(id, target)| ActivePress {
+        self.active = self.hit(col, row).map(|(id, rect, target)| ActivePress {
             press: Press::new(self.epoch, id),
+            rect,
             origin: (col, row),
             dragged: false,
             target: target.clone(),
@@ -156,16 +163,21 @@ impl HitMap {
     }
 
     pub(in crate::native) fn mouse_drag(&mut self, col: u16, row: u16) {
-        if let Some(active) = &mut self.active
-            && (col, row) != active.origin
-        {
-            active.dragged = true;
+        if let Some(active) = &mut self.active {
+            // Tolerate 0–1 cell horizontal jitter inside the pressed control in Windows Terminal;
+            // mark dragged if pointer leaves the control, changes row, or moves >1 cell.
+            if !active.rect.contains(col, row)
+                || row != active.origin.1
+                || col.abs_diff(active.origin.0) > 1
+            {
+                active.dragged = true;
+            }
         }
     }
 
     pub(in crate::native) fn mouse_up(&mut self, col: u16, row: u16) -> Option<HitTarget> {
         let active = self.active.take()?;
-        let (id, _) = self.hit(col, row)?;
+        let (id, _, _) = self.hit(col, row)?;
         active
             .press
             .release(self.epoch, id, active.dragged)

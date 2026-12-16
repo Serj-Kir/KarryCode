@@ -93,6 +93,23 @@ impl Mode {
         }
     }
 
+    pub fn short_description(self) -> &'static str {
+        match self {
+            Self::Ask => tr!(
+                "Согласовывать правки, команды и открытие страниц.",
+                "Confirm edits, commands, and page access."
+            ),
+            Self::Auto => tr!(
+                "Обратимые правки и команды в изоляции — автоматически.",
+                "Allow reversible edits and isolated commands automatically."
+            ),
+            Self::Full => tr!(
+                "Файлы и сеть доступны. Выход из изоляции — отдельно.",
+                "Files and network allowed. Exiting isolation asks separately."
+            ),
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Ask => "Ask",

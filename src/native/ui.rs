@@ -710,8 +710,7 @@ impl Screen {
         if self.headless.is_some() {
             return Ok(());
         }
-        let (terminal_width, _) = terminal::size()?;
-        let width = (usize::from(terminal_width).saturating_sub(8).clamp(36, 96)).saturating_sub(4);
+        let width = self.panel_inner_width()?;
         let mut lines = Vec::new();
         for paragraph in body.lines() {
             if paragraph.trim().is_empty() {
@@ -2005,14 +2004,7 @@ impl Screen {
     ) -> Result<Option<String>> {
         match target {
             input::HitTarget::ComposerAdd => {
-                let prefix = self.draft.completion_prefix();
-                if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) {
-                    self.draft.insert(" @");
-                } else {
-                    self.draft.insert("@");
-                }
-                self.menu_closed = false;
-                self.selected = 0;
+                self.attach_menu(directory)?;
                 Ok(None)
             }
             input::HitTarget::ComposerSubmit => {
@@ -2059,8 +2051,18 @@ impl Screen {
                 self.report(tr!("Изменения", "Changes"), &diff)?;
                 Ok(None)
             }
-            input::HitTarget::OverviewContext => {
+            input::HitTarget::OverviewFolder => Ok(Some("/cd".into())),
+            input::HitTarget::OverviewContext | input::HitTarget::ContextHint => {
                 self.status_panel(model, directory)?;
+                Ok(None)
+            }
+            input::HitTarget::DetailsHint => {
+                self.selection = None;
+                self.toggle_latest_details();
+                Ok(None)
+            }
+            input::HitTarget::DismissNotice => {
+                self.notice.clear();
                 Ok(None)
             }
             input::HitTarget::CommandsButton => {
@@ -2120,15 +2122,85 @@ impl Screen {
         self.details.started(key);
     }
 
+    fn attach_menu(&mut self, directory: &Path) -> Result<()> {
+        let mut options: Vec<String> = Vec::new();
+        let mut actions: Vec<Option<String>> = Vec::new();
+        #[cfg(windows)]
+        {
+            options.push(
+                tr!(
+                    "Вставить из буфера (текст или изображение)",
+                    "Paste from clipboard (text or image)"
+                )
+                .into(),
+            );
+            actions.push(Some("__clipboard__".into()));
+        }
+        options.push(
+            tr!(
+                "Выбрать файл проекта через @…",
+                "Pick a project file with @…"
+            )
+            .into(),
+        );
+        actions.push(Some("__at__".into()));
+        let suggestions = super::attachment_choices(directory, "");
+        for (name, _) in suggestions.into_iter().take(6) {
+            if !name.ends_with('/') {
+                options.push(name.clone());
+                actions.push(Some(name));
+            }
+        }
+        let Some(pick) = self.choose(tr!("Добавить в сообщение", "Attach to message"), &options)?
+        else {
+            return Ok(());
+        };
+        match actions.get(pick).and_then(|a| a.as_deref()) {
+            #[cfg(windows)]
+            Some("__clipboard__") => self.paste_clipboard(),
+            Some("__at__") => {
+                let prefix = self.draft.completion_prefix();
+                if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) {
+                    self.draft.insert(" @");
+                } else {
+                    self.draft.insert("@");
+                }
+                self.menu_closed = false;
+                self.selected = 0;
+            }
+            Some(at_item) => {
+                let prefix = self.draft.completion_prefix();
+                if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) {
+                    self.draft.insert(" @");
+                } else {
+                    self.draft.insert("@");
+                }
+                let _ = self.complete(directory, at_item);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     fn toggle_latest_details(&mut self) {
         if let Some(key) = self.last_details_key {
             self.details.toggle_group(key);
+        } else {
+            self.notice(tr!(
+                "Пока нет подробностей для раскрытия.",
+                "No details to expand yet."
+            ));
         }
     }
 
     fn toggle_latest_tools(&mut self) {
         if let Some(key) = self.last_details_key {
             self.details.toggle_tools(key);
+        } else {
+            self.notice(tr!(
+                "Пока нет инструментов для раскрытия.",
+                "No tools to expand yet."
+            ));
         }
     }
 
@@ -3709,7 +3781,15 @@ impl Screen {
                 line = line.truncate(hist_w.saturating_sub(1));
                 line.push("…", Style::dim());
             }
+            let nw = line.width();
             put_line(&mut self.frame_out, hist_x, y, &line, hist_w)?;
+            if self.probe_status.is_none() && nw > 0 {
+                self.hits.push(
+                    layout::Rect::new(hist_x as u16, y as u16, nw as u16, 1),
+                    1028,
+                    input::HitTarget::DismissNotice,
+                );
+            }
         }
 
         // Composer frame (or inline Questions / Summary panel when active & expanded)
@@ -3965,6 +4045,8 @@ impl Screen {
                         Style::fg(render::WARN).bold(),
                     );
                 } else {
+                    let show_ctx_in_hints = frame.rail.is_none();
+                    let ctx_reserve = if show_ctx_in_hints { 11 } else { 2 };
                     let cmd_label = tr!("/ Команды", "/ Commands");
                     let cmd_x = frame.hints.x + 1;
                     hints.push(cmd_label, Style::dim());
@@ -3978,7 +4060,7 @@ impl Screen {
                     } else {
                         tr!("F4 Обзор", "F4 Overview")
                     };
-                    if hints.width() + 3 + ov_label.width() + 12 <= hint_w {
+                    if hints.width() + 3 + ov_label.width() + ctx_reserve <= hint_w {
                         hints.push("   ", Style::plain());
                         let ov_x = frame.hints.x + hints.width() as u16;
                         hints.push(ov_label, Style::dim());
@@ -3988,24 +4070,54 @@ impl Screen {
                             input::HitTarget::OverviewToggle,
                         );
                     }
-                    let extras = [
-                        tr!("F2 Подробности", "F2 Details"),
-                        tr!("F6 Доступ", "F6 Access"),
+                    let extra_items = [
+                        (
+                            tr!("F2 Подробности", "F2 Details"),
+                            1032u64,
+                            input::HitTarget::DetailsHint,
+                        ),
+                        (
+                            tr!("F6 Доступ", "F6 Access"),
+                            1033u64,
+                            input::HitTarget::AccessButton,
+                        ),
                     ];
-                    for extra in extras {
-                        if hints.width() + 3 + extra.width() + 12 <= hint_w {
+                    for (extra, id, target) in extra_items {
+                        if hints.width() + 3 + extra.width() + ctx_reserve <= hint_w {
                             hints.push("   ", Style::plain());
+                            let ex_x = frame.hints.x + hints.width() as u16;
                             hints.push(extra, Style::dim());
+                            self.hits.push(
+                                layout::Rect::new(ex_x, frame.hints.y, extra.width() as u16, 1),
+                                id,
+                                target,
+                            );
                         }
                     }
                 }
-                let over_limit = self
-                    .input_estimate
-                    .is_some_and(|used| used > self.input_limit);
-                let indicator = render::context_indicator(self.input_percentage(), over_limit);
-                if hints.width() + indicator.width() < hint_w {
-                    hints.pad_to(hint_w.saturating_sub(indicator.width()), Style::plain());
-                    hints.extend(indicator);
+                // Only show ctx % in the bottom hints bar when the Overview rail is hidden
+                // (avoids duplicating Context % right under the rail, matching overview.png).
+                if frame.rail.is_none() {
+                    let over_limit = self
+                        .input_estimate
+                        .is_some_and(|used| used > self.input_limit);
+                    let indicator = render::context_indicator(self.input_percentage(), over_limit);
+                    let ind_w = indicator.width();
+                    if hints.width() + ind_w < hint_w {
+                        let ind_start = hint_w.saturating_sub(ind_w);
+                        hints.pad_to(ind_start, Style::plain());
+                        hints.extend(indicator);
+                        self.hits.push(
+                            layout::Rect::new(
+                                frame.hints.x + ind_start as u16,
+                                frame.hints.y,
+                                ind_w as u16,
+                                1,
+                            ),
+                            1034,
+                            input::HitTarget::ContextHint,
+                        );
+                    }
                 }
                 put_line(
                     &mut self.frame_out,
@@ -4017,16 +4129,9 @@ impl Screen {
             }
         }
 
-        if questions_expanded {
-            queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
-        } else {
-            queue!(
-                self.frame_out,
-                MoveTo(self.caret_pos.0, self.caret_pos.1),
-                Show,
-                EndSynchronizedUpdate
-            )?;
-        }
+        // Always keep the terminal's hardware cursor hidden so only our single crisp `▏`
+        // caret is shown (never a blinking white terminal cursor behind `/` or beside `▏`).
+        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
         let mut stdout = io::stdout().lock();
         stdout.write_all(&self.frame_out)?;
         stdout.flush()?;
@@ -4374,6 +4479,7 @@ impl Screen {
             return Ok(());
         }
         let mut scroll = 0usize;
+        let mut click = PanelClick::default();
         loop {
             let panel = self.draw_panel(
                 title,
@@ -4403,29 +4509,100 @@ impl Screen {
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::ScrollUp => scroll = scroll.saturating_sub(3),
                     MouseEventKind::ScrollDown => scroll = scroll.saturating_add(3),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let _ = click.down(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if matches!(
+                            click.up(&panel, mouse.column, mouse.row),
+                            Some(PanelTarget::Close | PanelTarget::Outside)
+                        ) {
+                            return Ok(());
+                        }
+                    }
                     _ => {}
                 },
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }
     }
 }
 
-/// Border geometry of a centered panel, enough for cursor placement.
-struct Panel {
-    visible: usize,
-    left: usize,
-    top: usize,
-    width: usize,
-    scroll: usize,
+/// Geometry of a bottom-docked inline panel (replaces the composer in the left column).
+pub(super) struct Panel {
+    pub(super) visible: usize,
+    pub(super) left: usize,
+    pub(super) body_top: usize,
+    pub(super) width: usize,
+    pub(super) scroll: usize,
+    pub(super) close_rect: layout::Rect,
+    pub(super) box_rect: layout::Rect,
 }
 
 impl Panel {
-    fn hit(&self, column: u16, row: u16) -> Option<usize> {
+    pub(super) fn hit(&self, column: u16, row: u16) -> Option<usize> {
         let column = usize::from(column).checked_sub(self.left)?;
-        let row = usize::from(row).checked_sub(self.top + 1)?;
+        let row = usize::from(row).checked_sub(self.body_top)?;
         (column > 0 && column < self.width.saturating_sub(1) && row < self.visible)
             .then_some(self.scroll + row)
+    }
+
+    pub(super) fn classify(&self, column: u16, row: u16) -> PanelTarget {
+        if self.close_rect.contains(column, row) {
+            PanelTarget::Close
+        } else if let Some(idx) = self.hit(column, row) {
+            PanelTarget::Row(idx)
+        } else if !self.box_rect.contains(column, row) {
+            PanelTarget::Outside
+        } else {
+            PanelTarget::Frame
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PanelTarget {
+    Row(usize),
+    Close,
+    Outside,
+    Frame,
+}
+
+/// Reliable press-release click tracker for inline panels (tolerates 0–1 cell Windows Terminal jitter).
+#[derive(Default)]
+pub(super) struct PanelClick {
+    epoch: u64,
+    active: Option<(u64, PanelTarget, (u16, u16))>,
+}
+
+impl PanelClick {
+    pub(super) fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.active = None;
+    }
+
+    pub(super) fn down(&mut self, panel: &Panel, col: u16, row: u16) -> PanelTarget {
+        let target = panel.classify(col, row);
+        self.active = (target != PanelTarget::Frame).then_some((self.epoch, target, (col, row)));
+        target
+    }
+
+    pub(super) fn drag(&mut self, panel: &Panel, col: u16, row: u16) {
+        if let Some((_, target, origin)) = self.active {
+            let still = panel.classify(col, row) == target;
+            if !still || row != origin.1 || col.abs_diff(origin.0) > 1 {
+                self.active = None;
+            }
+        }
+    }
+
+    pub(super) fn up(&mut self, panel: &Panel, col: u16, row: u16) -> Option<PanelTarget> {
+        let (e, target, _) = self.active.take()?;
+        (e == self.epoch && panel.classify(col, row) == target).then_some(target)
     }
 }
 
@@ -4439,6 +4616,23 @@ struct PanelFrame {
 }
 
 impl Screen {
+    pub(super) fn panel_inner_width(&self) -> Result<usize> {
+        let (tw, th) = terminal::size()?;
+        let overview = !self.background.is_empty() && self.overview_wanted;
+        let ed = layout::compute_panel_box(tw, th, overview, 10).editor;
+        Ok(usize::from(ed.w).max(12).saturating_sub(4).max(4))
+    }
+
+    pub(super) fn panel_visible_cap(&self) -> Result<usize> {
+        let (tw, th) = terminal::size()?;
+        let overview = !self.background.is_empty() && self.overview_wanted;
+        let compact = th < 19;
+        let max_h = usize::from(th).saturating_sub(3) as u16;
+        let ed = layout::compute_panel_box(tw, th, overview, max_h.max(7)).editor;
+        let gap_row = usize::from(!compact && ed.h >= 7);
+        Ok(usize::from(ed.h).saturating_sub(4 + gap_row).max(2))
+    }
+
     fn draw_panel(
         &mut self,
         title: &str,
@@ -4457,88 +4651,135 @@ impl Screen {
             )
         );
         let (terminal_width, terminal_height) = terminal::size()?;
-        let width = usize::from(terminal_width);
         let height = usize::from(terminal_height);
-        let panel_width = width.saturating_sub(8).clamp(36, 96).min(width);
-        let inner = panel_width.saturating_sub(4);
-        let panel_height = (body.len() + 2).min(height.saturating_sub(2)).max(3);
-        let visible = panel_height.saturating_sub(2);
+        // Bottom-docked inline panel inside the left column (never overlaps Overview rail),
+        // matching access.png & KarryCode-Full-Preview.py:639-770.
+        let compact = terminal_height < 19;
+        let has_footer = !footer.trim().is_empty();
+        let footer_rows = usize::from(has_footer);
+        let gap_needed = usize::from(!compact);
+        let wanted_h =
+            (body.len() + 3 + gap_needed + footer_rows).min(height.saturating_sub(3)) as u16;
+        let box_layout = if self.background.is_empty() {
+            // During first-run onboarding (before chat draws), center cleanly in left column.
+            layout::compute_panel_box(terminal_width, terminal_height, false, wanted_h.max(7))
+        } else {
+            layout::compute_panel_box(
+                terminal_width,
+                terminal_height,
+                self.overview_wanted,
+                wanted_h.max(7),
+            )
+        };
+        let ed = box_layout.editor;
+        let panel_width = usize::from(ed.w).max(12);
+        let panel_height = usize::from(ed.h).max(5);
+        let left = usize::from(ed.x);
+        let top = usize::from(ed.y);
+        let inner = panel_width.saturating_sub(4).max(4);
+        let gap_row = usize::from(!compact && panel_height >= 7);
+        let visible = panel_height
+            .saturating_sub(2 + 1 + gap_row + footer_rows)
+            .max(1);
         let scroll = scroll.min(body.len().saturating_sub(visible));
-        let left = width.saturating_sub(panel_width) / 2;
-        let top = if self.approval_card {
-            height.saturating_sub(panel_height + 4)
-        } else {
-            height.saturating_sub(panel_height) / 2
-        };
-        let border = Style::fg(if self.approval_card {
-            render::WARN
-        } else {
-            render::LINE
-        });
-        let frame = if self.approval_card {
-            super::appearance::Border::default()
-        } else {
-            self.appearance
-                .as_ref()
-                .map_or(super::appearance::Border::default(), |appearance| {
-                    appearance.layout().border
-                })
-        }
-        .frame();
-        let edge = |left: &str, right: &str, text: &str, style: Style| {
-            let mut line = Line::of(left, border);
-            line.push(frame.line, border);
-            let limit = panel_width.saturating_sub(3);
-            let mut label = Line::of(format!(" {text} "), style);
-            if label.width() > limit && limit > 0 {
-                label = label.truncate(limit - 1);
-                label.push("…", style);
-            }
-            line.extend(label);
-            let tail = panel_width.saturating_sub(line.width() + 1);
-            if tail > 0 {
-                line.push(frame.line.repeat(tail), border);
-            }
-            line.push(right, border);
-            line
-        };
-        let mut rows = Vec::with_capacity(visible + 2);
+        let body_top = top + 2 + gap_row;
+
+        // Always use the calm neutral border (#71869F), never an orange box border.
+        let border = Style::fg(render::LINE);
+        let frame = self
+            .appearance
+            .as_ref()
+            .map_or(super::appearance::Border::default(), |appearance| {
+                appearance.layout().border
+            })
+            .frame();
+
+        let mut rows = Vec::with_capacity(panel_height);
+        // Top border: clean ╭───...───╮
+        let mut top_border = Line::of(frame.tl, border);
+        top_border.push(frame.line.repeat(panel_width.saturating_sub(2)), border);
+        top_border.push(frame.tr, border);
+        rows.push(top_border);
+
+        // Title row inside box: bold title left + clickable × right
         let title_style = if self.approval_card {
-            border.bold()
+            Style::fg(render::WARN).bold()
         } else {
-            Style::brand().bold()
+            Style::fg(render::FG).bold()
         };
-        rows.push(edge(frame.tl, frame.tr, title, title_style));
+        let mut title_row = Line::of(frame.side, border);
+        title_row.push("  ", Style::plain());
+        let close_w = 3usize; // " × "
+        let title_budget = panel_width.saturating_sub(6 + close_w).max(4);
+        title_row.push(clip(title, title_budget), title_style);
+        let close_start = panel_width.saturating_sub(2 + close_w);
+        if title_row.width() > close_start {
+            title_row = title_row.truncate(close_start);
+        }
+        title_row.pad_to(close_start, Style::plain());
+        let close_x = left + title_row.width();
+        title_row.push(" × ", Style::dim());
+        title_row.push(" ", Style::plain());
+        title_row.push(frame.side, border);
+        rows.push(title_row);
+
+        if gap_row > 0 {
+            let mut gap = Line::of(frame.side, border);
+            gap.push(" ".repeat(panel_width.saturating_sub(2)), Style::plain());
+            gap.push(frame.side, border);
+            rows.push(gap);
+        }
+
+        // Body rows on clean canvas BG (preserving explicit CHIP_BG on selected rows)
         for row in 0..visible {
-            let panel_bg = Style::plain().with_bg(render::SURFACE);
             let mut line = Line::of(frame.side, border);
-            line.push(" ", panel_bg);
+            line.push(" ", Style::plain());
             if let Some(source) = body.get(scroll + row) {
-                let tinted = source.clone().map_style(|style| {
-                    if style.bg.is_none() {
-                        style.with_bg(render::SURFACE)
-                    } else {
-                        style
-                    }
-                });
-                if tinted.width() > inner && inner > 1 {
-                    line.extend(tinted.truncate(inner - 1));
-                    line.push("…", Style::dim().with_bg(render::SURFACE));
+                let row_fill_bg = source
+                    .spans()
+                    .first()
+                    .and_then(|s| s.style.bg)
+                    .filter(|bg| *bg == render::CHIP_BG);
+                let fill_style = match row_fill_bg {
+                    Some(bg) => Style::plain().with_bg(bg),
+                    None => Style::plain(),
+                };
+                if source.width() > inner && inner > 1 {
+                    line.extend(source.truncate(inner - 1));
+                    line.push("…", Style::dim());
                 } else {
-                    line.extend(tinted);
+                    line.extend(source.clone());
                 }
+                line.pad_to(panel_width.saturating_sub(2), fill_style);
+            } else {
+                line.pad_to(panel_width.saturating_sub(2), Style::plain());
             }
-            line.pad_to(panel_width.saturating_sub(2), panel_bg);
-            line.push(" ", panel_bg);
+            line.push(" ", Style::plain());
             line.push(frame.side, border);
             rows.push(line);
         }
-        rows.push(edge(frame.bl, frame.br, footer.trim(), Style::dim()));
+
+        // Optional hint row inside the bottom of the panel
+        if has_footer {
+            let mut hint_row = Line::of(frame.side, border);
+            hint_row.push("  ", Style::plain());
+            hint_row.push(clip(footer.trim(), inner.saturating_sub(1)), Style::dim());
+            hint_row.pad_to(panel_width.saturating_sub(1), Style::plain());
+            hint_row.push(frame.side, border);
+            rows.push(hint_row);
+        }
+
+        // Bottom border: clean ╰───...───╯
+        let mut bot_border = Line::of(frame.bl, border);
+        bot_border.push(frame.line.repeat(panel_width.saturating_sub(2)), border);
+        bot_border.push(frame.br, border);
+        rows.push(bot_border);
+
         let cursor = cursor.and_then(|(row, column)| {
             let row = row.checked_sub(scroll)?;
             (row < visible).then_some((
                 left + 2 + column.min(inner.saturating_sub(1)),
-                top + 1 + row,
+                body_top + row,
             ))
         });
         let size = (terminal_width, terminal_height);
@@ -4560,10 +4801,19 @@ impl Screen {
                         .as_ref()
                         .is_some_and(|frame| frame.size != size)
                 {
-                    queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+                    fill_canvas(&mut out)?;
                 } else {
                     out.write_all(&self.background)?;
                     queue!(out, BeginSynchronizedUpdate)?;
+                    // Clear the entire old composer zone in the left column so zero scraps
+                    // of the composer bleed around the bottom-docked inline panel.
+                    let clear_w = usize::from(box_layout.tabs.w);
+                    let clear_top = top.min(usize::from(self.layout.editor.y));
+                    let clear_bottom = usize::from(box_layout.hints.y);
+                    let blank = Line::of(" ".repeat(clear_w), Style::plain());
+                    for y in clear_top..clear_bottom {
+                        put_line(&mut out, 0, y, &blank, clear_w)?;
+                    }
                 }
             }
             for (row, line) in rows.iter().enumerate().filter(|(row, _)| changed(*row)) {
@@ -4588,9 +4838,11 @@ impl Screen {
         Ok(Panel {
             visible,
             left,
-            top,
+            body_top,
             width: panel_width,
             scroll,
+            close_rect: layout::Rect::new(close_x as u16, (top + 1) as u16, close_w as u16, 1),
+            box_rect: ed,
         })
     }
 
@@ -4602,8 +4854,7 @@ impl Screen {
             headless.declined(title);
             return Ok(false);
         }
-        let (terminal_width, _) = terminal::size()?;
-        let width = (usize::from(terminal_width).saturating_sub(8).clamp(36, 96)).saturating_sub(4);
+        let width = self.panel_inner_width()?;
         let mut lines = Vec::new();
         for paragraph in body.lines() {
             if paragraph.trim().is_empty() {
@@ -4620,10 +4871,11 @@ impl Screen {
             line.push("…", Style::dim());
             lines.push(line);
         }
+        let mut click = PanelClick::default();
         loop {
-            self.draw_panel(
+            let panel = self.draw_panel(
                 title,
-                tr!(" Enter — да · Esc — нет ", " Enter — yes · Esc — no "),
+                tr!("Enter — да · Esc — нет", "Enter — yes · Esc — no"),
                 &lines,
                 0,
                 None,
@@ -4644,6 +4896,24 @@ impl Screen {
                         _ => {}
                     }
                 }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let _ = click.down(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if matches!(
+                            click.up(&panel, mouse.column, mouse.row),
+                            Some(PanelTarget::Close)
+                        ) {
+                            return Ok(false);
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }
@@ -4681,6 +4951,7 @@ impl Screen {
             return Ok(None);
         }
         let mut input = String::new();
+        let mut click = PanelClick::default();
         loop {
             let mut line = Line::new();
             let shown = if secret {
@@ -4690,12 +4961,9 @@ impl Screen {
             };
             let shown_width = shown.width();
             line.push(shown, Style::fg(render::FG));
-            self.draw_panel(
+            let panel = self.draw_panel(
                 title,
-                tr!(
-                    " Enter — принять · Esc — назад ",
-                    " Enter accept · Esc back "
-                ),
+                tr!("Enter — принять · Esc — назад", "Enter accept · Esc back"),
                 &[line],
                 0,
                 Some((0, shown_width)),
@@ -4716,6 +4984,24 @@ impl Screen {
                     }
                     _ => {}
                 },
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let _ = click.down(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if matches!(
+                            click.up(&panel, mouse.column, mouse.row),
+                            Some(PanelTarget::Close)
+                        ) {
+                            return Ok(None);
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
                 Event::Paste(text) => {
                     input.extend(
                         text.chars()
@@ -4740,36 +5026,30 @@ impl Screen {
             .iter()
             .position(|option| option.starts_with('●'))
             .unwrap_or(0);
-        let mut press: Option<(u64, usize)> = None;
-        let mut epoch = 0u64;
+        let mut click = PanelClick::default();
         loop {
             let lines: Vec<_> = options
                 .iter()
                 .enumerate()
                 .map(|(index, option)| {
-                    let row_bg = if index == selected {
-                        render::CHIP_BG
-                    } else {
-                        render::SURFACE
-                    };
                     let mut row = Line::new();
                     if index == selected {
-                        row.push(" › ", Style::brand().with_bg(row_bg).bold());
-                        row.push(option, Style::brand().with_bg(row_bg).bold());
+                        row.push(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
+                        row.push(option, Style::brand().with_bg(render::CHIP_BG).bold());
                     } else {
-                        row.push("   ", Style::plain().with_bg(row_bg));
-                        row.push(option, Style::fg(render::FG).with_bg(row_bg));
+                        row.push("   ", Style::plain());
+                        row.push(option, Style::fg(render::FG));
                     }
                     row
                 })
                 .collect();
-            let visible = usize::from(terminal::size()?.1).saturating_sub(5).max(1);
+            let visible = self.panel_visible_cap()?;
             let scroll = selected.saturating_add(1).saturating_sub(visible);
             let panel = self.draw_panel(
                 title,
                 tr!(
-                    " ↑↓ — выбор · Enter — открыть · Esc — назад ",
-                    " ↑↓ select · Enter open · Esc back "
+                    "↑↓ — выбор · Enter — открыть · Esc — назад",
+                    "↑↓ select · Enter open · Esc back"
                 ),
                 &lines,
                 scroll,
@@ -4805,32 +5085,27 @@ impl Screen {
                     MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
                     MouseEventKind::ScrollDown => selected = (selected + 1).min(options.len() - 1),
                     MouseEventKind::Down(MouseButton::Left) => {
-                        press = panel
-                            .hit(mouse.column, mouse.row)
-                            .filter(|&row| row < options.len())
-                            .map(|row| (epoch, row));
-                        if let Some((_, row)) = press {
+                        if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row)
+                            && row < options.len()
+                        {
                             selected = row;
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
-                        press = None;
+                        click.drag(&panel, mouse.column, mouse.row);
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some((e, row)) = press.take()
-                            && e == epoch
-                            && panel.hit(mouse.column, mouse.row) == Some(row)
-                            && row < options.len()
-                        {
-                            return Ok(Some(row));
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Row(row)) if row < options.len() => {
+                                return Ok(Some(row));
+                            }
+                            Some(PanelTarget::Close | PanelTarget::Outside) => return Ok(None),
+                            _ => {}
                         }
                     }
                     _ => {}
                 },
-                Event::Resize(_, _) => {
-                    epoch = epoch.wrapping_add(1);
-                    press = None;
-                }
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }
@@ -5413,10 +5688,7 @@ impl Screen {
         if self.headless.is_some() {
             return Ok(());
         }
-        let was_approval = std::mem::replace(&mut self.approval_card, true);
-        let result = self.access_menu_inner();
-        self.approval_card = was_approval;
-        result
+        self.access_menu_inner()
     }
 
     fn access_menu_inner(&mut self) -> Result<()> {
@@ -5426,84 +5698,77 @@ impl Screen {
             .iter()
             .position(|&m| m == self.permission_mode)
             .unwrap_or(1);
-        let mut press: Option<(u64, usize)> = None;
-        let mut epoch = 0u64;
+        let mut click = PanelClick::default();
         loop {
             let (tw, th) = terminal::size()?;
-            let width = usize::from(tw)
-                .saturating_sub(8)
-                .clamp(36, 96)
-                .saturating_sub(4);
-            let show_desc = width >= 46 && th >= 16;
+            let overview = !self.background.is_empty() && self.overview_wanted;
+            let panel_box = layout::compute_panel_box(tw, th, overview, 12).editor;
+            let box_w = usize::from(panel_box.w);
+            let inner_w = box_w.saturating_sub(4).max(4);
+            let show_desc = box_w >= 63 && th >= 19;
             let mut lines = Vec::new();
             let mut row_to_mode = Vec::new();
             for (index, &mode) in modes.iter().enumerate() {
                 let on = index == selected;
-                let bg = if on { render::CHIP_BG } else { render::SURFACE };
                 let mut row = Line::new();
-                row.push(
-                    if on { " › " } else { "   " },
-                    if on {
-                        Style::brand().with_bg(bg).bold()
-                    } else {
-                        Style::plain().with_bg(bg)
-                    },
-                );
-                row.push(
-                    if mode == self.permission_mode {
-                        "●  "
-                    } else {
-                        "○  "
-                    },
-                    if on {
-                        Style::brand().with_bg(bg)
-                    } else {
-                        Style::dim().with_bg(bg)
-                    },
-                );
-                row.push(
-                    mode.label(),
-                    if on {
-                        Style::brand().with_bg(bg).bold()
-                    } else {
-                        Style::fg(render::FG).with_bg(bg)
-                    },
-                );
+                if on {
+                    row.push(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
+                    row.push(
+                        if mode == self.permission_mode {
+                            "●  "
+                        } else {
+                            "○  "
+                        },
+                        Style::brand().with_bg(render::CHIP_BG),
+                    );
+                    row.push(mode.label(), Style::brand().with_bg(render::CHIP_BG).bold());
+                } else {
+                    row.push("   ", Style::plain());
+                    row.push(
+                        if mode == self.permission_mode {
+                            "●  "
+                        } else {
+                            "○  "
+                        },
+                        Style::dim(),
+                    );
+                    row.push(mode.label(), Style::fg(render::FG));
+                }
                 lines.push(row);
                 row_to_mode.push(index);
                 if show_desc {
-                    let wrapped = render::wrap(
-                        &Line::of(mode.description(), Style::dim().with_bg(render::SURFACE)),
-                        width.saturating_sub(8).max(16),
+                    let mut desc = Line::of("   ", Style::plain());
+                    desc.push(
+                        clip(mode.short_description(), inner_w.saturating_sub(3)),
+                        Style::dim(),
                     );
-                    for part in wrapped {
-                        let mut desc = Line::of("      ", Style::plain().with_bg(render::SURFACE));
-                        desc.extend(part);
-                        lines.push(desc);
-                        row_to_mode.push(index);
-                    }
+                    lines.push(desc);
+                    row_to_mode.push(index);
                 }
             }
             let footer = if show_desc {
                 tr!(
-                    " ↑↓ выбрать · 1–3 быстро · Enter принять · Esc назад ",
-                    " ↑↓ select · 1–3 pick · Enter apply · Esc back "
+                    "↑↓ выбрать · 1–3 быстро · Enter принять · Esc назад",
+                    "↑↓ select · 1–3 pick · Enter apply · Esc back"
                 )
             } else {
-                modes[selected].description()
+                modes[selected].short_description()
             };
-            let panel = self.draw_panel("Access mode", footer, &lines, 0, None)?;
+            let panel =
+                self.draw_panel(tr!("Режим доступа", "Access mode"), footer, &lines, 0, None)?;
             let apply_choice = |screen: &mut Self, mode: Mode| -> Result<bool> {
-                if mode != Mode::Full
-                    || screen.review_card_with_default(
-                        mode.label(),
-                        mode.description(),
-                        false,
-                        false,
-                    )?
-                {
+                if mode != Mode::Full {
                     screen.permission_mode = mode;
-                    screen.notice(mode.label());
+                    screen.notice.clear();
+                    return Ok(true);
+                }
+                let was_approval = std::mem::replace(&mut screen.approval_card, true);
+                let approved =
+                    screen.review_card_with_default(mode.label(), mode.description(), false, false);
+                screen.approval_card = was_approval;
+                if approved? {
+                    screen.permission_mode = mode;
+                    screen.notice.clear();
                     return Ok(true);
                 }
                 Ok(false)
@@ -5542,33 +5807,31 @@ impl Screen {
                         selected = (selected + 1) % modes.len();
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        press = panel
-                            .hit(mouse.column, mouse.row)
-                            .and_then(|row| row_to_mode.get(row).copied())
-                            .map(|idx| (epoch, idx));
-                        if let Some((_, idx)) = press {
+                        if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row)
+                            && let Some(&idx) = row_to_mode.get(row)
+                        {
                             selected = idx;
                         }
                     }
-                    MouseEventKind::Drag(MouseButton::Left) => press = None,
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some((e, idx)) = press.take()
-                            && e == epoch
-                            && panel
-                                .hit(mouse.column, mouse.row)
-                                .and_then(|row| row_to_mode.get(row).copied())
-                                == Some(idx)
-                            && apply_choice(self, modes[idx])?
-                        {
-                            return Ok(());
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Row(row)) => {
+                                if let Some(&idx) = row_to_mode.get(row)
+                                    && apply_choice(self, modes[idx])?
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            Some(PanelTarget::Close | PanelTarget::Outside) => return Ok(()),
+                            _ => {}
                         }
                     }
                     _ => {}
                 },
-                Event::Resize(_, _) => {
-                    epoch = epoch.wrapping_add(1);
-                    press = None;
-                }
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }
@@ -5582,10 +5845,7 @@ impl Screen {
             );
             return Ok(());
         }
-        let was_approval = std::mem::replace(&mut self.approval_card, true);
-        let result = self.edit_permissions();
-        self.approval_card = was_approval;
-        result
+        self.edit_permissions()
     }
 
     fn edit_permissions(&mut self) -> Result<()> {
@@ -5657,20 +5917,40 @@ impl Screen {
             .iter()
             .position(|&item| item == current)
             .unwrap_or_default();
-        let mut press: Option<(u64, usize)> = None;
-        let mut epoch = 0u64;
+        let mut click = PanelClick::default();
         loop {
             let rows: Vec<_> = theme::Theme::ALL
                 .iter()
                 .enumerate()
                 .map(|(index, &item)| {
-                    let mut line = Line::of(
-                        if index == selected { " › " } else { "   " },
-                        Style::plain(),
+                    let on = index == selected;
+                    let mut line = if on {
+                        Line::of(" › ", Style::brand().with_bg(render::CHIP_BG).bold())
+                    } else {
+                        Line::of("   ", Style::plain())
+                    };
+                    let dot = if item == current { "● " } else { "  " };
+                    line.push(
+                        dot,
+                        if on {
+                            Style::brand().with_bg(render::CHIP_BG)
+                        } else {
+                            Style::dim()
+                        },
                     );
-                    line.push(if item == current { "● " } else { "  " }, Style::plain());
-                    line.push(item.label(), item.preview(Style::brand().bold()));
-                    line.push("  ", Style::plain());
+                    let mut label_style = item.preview(Style::brand().bold());
+                    if on {
+                        label_style = label_style.with_bg(render::CHIP_BG);
+                    }
+                    line.push(item.label(), label_style);
+                    line.push(
+                        "  ",
+                        if on {
+                            Style::plain().with_bg(render::CHIP_BG)
+                        } else {
+                            Style::plain()
+                        },
+                    );
                     line.push(
                         " code ",
                         item.preview(Style::fg(render::CODEFG).with_bg(render::CODE)),
@@ -5681,19 +5961,22 @@ impl Screen {
             let panel = self.draw_panel(
                 tr!("Тема агента", "Agent theme"),
                 tr!(
-                    " ↑↓ Выбор · Enter Применить · Esc Назад ",
-                    " ↑↓ Select · Enter Apply · Esc Back "
+                    "↑↓ Выбор · Enter Применить · Esc Назад",
+                    "↑↓ Select · Enter Apply · Esc Back"
                 ),
                 &rows,
                 selected.saturating_sub(1),
                 None,
             )?;
             match read_ui_event()? {
-                Event::Key(key) => match key.code {
+                Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
                     KeyCode::Up => selected = selected.saturating_sub(1),
                     KeyCode::Down => selected = (selected + 1).min(theme::Theme::ALL.len() - 1),
                     KeyCode::Enter => return Ok(Some(theme::Theme::ALL[selected])),
                     KeyCode::Esc => return Ok(None),
+                    KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                        return Ok(None);
+                    }
                     _ => {}
                 },
                 Event::Mouse(mouse) => match mouse.kind {
@@ -5702,30 +5985,27 @@ impl Screen {
                         selected = (selected + 1).min(theme::Theme::ALL.len() - 1);
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        press = panel
-                            .hit(mouse.column, mouse.row)
-                            .filter(|&row| row < theme::Theme::ALL.len())
-                            .map(|row| (epoch, row));
-                        if let Some((_, row)) = press {
+                        if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row)
+                            && row < theme::Theme::ALL.len()
+                        {
                             selected = row;
                         }
                     }
-                    MouseEventKind::Drag(MouseButton::Left) => press = None,
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some((e, row)) = press.take()
-                            && e == epoch
-                            && panel.hit(mouse.column, mouse.row) == Some(row)
-                            && row < theme::Theme::ALL.len()
-                        {
-                            return Ok(Some(theme::Theme::ALL[row]));
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Row(row)) if row < theme::Theme::ALL.len() => {
+                                return Ok(Some(theme::Theme::ALL[row]));
+                            }
+                            Some(PanelTarget::Close | PanelTarget::Outside) => return Ok(None),
+                            _ => {}
                         }
                     }
                     _ => {}
                 },
-                Event::Resize(_, _) => {
-                    epoch = epoch.wrapping_add(1);
-                    press = None;
-                }
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }
@@ -5796,32 +6076,23 @@ impl Screen {
     ) -> Result<Option<usize>> {
         let mut selected = 0usize;
         let mut scroll = 0usize;
-        let mut press: Option<(u64, usize)> = None;
-        let mut epoch = 0u64;
+        let mut click = PanelClick::default();
         loop {
-            let width = usize::from(terminal::size()?.0)
-                .saturating_sub(8)
-                .clamp(36, 96)
-                .saturating_sub(4);
+            let width = self.panel_inner_width()?;
             let mut lines = text
                 .lines()
                 .flat_map(|text| render::wrap(&Line::of(text, Style::fg(render::FG)), width))
                 .collect::<Vec<_>>();
             let action_start = lines.len();
             for (index, action) in actions.iter().enumerate() {
-                let bg = if index == selected {
-                    render::CHIP_BG
+                if index == selected {
+                    lines.push(Line::of(
+                        format!(" › {action}"),
+                        Style::brand().with_bg(render::CHIP_BG).bold(),
+                    ));
                 } else {
-                    render::SURFACE
-                };
-                lines.push(Line::of(
-                    format!("{} {action}", if index == selected { " ›" } else { "  " }),
-                    if index == selected {
-                        Style::brand().with_bg(bg).bold()
-                    } else {
-                        Style::dim().with_bg(bg)
-                    },
-                ));
+                    lines.push(Line::of(format!("   {action}"), Style::dim()));
+                }
             }
             let panel = self.draw_panel(
                 title,
@@ -5865,35 +6136,32 @@ impl Screen {
                         scroll = (scroll + 3).min(lines.len().saturating_sub(panel.visible));
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        press = panel
-                            .hit(mouse.column, mouse.row)
-                            .and_then(|row| {
-                                row.checked_sub(action_start)
-                                    .filter(|index| *index < actions.len())
-                            })
-                            .map(|idx| (epoch, idx));
-                        if let Some((_, idx)) = press {
+                        if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row)
+                            && let Some(idx) = row.checked_sub(action_start)
+                            && idx < actions.len()
+                        {
                             selected = idx;
                         }
                     }
-                    MouseEventKind::Drag(MouseButton::Left) => press = None,
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some((e, idx)) = press.take()
-                            && e == epoch
-                            && panel
-                                .hit(mouse.column, mouse.row)
-                                .and_then(|row| row.checked_sub(action_start))
-                                == Some(idx)
-                        {
-                            return Ok(Some(idx));
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Row(row)) => {
+                                if let Some(idx) = row.checked_sub(action_start)
+                                    && idx < actions.len()
+                                {
+                                    return Ok(Some(idx));
+                                }
+                            }
+                            Some(PanelTarget::Close | PanelTarget::Outside) => return Ok(None),
+                            _ => {}
                         }
                     }
                     _ => {}
                 },
-                Event::Resize(_, _) => {
-                    epoch = epoch.wrapping_add(1);
-                    press = None;
-                }
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }
@@ -5944,12 +6212,9 @@ impl Screen {
         let mut scroll = 0usize;
         // 0 = Back/Cancel, 1 = Confirm
         let mut focus_accept = default_accept;
-        let mut press: Option<(u64, usize)> = None;
-        let mut epoch = 0u64;
+        let mut click = PanelClick::default();
         loop {
-            let (terminal_width, terminal_height) = terminal::size()?;
-            let width =
-                (usize::from(terminal_width).saturating_sub(8).clamp(36, 96)).saturating_sub(4);
+            let width = self.panel_inner_width()?;
             let mut body_lines = Vec::new();
             for paragraph in text.lines() {
                 if paragraph.trim().is_empty() {
@@ -5960,7 +6225,7 @@ impl Screen {
                 line.push(paragraph, Style::fg(render::FG));
                 body_lines.extend(render::wrap(&line, width));
             }
-            let max_visible = usize::from(terminal_height).saturating_sub(4).max(3);
+            let max_visible = self.panel_visible_cap()?.max(3);
             let body_cap = max_visible.saturating_sub(2).max(1);
             scroll = scroll.min(body_lines.len().saturating_sub(body_cap));
             let mut lines: Vec<Line> = body_lines
@@ -5970,49 +6235,33 @@ impl Screen {
                 .cloned()
                 .collect();
             let back_row = lines.len();
-            let back_bg = if !focus_accept {
-                render::CHIP_BG
+            let mut back_line = if !focus_accept {
+                Line::of(" › ", Style::brand().with_bg(render::CHIP_BG).bold())
             } else {
-                render::SURFACE
+                Line::of("   ", Style::plain())
             };
-            let mut back_line = Line::of(
-                if !focus_accept { " › " } else { "   " },
-                if !focus_accept {
-                    Style::brand().with_bg(back_bg).bold()
-                } else {
-                    Style::plain().with_bg(back_bg)
-                },
-            );
             back_line.push(
                 tr!("Назад", "Back"),
                 if !focus_accept {
-                    Style::brand().with_bg(back_bg).bold()
+                    Style::brand().with_bg(render::CHIP_BG).bold()
                 } else {
-                    Style::dim().with_bg(back_bg)
+                    Style::dim()
                 },
             );
             lines.push(back_line);
 
             let accept_row = lines.len();
-            let acc_bg = if focus_accept {
-                render::CHIP_BG
+            let mut accept_line = if focus_accept {
+                Line::of(" › ", Style::brand().with_bg(render::CHIP_BG).bold())
             } else {
-                render::SURFACE
+                Line::of("   ", Style::plain())
             };
-            let mut accept_line = Line::of(
-                if focus_accept { " › " } else { "   " },
-                if focus_accept {
-                    Style::brand().with_bg(acc_bg).bold()
-                } else {
-                    Style::plain().with_bg(acc_bg)
-                },
-            );
             accept_line.push(
                 tr!("Подтвердить", "Confirm"),
                 if focus_accept {
-                    Style::brand().with_bg(acc_bg).bold()
+                    Style::brand().with_bg(render::CHIP_BG).bold()
                 } else {
-                    Style::fg(render::FG).with_bg(acc_bg)
+                    Style::fg(render::FG)
                 },
             );
             lines.push(accept_line);
@@ -6021,13 +6270,13 @@ impl Screen {
                 title,
                 if permissions_shortcut {
                     tr!(
-                        " Tab/←→ выбор · Enter · Esc отмена · F6 доступ · ↑↓ прокрутка ",
-                        " Tab/←→ switch · Enter · Esc cancel · F6 access · ↑↓ scroll "
+                        "Tab/←→ выбор · Enter · Esc отмена · F6 доступ · ↑↓ прокрутка",
+                        "Tab/←→ switch · Enter · Esc cancel · F6 access · ↑↓ scroll"
                     )
                 } else {
                     tr!(
-                        " Tab/←→ выбор · Enter · Esc назад · ↑↓ прокрутка ",
-                        " Tab/←→ switch · Enter · Esc back · ↑↓ scroll "
+                        "Tab/←→ выбор · Enter · Esc назад · ↑↓ прокрутка",
+                        "Tab/←→ switch · Enter · Esc back · ↑↓ scroll"
                     )
                 },
                 &lines,
@@ -6069,29 +6318,27 @@ impl Screen {
                         scroll = (scroll + 3).min(body_lines.len().saturating_sub(body_cap));
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        press = panel
-                            .hit(mouse.column, mouse.row)
-                            .filter(|&row| row == back_row || row == accept_row)
-                            .map(|row| (epoch, row));
-                        if let Some((_, row)) = press {
+                        if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row)
+                            && (row == back_row || row == accept_row)
+                        {
                             focus_accept = row == accept_row;
                         }
                     }
-                    MouseEventKind::Drag(MouseButton::Left) => press = None,
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some((e, row)) = press.take()
-                            && e == epoch
-                            && panel.hit(mouse.column, mouse.row) == Some(row)
-                        {
-                            return Ok(row == accept_row);
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Row(row)) if row == back_row || row == accept_row => {
+                                return Ok(row == accept_row);
+                            }
+                            Some(PanelTarget::Close) => return Ok(false),
+                            _ => {}
                         }
                     }
                     _ => {}
                 },
-                Event::Resize(_, _) => {
-                    epoch = epoch.wrapping_add(1);
-                    press = None;
-                }
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }
@@ -6130,6 +6377,7 @@ impl Screen {
         let mut scroll = 0usize;
         let mut preview: Option<usize> = None;
         let mut preview_scroll = 0usize;
+        let mut click = PanelClick::default();
         loop {
             if let Some(index) = preview {
                 let Some(skill) = catalog.get(index) else {
@@ -6140,10 +6388,7 @@ impl Screen {
                     Ok(body) => body,
                     Err(error) => error.to_string(),
                 };
-                let width = {
-                    let (terminal_width, _) = terminal::size()?;
-                    (usize::from(terminal_width).saturating_sub(8).clamp(36, 96)).saturating_sub(4)
-                };
+                let width = self.panel_inner_width()?;
                 let mut lines = Vec::new();
                 for paragraph in body.lines() {
                     if paragraph.trim().is_empty() {
@@ -6157,8 +6402,8 @@ impl Screen {
                 let panel = self.draw_panel(
                     &trf!("Скилл: {}", "Skill: {}", skill.name),
                     tr!(
-                        " ↑↓ · PgUp/PgDn — прокрутка · Esc — назад ",
-                        " ↑↓ · PgUp/PgDn — scroll · Esc — back "
+                        "↑↓ · PgUp/PgDn — прокрутка · Esc — назад",
+                        "↑↓ · PgUp/PgDn — scroll · Esc — back"
                     ),
                     &lines,
                     preview_scroll,
@@ -6183,6 +6428,31 @@ impl Screen {
                             _ => {}
                         }
                     }
+                    Event::Mouse(mouse) => match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            preview_scroll = preview_scroll.saturating_sub(3);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            preview_scroll =
+                                (preview_scroll + 3).min(lines.len().saturating_sub(panel.visible));
+                        }
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let _ = click.down(&panel, mouse.column, mouse.row);
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            click.drag(&panel, mouse.column, mouse.row);
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            if matches!(
+                                click.up(&panel, mouse.column, mouse.row),
+                                Some(PanelTarget::Close | PanelTarget::Outside)
+                            ) {
+                                preview = None;
+                            }
+                        }
+                        _ => {}
+                    },
+                    Event::Resize(_, _) => click.invalidate(),
                     _ => {}
                 }
                 continue;
@@ -6191,26 +6461,20 @@ impl Screen {
             for (index, skill) in catalog.skills.iter().enumerate() {
                 let is_selected = index == selected;
                 let mut row = Line::new();
-                row.push("  ", Style::plain());
-                row.push(
-                    if is_selected { "›" } else { " " },
-                    if is_selected {
-                        Style::brand().bold()
-                    } else {
-                        Style::dim()
-                    },
-                );
-                row.push(" ", Style::plain());
-                row.push(
-                    skill.name.clone(),
-                    if is_selected {
-                        Style::brand().bold()
-                    } else {
-                        Style::fg(render::FG)
-                    },
-                );
-                row.push("  ", Style::plain());
-                row.push(skill.source.label(), Style::dim());
+                if is_selected {
+                    row.push(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
+                    row.push(
+                        skill.name.clone(),
+                        Style::brand().with_bg(render::CHIP_BG).bold(),
+                    );
+                    row.push("  ", Style::plain().with_bg(render::CHIP_BG));
+                    row.push(skill.source.label(), Style::dim().with_bg(render::CHIP_BG));
+                } else {
+                    row.push("   ", Style::plain());
+                    row.push(skill.name.clone(), Style::fg(render::FG));
+                    row.push("  ", Style::plain());
+                    row.push(skill.source.label(), Style::dim());
+                }
                 lines.push(row);
                 let description = if skill.description.is_empty() {
                     tr!("без описания", "no description").to_owned()
@@ -6218,16 +6482,12 @@ impl Screen {
                     skill.description.clone()
                 };
                 let mut detail = Line::new();
-                detail.push("      ", Style::plain());
+                detail.push("   ", Style::plain());
                 detail.push(description, Style::dim());
                 lines.push(detail);
                 lines.push(Line::new());
             }
-            let (_, terminal_height) = terminal::size()?;
-            let visible = (lines.len() + 2)
-                .min(usize::from(terminal_height).saturating_sub(2))
-                .max(4)
-                .saturating_sub(2);
+            let visible = self.panel_visible_cap()?;
             let row = selected * 3;
             if row < scroll {
                 scroll = row;
@@ -6238,8 +6498,8 @@ impl Screen {
             let panel = self.draw_panel(
                 &trf!("Скиллы · {}", "Skills · {}", catalog.skills.len()),
                 tr!(
-                    " ↑↓ — выбор · Enter — инструкции · Esc — закрыть ",
-                    " ↑↓ — select · Enter — instructions · Esc — close "
+                    "↑↓ — выбор · Enter — инструкции · Esc — закрыть",
+                    "↑↓ — select · Enter — instructions · Esc — close"
                 ),
                 &lines,
                 scroll,
@@ -6274,18 +6534,36 @@ impl Screen {
                     MouseEventKind::ScrollDown => {
                         selected = (selected + 1).min(catalog.skills.len() - 1);
                     }
-                    MouseEventKind::Up(MouseButton::Left) => {
-                        if let Some(hit_row) = panel.hit(mouse.column, mouse.row) {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(hit_row) =
+                            click.down(&panel, mouse.column, mouse.row)
+                        {
                             let idx = hit_row / 3;
                             if idx < catalog.skills.len() {
                                 selected = idx;
-                                preview = Some(idx);
-                                preview_scroll = 0;
                             }
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Row(hit_row)) => {
+                                let idx = hit_row / 3;
+                                if idx < catalog.skills.len() {
+                                    selected = idx;
+                                    preview = Some(idx);
+                                    preview_scroll = 0;
+                                }
+                            }
+                            Some(PanelTarget::Close | PanelTarget::Outside) => return Ok(()),
+                            _ => {}
                         }
                     }
                     _ => {}
                 },
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }
@@ -6309,6 +6587,7 @@ impl Screen {
         let mut scroll = 0usize;
         let mut checked: Vec<bool> = candidates.iter().map(|item| item.enabled).collect();
         let mut error: Option<String> = None;
+        let mut click = PanelClick::default();
         loop {
             let (title, footer, body) = match mode {
                 Mode::Servers => {
@@ -6329,33 +6608,37 @@ impl Screen {
                     for (index, server) in servers.iter().enumerate() {
                         let is_selected = index == selected;
                         let mut row = Line::new();
-                        row.push("  ", Style::plain());
+                        let bg_opt = is_selected.then_some(render::CHIP_BG);
+                        let with_bg = |s: Style| match bg_opt {
+                            Some(bg) => s.with_bg(bg),
+                            None => s,
+                        };
                         row.push(
-                            if is_selected { "›" } else { " " },
-                            if is_selected {
+                            if is_selected { " › " } else { "   " },
+                            with_bg(if is_selected {
                                 Style::brand().bold()
                             } else {
-                                Style::dim()
-                            },
+                                Style::plain()
+                            }),
                         );
                         row.push(
                             if server.running { "●" } else { "○" },
-                            if server.running {
+                            with_bg(if server.running {
                                 Style::brand()
                             } else {
                                 Style::dim()
-                            },
+                            }),
                         );
-                        row.push(" ", Style::plain());
+                        row.push(" ", with_bg(Style::plain()));
                         row.push(
                             server.name.clone(),
-                            if is_selected {
+                            with_bg(if is_selected {
                                 Style::brand().bold()
                             } else {
                                 Style::fg(render::FG)
-                            },
+                            }),
                         );
-                        row.push("  ", Style::plain());
+                        row.push("  ", with_bg(Style::plain()));
                         let detail = if server.running {
                             trf!("{} инстр.", "{} tools", server.tools)
                         } else if server.pending.is_some() {
@@ -6367,14 +6650,14 @@ impl Screen {
                         };
                         row.push(
                             detail,
-                            if server.error.is_some() {
+                            with_bg(if server.error.is_some() {
                                 Style::fg(render::WARN)
                             } else {
                                 Style::dim()
-                            },
+                            }),
                         );
-                        row.push("  ", Style::plain());
-                        row.push(server.source.clone(), Style::dim());
+                        row.push("  ", with_bg(Style::plain()));
+                        row.push(server.source.clone(), with_bg(Style::dim()));
                         lines.push(row);
                     }
                     if let Some(error) = &error {
@@ -6384,8 +6667,8 @@ impl Screen {
                     (
                         tr!("MCP-серверы", "MCP servers"),
                         tr!(
-                            " Enter — открыть · r — перезапуск · i — импорт · Esc — закрыть ",
-                            " Enter — open · r — restart · i — import · Esc — close "
+                            "Enter — открыть · r — перезапуск · i — импорт · Esc — закрыть",
+                            "Enter — open · r — restart · i — import · Esc — close"
                         ),
                         lines,
                     )
@@ -6420,8 +6703,8 @@ impl Screen {
                     (
                         tr!("Инструменты MCP", "MCP tools"),
                         tr!(
-                            " ↑↓ · PgUp/PgDn — прокрутка · Esc — назад ",
-                            " ↑↓ · PgUp/PgDn — scroll · Esc — back "
+                            "↑↓ · PgUp/PgDn — прокрутка · Esc — назад",
+                            "↑↓ · PgUp/PgDn — scroll · Esc — back"
                         ),
                         lines,
                     )
@@ -6439,15 +6722,19 @@ impl Screen {
                     }
                     for (index, candidate) in candidates.iter().enumerate() {
                         let is_selected = index == selected;
+                        let bg_opt = is_selected.then_some(render::CHIP_BG);
+                        let with_bg = |s: Style| match bg_opt {
+                            Some(bg) => s.with_bg(bg),
+                            None => s,
+                        };
                         let mut row = Line::new();
-                        row.push("  ", Style::plain());
                         row.push(
-                            if is_selected { "›" } else { " " },
-                            if is_selected {
+                            if is_selected { " › " } else { "   " },
+                            with_bg(if is_selected {
                                 Style::brand().bold()
                             } else {
-                                Style::dim()
-                            },
+                                Style::plain()
+                            }),
                         );
                         row.push(
                             if checked.get(index).copied().unwrap_or(false) {
@@ -6455,21 +6742,21 @@ impl Screen {
                             } else {
                                 "[ ] "
                             },
-                            Style::brand(),
+                            with_bg(Style::brand()),
                         );
                         row.push(
                             candidate.name.clone(),
-                            if is_selected {
+                            with_bg(if is_selected {
                                 Style::brand().bold()
                             } else {
                                 Style::fg(render::FG)
-                            },
+                            }),
                         );
-                        row.push("  ", Style::plain());
-                        row.push(candidate.source.clone(), Style::dim());
+                        row.push("  ", with_bg(Style::plain()));
+                        row.push(candidate.source.clone(), with_bg(Style::dim()));
                         lines.push(row);
                         let mut command = Line::new();
-                        command.push("        ", Style::plain());
+                        command.push("       ", Style::plain());
                         command.push(candidate.command.clone(), Style::dim());
                         for argument in &candidate.args {
                             command.push(" ", Style::dim());
@@ -6484,8 +6771,8 @@ impl Screen {
                     (
                         tr!("Импорт MCP", "MCP import"),
                         tr!(
-                            " Space — отметить · a — все · Enter — импортировать · Esc — назад ",
-                            " Space — toggle · a — all · Enter — import · Esc — back "
+                            "Space — отметить · a — все · Enter — импортировать · Esc — назад",
+                            "Space — toggle · a — all · Enter — import · Esc — back"
                         ),
                         lines,
                     )
@@ -6493,10 +6780,10 @@ impl Screen {
             };
             if matches!(mode, Mode::Servers) {
                 selected = selected.min(servers.len().saturating_sub(1));
-                let visible = usize::from(terminal::size()?.1).saturating_sub(4).max(2);
+                let visible = self.panel_visible_cap()?;
                 scroll = scroll.clamp(selected.saturating_add(1).saturating_sub(visible), selected);
             }
-            self.draw_panel(title, footer, &body, scroll, None)?;
+            let panel = self.draw_panel(title, footer, &body, scroll, None)?;
             match read_ui_event()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
@@ -6587,6 +6874,70 @@ impl Screen {
                         },
                     }
                 }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => match mode {
+                        Mode::Servers => selected = selected.saturating_sub(1),
+                        Mode::Tools(_) => scroll = scroll.saturating_sub(3),
+                        Mode::Import => selected = selected.saturating_sub(1),
+                    },
+                    MouseEventKind::ScrollDown => match mode {
+                        Mode::Servers => {
+                            selected = (selected + 1).min(servers.len().saturating_sub(1));
+                        }
+                        Mode::Tools(_) => {
+                            scroll = (scroll + 3).min(body.len().saturating_sub(panel.visible));
+                        }
+                        Mode::Import => {
+                            selected = (selected + 1).min(candidates.len().saturating_sub(1));
+                        }
+                    },
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row) {
+                            match mode {
+                                Mode::Servers if row < servers.len() => selected = row,
+                                Mode::Import if row / 3 < candidates.len() => selected = row / 3,
+                                _ => {}
+                            }
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Close | PanelTarget::Outside) => match mode {
+                                Mode::Servers => return Ok(McpAction::Close),
+                                Mode::Tools(_) | Mode::Import => {
+                                    mode = Mode::Servers;
+                                    scroll = 0;
+                                }
+                            },
+                            Some(PanelTarget::Row(row)) => match mode {
+                                Mode::Servers => {
+                                    if let Some(server) = servers.get(row) {
+                                        selected = row;
+                                        if let Some(pending) = server.pending {
+                                            return Ok(McpAction::Approve(pending));
+                                        }
+                                        mode = Mode::Tools(row);
+                                        scroll = 0;
+                                    }
+                                }
+                                Mode::Import => {
+                                    let idx = row / 3;
+                                    if let Some(value) = checked.get_mut(idx) {
+                                        selected = idx;
+                                        *value = !*value;
+                                    }
+                                }
+                                Mode::Tools(_) => {}
+                            },
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
                 _ => {}
             }
         }

@@ -164,6 +164,12 @@ pub(in crate::native) fn quantize(color: Color, depth: ColorDepth) -> Color {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct SavedTheme {
+    version: u8,
+    theme: Theme,
+}
+
 impl Theme {
     pub(in crate::native) const ALL: [Self; 5] = [
         Self::Neutral,
@@ -284,9 +290,20 @@ impl Theme {
             .and_then(|file| {
                 let mut bytes = Vec::new();
                 file.take(257).read_to_end(&mut bytes).ok()?;
-                (bytes.len() <= 256)
-                    .then(|| serde_json::from_slice(&bytes).ok())
-                    .flatten()
+                if bytes.len() > 256 {
+                    return None;
+                }
+                if let Ok(saved) = serde_json::from_slice::<SavedTheme>(&bytes)
+                    && saved.version >= 2
+                {
+                    return Some(saved.theme);
+                }
+                // Migrate legacy unversioned default `"sage"` to the new Neutral palette;
+                // preserve any other explicitly saved legacy theme.
+                match serde_json::from_slice::<Self>(&bytes).ok()? {
+                    Self::Sage => Some(Self::Neutral),
+                    other => Some(other),
+                }
             })
             .unwrap_or_default()
     }
@@ -295,7 +312,13 @@ impl Theme {
         let dir = work.join("oc-state/karrycode-agent");
         fs::create_dir_all(&dir)?;
         let mut draft = tempfile::NamedTempFile::new_in(&dir)?;
-        serde_json::to_writer(draft.as_file_mut(), &self)?;
+        serde_json::to_writer(
+            draft.as_file_mut(),
+            &SavedTheme {
+                version: 2,
+                theme: self,
+            },
+        )?;
         draft.as_file().sync_all()?;
         draft.persist(dir.join("appearance.json"))?;
         Ok(())
@@ -441,6 +464,17 @@ mod tests {
         assert_eq!(Theme::load(work.path()), Theme::Sage);
         Theme::ClaudeInspired.save(work.path())?;
         assert_eq!(Theme::load(work.path()), Theme::ClaudeInspired);
+        // Legacy unversioned `"sage"` default migrates cleanly to Neutral; `"midnight"` stays Midnight.
+        fs::write(
+            work.path().join("oc-state/karrycode-agent/appearance.json"),
+            b"\"sage\"",
+        )?;
+        assert_eq!(Theme::load(work.path()), Theme::Neutral);
+        fs::write(
+            work.path().join("oc-state/karrycode-agent/appearance.json"),
+            b"\"midnight\"",
+        )?;
+        assert_eq!(Theme::load(work.path()), Theme::Midnight);
         fs::write(
             work.path().join("oc-state/karrycode-agent/appearance.json"),
             b"\"obsolete\"",

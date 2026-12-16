@@ -67,19 +67,20 @@ pub(in crate::native) fn compute(
     let usable_w = cols.saturating_sub(1).max(1);
     let hints_h = u16::from(rows >= 6);
     let body_h = rows.saturating_sub(hints_h);
-    let hints = if hints_h > 0 {
-        Rect::new(0, rows - 1, usable_w, 1)
-    } else {
-        Rect::default()
-    };
 
+    // Overview rail runs full height (rows) seamlessly under y=0 tab bar, matching overview.png.
     let rail =
         (overview && cols >= OVERVIEW_MIN_COLS && usable_w > OVERVIEW_WIDTH + 20).then(|| {
             let rail_x = usable_w - OVERVIEW_WIDTH;
-            Rect::new(rail_x, 0, OVERVIEW_WIDTH, body_h)
+            Rect::new(rail_x, 0, OVERVIEW_WIDTH, rows)
         });
 
     let left_w = rail.map_or(usable_w, |r| r.x);
+    let hints = if hints_h > 0 {
+        Rect::new(0, rows - 1, left_w, 1)
+    } else {
+        Rect::default()
+    };
     let tabs_h = u16::from(body_h >= 6);
     let tabs = if tabs_h > 0 {
         Rect::new(0, 0, left_w, 1)
@@ -87,7 +88,12 @@ pub(in crate::native) fn compute(
         Rect::default()
     };
 
-    let avail_h = body_h.saturating_sub(tabs_h);
+    let hist_top = if tabs_h > 0 && rows >= 20 {
+        tabs_h + 1
+    } else {
+        tabs_h
+    };
+    let avail_h = body_h.saturating_sub(hist_top);
     let picker_h = if choices == 0 {
         0
     } else {
@@ -129,16 +135,12 @@ pub(in crate::native) fn compute(
         text.y
     };
 
-    let picker = (picker_h > 0).then(|| {
-        let px: u16 = if left_w >= 6 { 2 } else { 0 };
-        let pw = left_w.saturating_sub(px.saturating_mul(2));
-        Rect::new(px, editor.bottom(), pw, picker_h)
-    });
+    let picker = (picker_h > 0).then(|| Rect::new(inner_x, editor.bottom(), inner_w, picker_h));
 
     let hist_x: u16 = if left_w >= 6 { 2 } else { 0 };
-    let hist_w = left_w.saturating_sub(hist_x.saturating_mul(2));
-    let hist_h = editor.y.saturating_sub(tabs_h);
-    let history = Rect::new(hist_x, tabs_h, hist_w, hist_h);
+    let hist_w = left_w.saturating_sub(hist_x + u16::from(left_w >= 6));
+    let hist_h = editor.y.saturating_sub(hist_top);
+    let history = Rect::new(hist_x, hist_top, hist_w, hist_h);
 
     Layout {
         cols,
@@ -166,21 +168,26 @@ pub(in crate::native) fn compute_panel_box(
 ) -> Layout {
     let base = compute(cols, rows, overview, 1, 0);
     let body_h = rows.saturating_sub(base.hints.h);
-    let tabs_h = base.tabs.h;
-    let avail_h = body_h.saturating_sub(tabs_h);
+    let hist_top = base.history.y;
+    let avail_h = body_h.saturating_sub(hist_top);
     let min_history = if avail_h >= 14 { 3 } else { 1 };
     let max_panel_h = avail_h.saturating_sub(min_history).max(5);
     let panel_h = wanted_h.clamp(5, max_panel_h).min(avail_h.max(1));
     let panel_y = body_h.saturating_sub(panel_h);
-    let editor = Rect::new(base.editor.x, panel_y, base.editor.w, panel_h);
+    let left_w = base.tabs.w;
+    let panel_x: u16 = if left_w >= 8 { 2 } else { base.editor.x };
+    let panel_w = left_w
+        .saturating_sub(if left_w >= 8 { 3 } else { base.editor.x })
+        .max(12.min(left_w));
+    let editor = Rect::new(panel_x, panel_y, panel_w, panel_h);
     let inner = Rect::new(
         editor.x.saturating_add(1),
         editor.y.saturating_add(1),
         editor.w.saturating_sub(2),
         editor.h.saturating_sub(2),
     );
-    let hist_h = editor.y.saturating_sub(tabs_h);
-    let history = Rect::new(base.history.x, tabs_h, base.history.w, hist_h);
+    let hist_h = editor.y.saturating_sub(hist_top);
+    let history = Rect::new(base.history.x, hist_top, base.history.w, hist_h);
     Layout {
         history,
         editor,
@@ -233,7 +240,8 @@ mod tests {
     fn tui12_08_frame() {
         let l = compute(120, 30, true, 1, 0);
         assert_eq!(l.editor.xywh(), (1, 22, 90, 7));
-        assert_eq!(l.rail.unwrap().xywh(), (91, 0, 28, 29));
+        assert_eq!(l.rail.unwrap().xywh(), (91, 0, 28, 30));
+        assert_eq!(l.history.y, 2);
         assert_eq!(l.caret_row, 24);
         assert_eq!(compute(120, 30, false, 1, 0).editor.xywh(), (1, 22, 118, 7));
         assert!(compute(99, 24, true, 1, 0).rail.is_none());

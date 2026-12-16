@@ -221,7 +221,7 @@ pub(in crate::native) fn draw_rail(
             cursor_y += 1;
         }
     } else if data.steps.is_empty() && cursor_y + 2 < footer_top {
-        // Honest idle overview: show actual workspace folder, never fabricated tasks/diffs.
+        // Honest idle overview: show actual workspace folder, clickable to open /cd.
         put_line(
             out,
             usize::from(inner_x),
@@ -236,6 +236,11 @@ pub(in crate::native) fn draw_rail(
             &Line::of(clip(&data.project, inner_w), fg.bold()),
             inner_w,
         )?;
+        hits.push(
+            Rect::new(rail.x, cursor_y, rail.w, 3),
+            4070,
+            HitTarget::OverviewFolder,
+        );
     }
 
     // Bottom Context readout + progress bar
