@@ -120,6 +120,7 @@ impl Selection {
     pub fn text<'a>(&self, rows: impl Iterator<Item = (usize, &'a Line)>) -> Option<String> {
         let mut blocks = Vec::new();
         let mut rendered = String::new();
+        let mut pending_sep: Option<&'static str> = None;
         let mut original = None;
         let mut complete = true;
         let mut selected = false;
@@ -133,6 +134,9 @@ impl Selection {
                 columns.start = columns.start.max(line.copy_start());
                 columns.end = columns.end.min(line.copy_end());
                 if columns.start < columns.end {
+                    if let Some(sep) = pending_sep.take() {
+                        rendered.push_str(sep);
+                    }
                     rendered.extend(
                         split_line(line, &columns)
                             .filter(|(_, _, selected)| *selected)
@@ -152,11 +156,12 @@ impl Selection {
                     });
                 }
                 rendered.clear();
+                pending_sep = None;
                 original = None;
                 complete = true;
                 selected = false;
-            } else if selected {
-                rendered.push_str(separator);
+            } else if selected && !rendered.is_empty() {
+                pending_sep = Some(separator);
             }
         }
         if selected {
@@ -468,6 +473,49 @@ mod tests {
             selection
                 .text(view.rows.iter().enumerate().map(|(i, line)| (12 + i, line)))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn tui12_07_reverse_selection_keeps_links_and_code() {
+        let source = "Docs: [guide](https://example.com/docs)\n\n```rust\n    let x = 42;\n```";
+        let lines = super::super::render::assistant(source, 24);
+        // Drag in reverse: from the bottom-right corner back up to (0, 0).
+        let reverse_full = Selection {
+            anchor: Point {
+                row: lines.len() - 1,
+                column: 24,
+            },
+            end: Point { row: 0, column: 0 },
+            width: 24,
+            dragging: false,
+            pressed_url: None,
+        };
+        assert_eq!(
+            reverse_full.text(lines.iter().enumerate()).as_deref(),
+            Some(source)
+        );
+        use unicode_width::UnicodeWidthStr as _;
+        // Partial reverse drag over just the link text preserves visible label cleanly.
+        let plain = lines[0].plain_text();
+        let start_col = plain[..plain.find("guide").unwrap()].width();
+        let end_col = start_col + "guide".width();
+        let link_only = Selection {
+            anchor: Point {
+                row: 0,
+                column: end_col,
+            },
+            end: Point {
+                row: 0,
+                column: start_col,
+            },
+            width: 24,
+            dragging: false,
+            pressed_url: None,
+        };
+        assert_eq!(
+            link_only.text(lines.iter().enumerate()).as_deref(),
+            Some("guide")
         );
     }
 }

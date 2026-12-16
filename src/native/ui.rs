@@ -6,6 +6,8 @@
 //! interaction: history, `/` menu, F2 tool details, scrollback and the
 //! suspend/resume handshake used while a reviewed edit or a task runs.
 
+mod input;
+mod layout;
 #[cfg(test)]
 mod legacy_tests;
 mod models;
@@ -493,6 +495,9 @@ pub struct Screen {
     panel_frame: Option<PanelFrame>,
     viewport: Option<Viewport>,
     selection: Option<Selection>,
+    layout: layout::Layout,
+    hits: input::HitMap,
+    focus: input::Focus,
     permission_mode: super::permissions::Mode,
     dialog_mode: DialogMode,
     recovery: bool,
@@ -502,10 +507,11 @@ pub struct Screen {
 
 impl Screen {
     pub fn open() -> Result<Self> {
+        install_terminal_panic_hook();
         terminal::enable_raw_mode()?;
         let screen = Self::new(None);
         if let Err(error) = enter() {
-            let _ = terminal::disable_raw_mode();
+            restore_terminal();
             return Err(error.into());
         }
         #[cfg(unix)]
@@ -586,6 +592,9 @@ impl Screen {
             panel_frame: None,
             viewport: None,
             selection: None,
+            layout: layout::Layout::default(),
+            hits: input::HitMap::default(),
+            focus: input::Focus::Editor,
             permission_mode: Default::default(),
             dialog_mode: DialogMode::Agent,
             recovery: false,
@@ -778,11 +787,47 @@ impl Screen {
                 continue;
             }
             redraw = true;
+            let items = self.menu(directory);
+            let count = items.len();
+            self.focus = if count > 0 {
+                input::Focus::Picker
+            } else {
+                input::Focus::Editor
+            };
+            if let Some(action) = input::route(event.clone(), &self.layout, &mut self.focus) {
+                match action {
+                    input::UiAction::StopDesktop if self.desktop_active => {
+                        return Ok(Some(super::desktop::STOP_COMMAND.into()));
+                    }
+                    input::UiAction::Resize(_, _) => {
+                        self.hits.invalidate();
+                        self.selection = None;
+                        continue;
+                    }
+                    input::UiAction::OpenAccess => {
+                        return Ok(Some("/permissions".into()));
+                    }
+                    input::UiAction::ToggleDetails => {
+                        self.selection = None;
+                        self.details = !self.details;
+                        continue;
+                    }
+                    input::UiAction::ToggleTools => {
+                        self.selection = None;
+                        self.reasoning_details = !self.reasoning_details;
+                        continue;
+                    }
+                    input::UiAction::ClosePicker if count > 0 => {
+                        self.menu_closed = true;
+                        self.armed = false;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
-                    let items = self.menu(directory);
-                    let count = items.len();
                     let mut edited = false;
                     match key.code {
                         KeyCode::F(6) => {
@@ -970,7 +1015,13 @@ impl Screen {
                         }
                     }
                 }
-                Event::Mouse(mouse) => self.chat_mouse(mouse),
+                Event::Mouse(mouse) => {
+                    let _ = self.chat_mouse(mouse, count);
+                }
+                Event::Resize(_, _) => {
+                    self.hits.invalidate();
+                    self.selection = None;
+                }
                 Event::Paste(text) => {
                     self.selection = None;
                     self.paste_prompt(&text);
@@ -1001,7 +1052,40 @@ impl Screen {
         self.tick = self.tick.wrapping_add(1);
         self.draw(history, Some((output, reasoning)), model, directory)?;
         if event::poll(Duration::from_millis(40))? {
-            match event::read()? {
+            let ev = event::read()?;
+            let items = self.menu(directory);
+            self.focus = if items.is_empty() {
+                input::Focus::Editor
+            } else {
+                input::Focus::Picker
+            };
+            if let Some(action) = input::route(ev.clone(), &self.layout, &mut self.focus) {
+                match action {
+                    input::UiAction::StopDesktop if self.desktop_active => {
+                        return Ok(StreamControl::Command(super::desktop::STOP_COMMAND.into()));
+                    }
+                    input::UiAction::Resize(_, _) => {
+                        self.hits.invalidate();
+                        self.selection = None;
+                        return Ok(StreamControl::Continue);
+                    }
+                    input::UiAction::OpenAccess => {
+                        return Ok(StreamControl::Command("/permissions".into()));
+                    }
+                    input::UiAction::ToggleDetails => {
+                        self.selection = None;
+                        self.details = !self.details;
+                        return Ok(StreamControl::Continue);
+                    }
+                    input::UiAction::ToggleTools => {
+                        self.selection = None;
+                        self.reasoning_details = !self.reasoning_details;
+                        return Ok(StreamControl::Continue);
+                    }
+                    _ => {}
+                }
+            }
+            match ev {
                 Event::Key(key) if key.code == KeyCode::Esc => {
                     let release = cfg!(windows);
                     #[cfg(unix)]
@@ -1016,7 +1100,6 @@ impl Screen {
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
-                    let items = self.menu(directory);
                     match key.code {
                         KeyCode::F(8) if self.desktop_active => {
                             return Ok(StreamControl::Command(super::desktop::STOP_COMMAND.into()));
@@ -1117,7 +1200,13 @@ impl Screen {
                         _ => {}
                     }
                 }
-                Event::Mouse(mouse) => self.chat_mouse(mouse),
+                Event::Mouse(mouse) => {
+                    let _ = self.chat_mouse(mouse, items.len());
+                }
+                Event::Resize(_, _) => {
+                    self.hits.invalidate();
+                    self.selection = None;
+                }
                 Event::Paste(text) => {
                     self.paste_prompt(&text);
                     self.selected = 0;
@@ -1311,14 +1400,42 @@ impl Screen {
         Some(item.to_owned())
     }
 
-    fn chat_mouse(&mut self, mouse: MouseEvent) {
+    fn chat_mouse(&mut self, mouse: MouseEvent, menu_count: usize) -> Option<input::HitTarget> {
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_add(5),
-            MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(5),
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                match input::route(Event::Mouse(mouse), &self.layout, &mut self.focus) {
+                    Some(input::UiAction::ScrollPicker(delta)) if menu_count > 0 => {
+                        if delta < 0 {
+                            self.selected =
+                                (self.selected.min(menu_count - 1) + menu_count - 1) % menu_count;
+                        } else {
+                            self.selected = (self.selected.min(menu_count - 1) + 1) % menu_count;
+                        }
+                    }
+                    Some(input::UiAction::ScrollHistory(delta)) => {
+                        let step = usize::from(delta.unsigned_abs()).max(3);
+                        if delta < 0 {
+                            self.scroll = self.scroll.saturating_add(step);
+                        } else {
+                            self.scroll = self.scroll.saturating_sub(step);
+                        }
+                    }
+                    _ => {}
+                }
+                None
+            }
             MouseEventKind::Down(MouseButton::Left) => {
-                self.selection = self.viewport.as_ref().and_then(|view| view.begin(mouse));
+                if self.hits.mouse_down(mouse.column, mouse.row) {
+                    self.selection = None;
+                } else {
+                    self.selection = self.viewport.as_ref().and_then(|view| view.begin(mouse));
+                }
+                None
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(target) = self.hits.mouse_up(mouse.column, mouse.row) {
+                    return Some(target);
+                }
                 if let (Some(view), Some(selection)) = (&self.viewport, &mut self.selection) {
                     let url = selection.release_link(view, mouse);
                     selection.extend(view, mouse);
@@ -1329,8 +1446,10 @@ impl Screen {
                         }
                     }
                 }
+                None
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                self.hits.mouse_drag(mouse.column, mouse.row);
                 if let (Some(view), Some(selection)) = (&self.viewport, &mut self.selection) {
                     selection.extend(view, mouse);
                     if usize::from(mouse.row) <= view.top {
@@ -1340,8 +1459,9 @@ impl Screen {
                         self.scroll = self.scroll.saturating_sub(1);
                     }
                 }
+                None
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -1577,6 +1697,55 @@ impl Screen {
         let inset = layout.map_or(0, |layout| layout.input_inset);
         let prompt_width = content.saturating_sub(2 * inset);
         let prompt_left = margin + inset;
+        let next_frame = layout::Layout {
+            cols: terminal_width,
+            rows: terminal_height,
+            tabs: layout::Rect::default(),
+            history: layout::Rect::new(
+                margin as u16,
+                header_height as u16,
+                content as u16,
+                conv_rows as u16,
+            ),
+            editor: layout::Rect::new(
+                prompt_left as u16,
+                box_top as u16,
+                prompt_width as u16,
+                (composer_rows + 2) as u16,
+            ),
+            text: layout::Rect::new(
+                (prompt_left + 1) as u16,
+                (box_top + 1) as u16,
+                prompt_width.saturating_sub(2) as u16,
+                composer_rows as u16,
+            ),
+            divider_row: (box_top + composer_rows + 1) as u16,
+            settings: layout::Rect::new(
+                margin as u16,
+                (box_top + composer_rows + 2) as u16,
+                content as u16,
+                1,
+            ),
+            caret_row: (box_top + 1) as u16,
+            picker: (!menu.is_empty()).then(|| {
+                layout::Rect::new(
+                    margin as u16,
+                    (box_top + composer_rows + 2) as u16,
+                    content as u16,
+                    menu_rows as u16,
+                )
+            }),
+            hints: layout::Rect::new(
+                margin as u16,
+                terminal_height.saturating_sub(1),
+                content as u16,
+                1,
+            ),
+            rail: None,
+        };
+        let frame_changed = self.layout != next_frame;
+        self.layout = next_frame;
+        self.hits.begin_frame(frame_changed);
         let frame = layout
             .map_or(super::appearance::Border::default(), |layout| layout.border)
             .frame();
@@ -2616,10 +2785,12 @@ impl Screen {
                     redraw = true;
                 }
                 Event::Mouse(mouse) => {
-                    self.chat_mouse(mouse);
+                    let _ = self.chat_mouse(mouse, 0);
                     redraw = true;
                 }
                 Event::Resize(_, _) => {
+                    self.hits.invalidate();
+                    self.selection = None;
                     redraw = true;
                 }
                 _ => {}
@@ -3613,6 +3784,7 @@ impl Screen {
         if self.enhanced_keys {
             let _ = execute!(io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
         }
+        TERMINAL_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
         let display = execute!(
             io::stdout(),
             DisableMouseCapture,
@@ -3626,7 +3798,38 @@ impl Screen {
     }
 }
 
+static TERMINAL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+
+fn restore_terminal() {
+    #[cfg(unix)]
+    let _ = execute!(io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
+    let _ = execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        SetAttribute(Attribute::Reset),
+        ResetColor,
+        LeaveAlternateScreen,
+        Show
+    );
+    let _ = terminal::disable_raw_mode();
+}
+
+fn install_terminal_panic_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if TERMINAL_ACTIVE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                restore_terminal();
+            }
+            previous(info);
+        }));
+    });
+}
+
 fn enter() -> io::Result<()> {
+    TERMINAL_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
     execute!(
         io::stdout(),
         EnterAlternateScreen,
@@ -4128,6 +4331,9 @@ mod tests {
             panel_frame: None,
             viewport: None,
             selection: None,
+            layout: layout::Layout::default(),
+            hits: input::HitMap::default(),
+            focus: input::Focus::Editor,
             permission_mode: crate::native::permissions::Mode::Ask,
             dialog_mode: crate::native::permissions::DialogMode::Agent,
             recovery: false,
@@ -4381,5 +4587,12 @@ mod tests {
         assert!(!compact_text.iter().any(|line| line.contains("four")));
         assert!(full_text.iter().any(|line| line.contains("four")));
         assert!(!full_text.iter().any(|line| line.contains("+1")));
+    }
+
+    #[test]
+    fn tui12_07_headless_does_not_activate_terminal() {
+        let screen = Screen::headless("check".into());
+        assert!(screen.is_headless());
+        assert!(!TERMINAL_ACTIVE.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
