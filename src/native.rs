@@ -43,6 +43,7 @@ mod sandbox;
 mod settings;
 mod skills;
 mod subagents;
+mod tabs;
 mod tasks;
 mod tools;
 mod turn;
@@ -241,6 +242,8 @@ impl Provider {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Session {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     project: String,
     portable: bool,
     messages: Vec<Message>,

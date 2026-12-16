@@ -29,6 +29,10 @@ pub(super) struct Agent<'a> {
     pub(super) browser_enabled: bool,
     pub(super) batch_undo: Option<changes::Batch>,
     pub(super) index: usize,
+    pub(super) session_id: u128,
+    pub(super) tabs: tabs::Tabs,
+    pub(super) tab_states: std::collections::HashMap<u128, tabs::TabState>,
+    pub(super) close_after_turn: bool,
     pub(super) bundle: PathBuf,
     pub(super) directory: PathBuf,
     pub(super) safe_ui: bool,
@@ -148,16 +152,21 @@ impl<'a> Agent<'a> {
             .sessions
             .iter()
             .rposition(|session| session.project == project && session.portable == portable);
-        let index = index.unwrap_or_else(|| {
-            state.sessions.push(Session {
-                project,
-                portable,
-                messages: vec![],
-                mode: DialogMode::Agent,
-                ..Default::default()
-            });
-            state.sessions.len() - 1
-        });
+        let index = match index {
+            Some(idx) => idx,
+            None => {
+                let id = tabs::fresh_id()?;
+                state.sessions.push(Session {
+                    id: Some(tabs::format_id(id)),
+                    project,
+                    portable,
+                    messages: vec![],
+                    mode: DialogMode::Agent,
+                    ..Default::default()
+                });
+                state.sessions.len() - 1
+            }
+        };
         let batch_undo: Option<changes::Batch> = None;
         let browser_enabled = true;
         #[cfg(windows)]
@@ -172,6 +181,14 @@ impl<'a> Agent<'a> {
         let wire_route = None;
         // Headless runs behave like /temporary: a fresh Agent chat that is never saved.
         let temporary = recovery || screen.is_headless();
+        let session_id = if temporary {
+            tabs::fresh_id()?
+        } else {
+            tabs::session_id(&state.sessions[index]).unwrap_or(tabs::fresh_id()?)
+        };
+        screen.set_session_key(session_id);
+        let tabs_state = tabs::Tabs::new(session_id);
+        let tab_states = std::collections::HashMap::new();
         let mut history = if temporary {
             Vec::new()
         } else {
@@ -278,6 +295,10 @@ impl<'a> Agent<'a> {
             hub,
             images,
             index,
+            session_id,
+            tabs: tabs_state,
+            tab_states,
+            close_after_turn: false,
             last_check,
             last_config_error,
             last_project_warning,
@@ -302,7 +323,7 @@ impl<'a> Agent<'a> {
             wire_route,
             workspace,
             efforts,
-            keys: events::KeyGen::new(),
+            keys: events::KeyGen::for_session(session_id),
             directory: current_directory,
             #[cfg(windows)]
             desktop,
@@ -338,9 +359,12 @@ impl<'a> Agent<'a> {
                 self.last_project_warning = displayed_warning;
             }
             let preferences = self.preferences();
-            if !self.temporary && self.state.sessions[self.index].mode != self.screen.dialog_mode()
+            if !self.temporary
+                && let Some(idx) = self.find_session_index(self.session_id)
+                && self.state.sessions[idx].mode != self.screen.dialog_mode()
             {
-                self.state.sessions[self.index].mode = self.screen.dialog_mode();
+                self.index = idx;
+                self.state.sessions[idx].mode = self.screen.dialog_mode();
                 save(self.profile.work.path(), &self.state)?;
                 self.profile.save()?;
             }
@@ -388,12 +412,17 @@ impl<'a> Agent<'a> {
                 }
             };
             self.screen.sync_overview(&self.plan, directory);
+            self.sync_tab_bar();
             let Some(mut input) =
                 self.screen
                     .input(&self.history, &label, directory, self.diagnose)?
             else {
                 break;
             };
+            if let Some(tab_cmd) = tabs::parse_control(&input) {
+                self.handle_tab_command(tab_cmd)?;
+                continue;
+            }
             if !self.recovery
                 && let Some(("/panels", requested)) = catalog::parse(&input)
             {
@@ -658,10 +687,264 @@ impl<'a> Agent<'a> {
             }
             self.resume_turn = false;
             self.keys.next_turn();
+            self.tabs.set_busy(self.session_id, true);
+            self.sync_tab_bar();
             self.screen.begin_turn(submitted_at);
 
             let settings_changed = self.run_turn(&turn_resolved, &label)?;
+            self.tabs.set_busy(self.session_id, false);
             self.finish_turn(turn_mode, &turn_provider, settings_changed)?;
+            if std::mem::take(&mut self.close_after_turn) {
+                self.handle_tab_command(tabs::TabCommand::CloseActive)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn find_session_index(&self, id: u128) -> Option<usize> {
+        self.state
+            .sessions
+            .iter()
+            .position(|session| tabs::session_id(session) == Some(id))
+    }
+
+    pub(super) fn sync_session_index(&mut self) -> usize {
+        if let Some(idx) = self.find_session_index(self.session_id) {
+            self.index = idx;
+            return idx;
+        }
+        let (project, portable) = project_location(&self.bundle, &self.directory);
+        self.state.sessions.push(Session {
+            id: Some(tabs::format_id(self.session_id)),
+            project,
+            portable,
+            messages: Vec::new(),
+            mode: self.screen.dialog_mode(),
+            ..Default::default()
+        });
+        self.index = self.state.sessions.len() - 1;
+        self.index
+    }
+
+    pub(super) fn sync_tab_bar(&mut self) {
+        let items: Vec<tabs::TabBarItem> = self
+            .tabs
+            .order()
+            .iter()
+            .map(|&id| {
+                if id == self.session_id {
+                    tabs::TabBarItem {
+                        title: tabs::session_title(&self.history),
+                        active: true,
+                        busy: self.tabs.is_busy(id),
+                        asking: false,
+                        conflict: false,
+                    }
+                } else if let Some(st) = self.tab_states.get(&id) {
+                    tabs::TabBarItem {
+                        title: tabs::session_title(&st.history),
+                        active: false,
+                        busy: self.tabs.is_busy(id),
+                        asking: st.ui.pending_questions.is_some(),
+                        conflict: false,
+                    }
+                } else {
+                    tabs::TabBarItem {
+                        title: tr!("Новая сессия", "New session").to_owned(),
+                        active: false,
+                        busy: self.tabs.is_busy(id),
+                        asking: false,
+                        conflict: false,
+                    }
+                }
+            })
+            .collect();
+        self.screen.sync_tabs(items, self.tabs.has_closed());
+    }
+
+    pub(super) fn stash_active_tab(&mut self) {
+        #[cfg(windows)]
+        {
+            self.desktop_access.reset_chat();
+            self.desktop = None;
+            self.screen.desktop_active(false);
+        }
+        self.preview = None;
+        let state = tabs::TabState {
+            session_id: self.session_id,
+            history: std::mem::take(&mut self.history),
+            directory: self.directory.clone(),
+            plan: std::mem::take(&mut self.plan),
+            proposed_plan: self.proposed_plan.take(),
+            planning: std::mem::take(&mut self.planning),
+            diagnose: std::mem::take(&mut self.diagnose),
+            temporary: std::mem::take(&mut self.temporary),
+            choice: self.choice.take(),
+            efforts: std::mem::take(&mut self.efforts),
+            wire: std::mem::take(&mut self.wire),
+            wire_route: self.wire_route.take(),
+            resume_turn: std::mem::take(&mut self.resume_turn),
+            images: std::mem::take(&mut self.images),
+            batch_undo: self.batch_undo.take(),
+            results: std::mem::take(&mut self.results),
+            authoring: std::mem::take(&mut self.authoring),
+            last_check: self.last_check.take(),
+            keys: self.keys,
+            browser_enabled: self.browser_enabled,
+            ui: self.screen.take_tab_ui(),
+        };
+        self.tab_states.insert(self.session_id, state);
+    }
+
+    pub(super) fn activate_tab_state(&mut self, id: u128) -> Result<()> {
+        let next = if let Some(saved_tab) = self.tab_states.remove(&id) {
+            saved_tab
+        } else if let Some(idx) = self.find_session_index(id) {
+            tabs::TabState::from_session(id, &self.state.sessions[idx], self.directory.clone())
+        } else {
+            tabs::TabState::fresh(id, self.directory.clone(), self.recovery)
+        };
+        let dir_changed = next.directory != self.directory;
+        self.session_id = next.session_id;
+        self.history = next.history;
+        self.directory = next.directory;
+        self.plan = next.plan;
+        self.proposed_plan = next.proposed_plan;
+        self.planning = next.planning;
+        self.diagnose = next.diagnose;
+        self.temporary = next.temporary || self.recovery;
+        self.choice = next.choice;
+        self.efforts = next.efforts;
+        self.wire = next.wire;
+        self.wire_route = next.wire_route;
+        self.resume_turn = next.resume_turn;
+        self.images = next.images;
+        self.batch_undo = next.batch_undo;
+        self.results = next.results;
+        self.authoring = next.authoring;
+        self.last_check = next.last_check;
+        self.keys = next.keys;
+        self.browser_enabled = next.browser_enabled;
+        self.screen.load_tab_ui(next.ui);
+        self.screen.set_planning(self.planning);
+        if let Some(idx) = self.find_session_index(self.session_id) {
+            self.index = idx;
+        }
+        if dir_changed && !self.recovery {
+            self.skills = skills::discover(&self.directory, self.root);
+            self.registry = extensions::Registry::load(
+                self.root,
+                &self.directory,
+                &self.state.settings.extensions,
+            );
+            self.registry.skills(&mut self.skills);
+            if !self.safe_ui {
+                self.packs = self.registry.appearances();
+                restore_appearance(&mut self.screen, &self.packs, &self.state.settings)?;
+            }
+            self.hub = mcp::Hub::load(&self.directory);
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_session_tab(&mut self, session_idx: usize) -> Result<()> {
+        let target_id = match tabs::session_id(&self.state.sessions[session_idx]) {
+            Some(id) => id,
+            None => {
+                let id = tabs::fresh_id()?;
+                self.state.sessions[session_idx].id = Some(tabs::format_id(id));
+                id
+            }
+        };
+        if target_id == self.session_id && !self.temporary {
+            return Ok(());
+        }
+        self.stash_active_tab();
+        let already_open = self.tabs.order().contains(&target_id);
+        self.tabs.open(target_id);
+        if !already_open && !self.tab_states.contains_key(&target_id) {
+            let st = tabs::TabState::from_session(
+                target_id,
+                &self.state.sessions[session_idx],
+                self.directory.clone(),
+            );
+            self.tab_states.insert(target_id, st);
+        }
+        self.activate_tab_state(target_id)
+    }
+
+    pub(super) fn handle_tab_command(&mut self, cmd: tabs::TabCommand) -> Result<()> {
+        match cmd {
+            tabs::TabCommand::New => {
+                self.stash_active_tab();
+                let id = tabs::fresh_id()?;
+                self.tabs.open(id);
+                let st = tabs::TabState::fresh(id, self.directory.clone(), self.recovery);
+                self.tab_states.insert(id, st);
+                self.activate_tab_state(id)?;
+            }
+            tabs::TabCommand::Switch(index) | tabs::TabCommand::SelectSlot(index) => {
+                if let Some(&target_id) = self.tabs.order().get(index)
+                    && target_id != self.session_id
+                {
+                    self.stash_active_tab();
+                    if let Some(next_id) = self.tabs.switch_index(index) {
+                        self.activate_tab_state(next_id)?;
+                    }
+                }
+            }
+            tabs::TabCommand::Step(delta) => {
+                if self.tabs.order().len() > 1 {
+                    self.stash_active_tab();
+                    if let Some(next_id) = self.tabs.step(delta) {
+                        self.activate_tab_state(next_id)?;
+                    }
+                }
+            }
+            tabs::TabCommand::Close(index) => {
+                if let Some(&target_id) = self.tabs.order().get(index) {
+                    self.close_tab_id(target_id)?;
+                }
+            }
+            tabs::TabCommand::CloseActive => {
+                let target_id = self.session_id;
+                self.close_tab_id(target_id)?;
+            }
+            tabs::TabCommand::Restore => {
+                if let Some(restored_id) = self.tabs.restore() {
+                    self.stash_active_tab();
+                    self.activate_tab_state(restored_id)?;
+                } else {
+                    self.screen.notice(tr!(
+                        "Нет закрытых вкладок для возврата.",
+                        "No closed tabs to restore."
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn close_tab_id(&mut self, target_id: u128) -> Result<()> {
+        if self.tabs.is_busy(target_id) {
+            if !self.screen.confirm_close_busy_tab()? {
+                return Ok(());
+            }
+            self.tabs.close_stopped(target_id);
+        } else if !self.tabs.close_idle(target_id) {
+            return Ok(());
+        }
+        if target_id == self.session_id {
+            self.stash_active_tab();
+            if self.tabs.is_empty() {
+                let fresh = tabs::fresh_id()?;
+                self.tabs.open(fresh);
+                let st = tabs::TabState::fresh(fresh, self.directory.clone(), self.recovery);
+                self.tab_states.insert(fresh, st);
+                self.activate_tab_state(fresh)?;
+            } else if let Some(next_id) = self.tabs.active() {
+                self.activate_tab_state(next_id)?;
+            }
         }
         Ok(())
     }
@@ -794,12 +1077,13 @@ impl<'a> Agent<'a> {
             self.images.clear();
         }
         if !self.temporary {
-            self.state.sessions[self.index].messages = self.history.clone();
-            self.state.sessions[self.index].mode = self.screen.dialog_mode();
-            self.state.sessions[self.index].plan = self.plan.clone();
-            self.state.sessions[self.index].model = self.choice.clone();
-            self.state.sessions[self.index].efforts = self.efforts.clone();
-            self.state.sessions[self.index].proposal = self.proposed_plan.clone();
+            let idx = self.sync_session_index();
+            self.state.sessions[idx].messages = self.history.clone();
+            self.state.sessions[idx].mode = self.screen.dialog_mode();
+            self.state.sessions[idx].plan = self.plan.clone();
+            self.state.sessions[idx].model = self.choice.clone();
+            self.state.sessions[idx].efforts = self.efforts.clone();
+            self.state.sessions[idx].proposal = self.proposed_plan.clone();
             save(self.profile.work.path(), &self.state)?;
             self.profile.save()?;
         } else if settings_changed && !self.recovery {
@@ -862,7 +1146,10 @@ fn load_start_state(work: &Path, recovery: bool) -> Result<(State, Option<anyhow
         Err(error) => Err(error.into()),
     };
     match result.with_context(|| path.display().to_string()) {
-        Ok(state) => Ok((state, None)),
+        Ok(mut state) => {
+            tabs::assign_ids(&mut state.sessions)?;
+            Ok((state, None))
+        }
         Err(error) if recovery => Ok((fallback(), Some(error))),
         Err(error) => Err(error),
     }
@@ -1043,6 +1330,41 @@ mod recovery_tests {
         assert!(state.connections.is_empty() && state.sessions.is_empty() && warning.is_some());
         assert_eq!(fs::read(path)?, damaged);
         assert!(!recovery_allows("/mcp") && !recovery_allows("/model") && recovery_allows("/exit"));
+        Ok(())
+    }
+
+    #[test]
+    fn tui12_15_load_assigns_ids_without_rewriting_profile_on_read() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let path = state_path(work.path());
+        fs::create_dir_all(path.parent().unwrap())?;
+        let legacy = State {
+            sessions: vec![
+                Session {
+                    id: None,
+                    project: "p".into(),
+                    ..Default::default()
+                },
+                Session {
+                    id: None,
+                    project: "p".into(),
+                    ..Default::default()
+                },
+            ],
+            ..State::default()
+        };
+        let raw = serde_json::to_vec(&legacy)?;
+        fs::write(&path, &raw)?;
+        let (loaded, warning) = load_start_state(work.path(), false)?;
+        assert!(warning.is_none());
+        assert_eq!(loaded.sessions.len(), 2);
+        let id0 = loaded.sessions[0].id.as_deref().unwrap();
+        let id1 = loaded.sessions[1].id.as_deref().unwrap();
+        assert_eq!(id0.len(), 32);
+        assert_eq!(id1.len(), 32);
+        assert_ne!(id0, id1);
+        // File on disk MUST remain completely untouched by read-only load!
+        assert_eq!(fs::read(&path)?, raw);
         Ok(())
     }
 }

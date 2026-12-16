@@ -142,6 +142,13 @@ impl Agent<'_> {
                         canceled.store(true, Ordering::Relaxed);
                         break;
                     }
+                    ui::StreamControl::Command(command)
+                        if tabs::parse_control(&command) == Some(tabs::TabCommand::CloseActive) =>
+                    {
+                        self.close_after_turn = true;
+                        canceled.store(true, Ordering::Relaxed);
+                        break;
+                    }
                     #[cfg(windows)]
                     ui::StreamControl::Command(command) if command == desktop::STOP_COMMAND => {
                         self.desktop = None;

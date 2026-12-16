@@ -532,7 +532,73 @@ pub struct Screen {
     dialog_mode: DialogMode,
     recovery: bool,
     approval_card: bool,
+    tab_bar: Vec<super::tabs::TabBarItem>,
+    tab_bar_has_closed: bool,
+    tab_bar_scroll: usize,
+    tab_bar_last_active: usize,
+    tab_bar_manual_scroll: bool,
     headless: Option<super::headless::Headless>,
+}
+
+/// Per-tab UI state extracted when switching between tabs (kept strictly in memory).
+pub(in crate::native) struct TabUiState {
+    pub draft: Draft,
+    submitted_draft: Option<Draft>,
+    saved_draft: Option<Draft>,
+    queued: Option<Draft>,
+    submit_queued: bool,
+    submitted: Vec<Draft>,
+    nav: Option<usize>,
+    selected: usize,
+    menu_closed: bool,
+    picker: picker::Picker,
+    pub pending_questions: Option<(super::questions::Questions, bool)>,
+    scroll: usize,
+    scroll_anchor: Option<(usize, usize)>,
+    details: details::Details,
+    commands: std::collections::HashMap<super::events::OpKey, details::CommandStream>,
+    history_focus: Option<input::HitTarget>,
+    permission_mode: super::permissions::Mode,
+    pub dialog_mode: DialogMode,
+    stats: Stats,
+    change_log: super::changes::ChangeLog,
+    notice: Notice,
+    session_key: u128,
+    input_estimate: Option<u32>,
+}
+
+impl TabUiState {
+    pub(in crate::native) fn fresh(session_key: u128) -> Self {
+        Self {
+            draft: Draft::default(),
+            submitted_draft: None,
+            saved_draft: None,
+            queued: None,
+            submit_queued: false,
+            submitted: Vec::new(),
+            nav: None,
+            selected: 0,
+            menu_closed: false,
+            picker: picker::Picker::default(),
+            pending_questions: None,
+            scroll: 0,
+            scroll_anchor: None,
+            details: details::Details::default(),
+            commands: std::collections::HashMap::new(),
+            history_focus: None,
+            permission_mode: Default::default(),
+            dialog_mode: DialogMode::Agent,
+            stats: Stats::default(),
+            change_log: super::changes::ChangeLog::default(),
+            notice: Notice::default(),
+            session_key,
+            input_estimate: None,
+        }
+    }
+}
+
+pub(in crate::native) fn sanitize_text(text: &str) -> String {
+    render::sanitize(text)
 }
 
 impl Screen {
@@ -647,8 +713,123 @@ impl Screen {
             dialog_mode: DialogMode::Agent,
             recovery: false,
             approval_card: false,
+            tab_bar: Vec::new(),
+            tab_bar_has_closed: false,
+            tab_bar_scroll: 0,
+            tab_bar_last_active: 0,
+            tab_bar_manual_scroll: false,
             headless,
         }
+    }
+
+    pub(in crate::native) fn sync_tabs(
+        &mut self,
+        items: Vec<super::tabs::TabBarItem>,
+        has_closed: bool,
+    ) {
+        let active = items.iter().position(|t| t.active).unwrap_or(0);
+        if active != self.tab_bar_last_active || items.len() != self.tab_bar.len() {
+            self.tab_bar_manual_scroll = false;
+            self.tab_bar_last_active = active;
+        }
+        self.tab_bar = items;
+        self.tab_bar_has_closed = has_closed;
+    }
+
+    pub(in crate::native) fn set_session_key(&mut self, key: u128) {
+        self.session_key = key;
+    }
+
+    pub(in crate::native) fn take_tab_ui(&mut self) -> TabUiState {
+        TabUiState {
+            draft: std::mem::take(&mut self.draft),
+            submitted_draft: self.submitted_draft.take(),
+            saved_draft: self.saved_draft.take(),
+            queued: self.queued.take(),
+            submit_queued: std::mem::take(&mut self.submit_queued),
+            submitted: std::mem::take(&mut self.submitted),
+            nav: self.nav.take(),
+            selected: std::mem::take(&mut self.selected),
+            menu_closed: std::mem::take(&mut self.menu_closed),
+            picker: std::mem::take(&mut self.picker),
+            pending_questions: self.pending_questions.take(),
+            scroll: std::mem::take(&mut self.scroll),
+            scroll_anchor: self.scroll_anchor.take(),
+            details: std::mem::take(&mut self.details),
+            commands: std::mem::take(&mut self.commands),
+            history_focus: self.history_focus.take(),
+            permission_mode: std::mem::take(&mut self.permission_mode),
+            dialog_mode: self.dialog_mode,
+            stats: std::mem::take(&mut self.stats),
+            change_log: std::mem::take(&mut self.change_log),
+            notice: std::mem::take(&mut self.notice),
+            session_key: self.session_key,
+            input_estimate: self.input_estimate.take(),
+        }
+    }
+
+    pub(in crate::native) fn load_tab_ui(&mut self, ui: TabUiState) {
+        self.draft = ui.draft;
+        self.submitted_draft = ui.submitted_draft;
+        self.saved_draft = ui.saved_draft;
+        self.queued = ui.queued;
+        self.submit_queued = ui.submit_queued;
+        self.submitted = ui.submitted;
+        self.nav = ui.nav;
+        self.selected = ui.selected;
+        self.menu_closed = ui.menu_closed;
+        self.picker = ui.picker;
+        self.pending_questions = ui.pending_questions;
+        self.scroll = ui.scroll;
+        self.scroll_anchor = ui.scroll_anchor;
+        self.details = ui.details;
+        self.commands = ui.commands;
+        self.commands_version = self.commands_version.wrapping_add(1);
+        self.history_focus = ui.history_focus;
+        self.permission_mode = ui.permission_mode;
+        if !self.recovery {
+            self.dialog_mode = ui.dialog_mode;
+        }
+        self.stats = ui.stats;
+        self.change_log = ui.change_log;
+        self.notice = ui.notice;
+        self.session_key = ui.session_key;
+        self.input_estimate = ui.input_estimate;
+        self.turn = None;
+        self.probe_status = None;
+        self.history_actions.clear();
+        self.last_details_key = None;
+        self.last_summary_key = None;
+        self.armed = false;
+        self.cache = None;
+        self.selection = None;
+        self.viewport = None;
+        self.panel_frame = None;
+        self.background.clear();
+        self.hits.invalidate();
+    }
+
+    pub(in crate::native) fn confirm_close_busy_tab(&mut self) -> Result<bool> {
+        let was_approval = std::mem::replace(&mut self.approval_card, true);
+        let options = [
+            tr!("Остановить", "Stop").into(),
+            tr!("Вернуться", "Go back").into(),
+        ];
+        let picked = self.choose(
+            tr!("Остановить активный запрос?", "Stop active request?"),
+            &options,
+        );
+        self.approval_card = was_approval;
+        Ok(picked? == Some(0))
+    }
+
+    fn scroll_tab_bar(&mut self, delta: isize) {
+        if delta < 0 {
+            self.tab_bar_scroll = self.tab_bar_scroll.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.tab_bar_scroll = self.tab_bar_scroll.saturating_add(delta as usize);
+        }
+        self.tab_bar_manual_scroll = true;
     }
 
     pub(super) fn pick_directory(
@@ -971,6 +1152,35 @@ impl Screen {
                     input::UiAction::ToggleReasoningSummary => {
                         self.selection = None;
                         self.toggle_latest_reasoning();
+                        continue;
+                    }
+                    input::UiAction::TabNew => {
+                        return Ok(Some(super::tabs::encode_control(
+                            super::tabs::TabCommand::New,
+                        )));
+                    }
+                    input::UiAction::TabClose => {
+                        return Ok(Some(super::tabs::encode_control(
+                            super::tabs::TabCommand::CloseActive,
+                        )));
+                    }
+                    input::UiAction::TabRestore => {
+                        return Ok(Some(super::tabs::encode_control(
+                            super::tabs::TabCommand::Restore,
+                        )));
+                    }
+                    input::UiAction::TabStep(delta) => {
+                        return Ok(Some(super::tabs::encode_control(
+                            super::tabs::TabCommand::Step(delta),
+                        )));
+                    }
+                    input::UiAction::TabSelect(slot) => {
+                        return Ok(Some(super::tabs::encode_control(
+                            super::tabs::TabCommand::SelectSlot(slot),
+                        )));
+                    }
+                    input::UiAction::ScrollTabs(delta) => {
+                        self.scroll_tab_bar(if delta < 0 { -1 } else { 1 });
                         continue;
                     }
                     input::UiAction::ClosePicker => {
@@ -1324,6 +1534,28 @@ impl Screen {
                     input::UiAction::ToggleReasoningSummary => {
                         self.selection = None;
                         self.toggle_latest_reasoning();
+                        return Ok(StreamControl::Continue);
+                    }
+                    input::UiAction::TabClose => {
+                        if self.confirm_close_busy_tab()? {
+                            return Ok(StreamControl::Command(super::tabs::encode_control(
+                                super::tabs::TabCommand::CloseActive,
+                            )));
+                        }
+                        return Ok(StreamControl::Continue);
+                    }
+                    input::UiAction::TabNew
+                    | input::UiAction::TabRestore
+                    | input::UiAction::TabStep(_)
+                    | input::UiAction::TabSelect(_) => {
+                        self.notice(tr!(
+                            "Дождись завершения запроса или останови его (Esc ×2).",
+                            "Wait for the running request to finish or stop it (Esc twice)."
+                        ));
+                        return Ok(StreamControl::Continue);
+                    }
+                    input::UiAction::ScrollTabs(delta) => {
+                        self.scroll_tab_bar(if delta < 0 { -1 } else { 1 });
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::ClosePicker if self.picker.open => {
@@ -1850,6 +2082,9 @@ impl Screen {
                             }
                         }
                     }
+                    Some(input::UiAction::ScrollTabs(delta)) => {
+                        self.scroll_tab_bar(if delta < 0 { -1 } else { 1 });
+                    }
                     Some(input::UiAction::ScrollHistory(delta)) => {
                         let step = usize::from(delta.unsigned_abs()).max(3);
                         self.scroll_anchor = None;
@@ -2003,6 +2238,67 @@ impl Screen {
         model: &str,
     ) -> Result<Option<String>> {
         match target {
+            input::HitTarget::TabScroll(delta) => {
+                self.scroll_tab_bar(isize::from(delta));
+                Ok(None)
+            }
+            input::HitTarget::Tab(index) => {
+                if self.last_streaming {
+                    self.notice(tr!(
+                        "Дождись завершения запроса или останови его (Esc ×2).",
+                        "Wait for the running request to finish or stop it (Esc twice)."
+                    ));
+                    return Ok(None);
+                }
+                Ok(Some(super::tabs::encode_control(
+                    super::tabs::TabCommand::Switch(index),
+                )))
+            }
+            input::HitTarget::CloseTab(index) => {
+                if self.last_streaming {
+                    let is_active = self.tab_bar.get(index).is_some_and(|item| item.active);
+                    if is_active {
+                        if self.confirm_close_busy_tab()? {
+                            return Ok(Some(super::tabs::encode_control(
+                                super::tabs::TabCommand::CloseActive,
+                            )));
+                        }
+                        return Ok(None);
+                    }
+                    self.notice(tr!(
+                        "Дождись завершения запроса или останови его (Esc ×2).",
+                        "Wait for the running request to finish or stop it (Esc twice)."
+                    ));
+                    return Ok(None);
+                }
+                Ok(Some(super::tabs::encode_control(
+                    super::tabs::TabCommand::Close(index),
+                )))
+            }
+            input::HitTarget::NewTab => {
+                if self.last_streaming {
+                    self.notice(tr!(
+                        "Дождись завершения запроса или останови его (Esc ×2).",
+                        "Wait for the running request to finish or stop it (Esc twice)."
+                    ));
+                    return Ok(None);
+                }
+                Ok(Some(super::tabs::encode_control(
+                    super::tabs::TabCommand::New,
+                )))
+            }
+            input::HitTarget::RestoreTab => {
+                if self.last_streaming {
+                    self.notice(tr!(
+                        "Дождись завершения запроса или останови его (Esc ×2).",
+                        "Wait for the running request to finish or stop it (Esc twice)."
+                    ));
+                    return Ok(None);
+                }
+                Ok(Some(super::tabs::encode_control(
+                    super::tabs::TabCommand::Restore,
+                )))
+            }
             input::HitTarget::ComposerAdd => {
                 self.attach_menu(directory)?;
                 Ok(None)
@@ -3517,23 +3813,138 @@ impl Screen {
         self.layout = frame;
         self.hits.begin_frame(frame_changed);
 
-        // Single top tab bar (y = 0) across full width on SURFACE fill (#1D2025)
+        // Single top tab bar (y = 0) across left column on SURFACE fill (#1D2025),
+        // matching overview.png & KarryCode-Full-Preview.py:544-565.
         if frame.tabs.h > 0 {
-            let tab_title = first_session_title(history);
+            let fallback_items;
+            let items: &[super::tabs::TabBarItem] = if self.tab_bar.is_empty() {
+                fallback_items = [super::tabs::TabBarItem {
+                    title: super::tabs::session_title(history),
+                    active: true,
+                    busy: streaming,
+                    asking: self.pending_questions.is_some(),
+                    conflict: false,
+                }];
+                &fallback_items
+            } else {
+                &self.tab_bar
+            };
+            let active_idx = items.iter().position(|t| t.active).unwrap_or(0);
+            let tab_w = usize::from(frame.tabs.w);
+            let slot_w = if tab_w >= 60 { 20usize } else { 16usize };
+            let cap = (tab_w.saturating_sub(13) / slot_w).max(1);
+            let max_first = items.len().saturating_sub(cap);
+            if !self.tab_bar_manual_scroll {
+                if active_idx < self.tab_bar_scroll {
+                    self.tab_bar_scroll = active_idx;
+                } else if active_idx >= self.tab_bar_scroll + cap {
+                    self.tab_bar_scroll = active_idx + 1 - cap;
+                }
+            }
+            self.tab_bar_scroll = self.tab_bar_scroll.min(max_first);
+            let first = self.tab_bar_scroll;
+            let last = (first + cap).min(items.len());
+
             let bar_bg = Style::plain().with_bg(render::SURFACE);
-            let active_tab_bg = Style::fg(render::FG).with_bg(render::CHIP_BG).bold();
-            let active_tab_close = Style::brand().with_bg(render::CHIP_BG);
             let mut tabs = Line::of(" ", bar_bg);
-            tabs.push(format!(" {} ", clip(&tab_title, 18)), active_tab_bg);
-            tabs.push(" × ", active_tab_close);
-            tabs.push(" ", bar_bg);
-            tabs.push(" + ", Style::brand().with_bg(render::SURFACE).bold());
+            if first > 0 {
+                let lx = frame.tabs.x + tabs.width() as u16;
+                tabs.push(" ‹ ", Style::dim().with_bg(render::SURFACE));
+                self.hits.push(
+                    layout::Rect::new(lx, frame.tabs.y, 3, 1),
+                    6900,
+                    input::HitTarget::TabScroll(-1),
+                );
+            }
+            for (j, item) in items.iter().enumerate().take(last).skip(first) {
+                let bg = if item.active {
+                    render::CHIP_BG
+                } else {
+                    render::SURFACE
+                };
+                let mark = if item.conflict {
+                    "! "
+                } else if item.asking {
+                    "? "
+                } else if item.busy {
+                    "◉ "
+                } else {
+                    ""
+                };
+                let body_w = slot_w.saturating_sub(3).max(4);
+                let raw_title = if j == active_idx && item.title.is_empty() {
+                    super::tabs::session_title(history)
+                } else {
+                    item.title.clone()
+                };
+                let shown = clip(&format!("{mark}{raw_title}"), body_w.saturating_sub(2));
+                let text_style = if item.conflict {
+                    Style::fg(render::WARN).with_bg(bg).bold()
+                } else if !mark.is_empty() {
+                    let s = Style::brand().with_bg(bg);
+                    if item.active { s.bold() } else { s }
+                } else if item.active {
+                    Style::fg(render::FG).with_bg(bg).bold()
+                } else {
+                    Style::dim().with_bg(bg)
+                };
+                let tab_x = frame.tabs.x + tabs.width() as u16;
+                let mut cell = Line::of(format!(" {shown}"), text_style);
+                cell.pad_to(body_w, Style::plain().with_bg(bg));
+                tabs.extend(cell);
+                self.hits.push(
+                    layout::Rect::new(tab_x, frame.tabs.y, body_w as u16, 1),
+                    6000 + j as u64 * 2,
+                    input::HitTarget::Tab(j),
+                );
+
+                let close_x = frame.tabs.x + tabs.width() as u16;
+                let close_style = if item.active {
+                    Style::brand().with_bg(bg)
+                } else {
+                    Style::dim().with_bg(bg)
+                };
+                tabs.push(" × ", close_style);
+                self.hits.push(
+                    layout::Rect::new(close_x, frame.tabs.y, 3, 1),
+                    6000 + j as u64 * 2 + 1,
+                    input::HitTarget::CloseTab(j),
+                );
+            }
+            if last < items.len() {
+                let rx = frame.tabs.x + tabs.width() as u16;
+                tabs.push(" › ", Style::dim().with_bg(render::SURFACE));
+                self.hits.push(
+                    layout::Rect::new(rx, frame.tabs.y, 3, 1),
+                    6901,
+                    input::HitTarget::TabScroll(1),
+                );
+            }
+            if tabs.width() + 4 <= tab_w {
+                tabs.push(" ", bar_bg);
+                let plus_x = frame.tabs.x + tabs.width() as u16;
+                tabs.push(" + ", Style::brand().with_bg(render::SURFACE).bold());
+                self.hits.push(
+                    layout::Rect::new(plus_x, frame.tabs.y, 3, 1),
+                    6902,
+                    input::HitTarget::NewTab,
+                );
+            }
+            if self.tab_bar_has_closed && tabs.width() + 4 <= tab_w {
+                tabs.push(" ", bar_bg);
+                let restore_x = frame.tabs.x + tabs.width() as u16;
+                tabs.push(" ↶ ", Style::dim().with_bg(render::SURFACE));
+                self.hits.push(
+                    layout::Rect::new(restore_x, frame.tabs.y, 3, 1),
+                    6903,
+                    input::HitTarget::RestoreTab,
+                );
+            }
             let right_label = if frame.rail.is_none() {
                 tr!(" Обзор ▸ ", " Overview ▸ ")
             } else {
                 ""
             };
-            let tab_w = usize::from(frame.tabs.w);
             if !right_label.is_empty() && tabs.width() + right_label.width() + 2 <= tab_w {
                 let right_start = tab_w.saturating_sub(right_label.width() + 1);
                 tabs.pad_to(right_start, bar_bg);
@@ -7036,21 +7447,6 @@ fn read_ui_event() -> io::Result<Event> {
     }
 }
 
-fn first_session_title(history: &[Message]) -> String {
-    history
-        .iter()
-        .find(|msg| msg.role == "user" && !msg.summary && !msg.content.starts_with("Tool result"))
-        .and_then(|msg| {
-            let src = msg.display.as_deref().unwrap_or(&msg.content);
-            src.lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map(render::sanitize)
-        })
-        .filter(|title| !title.is_empty())
-        .unwrap_or_else(|| tr!("Новая сессия", "New session").to_owned())
-}
-
 fn canvas_bg() -> Option<Color> {
     (theme::detect_color_depth() != theme::ColorDepth::Ansi16).then(|| theme::palette().bg)
 }
@@ -7479,6 +7875,11 @@ mod tests {
             dialog_mode: crate::native::permissions::DialogMode::Agent,
             recovery: false,
             approval_card: false,
+            tab_bar: Vec::new(),
+            tab_bar_has_closed: false,
+            tab_bar_scroll: 0,
+            tab_bar_last_active: 0,
+            tab_bar_manual_scroll: false,
             headless: None,
         }
     }

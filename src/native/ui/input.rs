@@ -96,6 +96,11 @@ pub(in crate::native) enum UiAction {
     ScrollPicker(i16),
     ScrollRail(i16),
     ScrollTabs(i16),
+    TabNew,
+    TabClose,
+    TabRestore,
+    TabStep(isize),
+    TabSelect(usize),
     ClickComposer { col: u16, row: u16 },
     Resize(u16, u16),
     Hit(HitTarget),
@@ -228,6 +233,35 @@ pub(in crate::native) fn route(
                     KeyCode::Char('r' | 'R' | 'к' | 'К') if key.modifiers == KeyModifiers::ALT => {
                         Some(UiAction::ToggleReasoningSummary)
                     }
+                    KeyCode::Char('n' | 'N' | 'т' | 'Т') if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::TabNew)
+                    }
+                    KeyCode::Char('w' | 'W' | 'ц' | 'Ц') if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::TabClose)
+                    }
+                    KeyCode::Char('t' | 'T' | 'е' | 'Е') if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::TabRestore)
+                    }
+                    KeyCode::Left if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::TabStep(-1))
+                    }
+                    KeyCode::Right if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::TabStep(1))
+                    }
+                    KeyCode::Tab if key.modifiers == KeyModifiers::CONTROL => {
+                        Some(UiAction::TabStep(1))
+                    }
+                    KeyCode::Tab
+                        if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
+                    {
+                        Some(UiAction::TabStep(-1))
+                    }
+                    KeyCode::BackTab if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        Some(UiAction::TabStep(-1))
+                    }
+                    KeyCode::Char(d @ '1'..='9') if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::TabSelect(usize::from(d as u8 - b'1')))
+                    }
                     _ => None,
                 },
             }
@@ -348,5 +382,93 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(route(border_click, &layout, &mut focus), None);
+
+        // Tab shortcuts work in Editor focus and Ctrl+W stays reserved for draft.kill_word()
+        focus = Focus::Editor;
+        let tabs_wheel = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: layout.tabs.x + 2,
+            row: layout.tabs.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            route(tabs_wheel, &layout, &mut focus),
+            Some(UiAction::ScrollTabs(3))
+        );
+        assert_eq!(
+            route(
+                Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT)),
+                &layout,
+                &mut focus
+            ),
+            Some(UiAction::TabNew)
+        );
+        assert_eq!(
+            route(
+                Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT)),
+                &layout,
+                &mut focus
+            ),
+            Some(UiAction::TabClose)
+        );
+        assert_eq!(
+            route(
+                Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT)),
+                &layout,
+                &mut focus
+            ),
+            Some(UiAction::TabRestore)
+        );
+        assert_eq!(
+            route(
+                Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)),
+                &layout,
+                &mut focus
+            ),
+            Some(UiAction::TabStep(-1))
+        );
+        assert_eq!(
+            route(
+                Event::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)),
+                &layout,
+                &mut focus
+            ),
+            Some(UiAction::TabStep(1))
+        );
+        assert_eq!(
+            route(
+                Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL)),
+                &layout,
+                &mut focus
+            ),
+            Some(UiAction::TabStep(1))
+        );
+        assert_eq!(
+            route(
+                Event::Key(KeyEvent::new(
+                    KeyCode::BackTab,
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                )),
+                &layout,
+                &mut focus
+            ),
+            Some(UiAction::TabStep(-1))
+        );
+        assert_eq!(
+            route(
+                Event::Key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::ALT)),
+                &layout,
+                &mut focus
+            ),
+            Some(UiAction::TabSelect(4))
+        );
+        assert_eq!(
+            route(
+                Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+                &layout,
+                &mut focus
+            ),
+            None
+        );
     }
 }

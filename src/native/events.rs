@@ -77,12 +77,21 @@ pub(in crate::native) struct KeyGen {
 }
 
 impl KeyGen {
+    #[allow(dead_code)]
     pub(in crate::native) fn new() -> Self {
         let mut bytes = [0u8; 16];
         let _ = getrandom::fill(&mut bytes);
         let session = u128::from_le_bytes(bytes).max(1);
         Self {
             session,
+            turn: 0,
+            op: 0,
+        }
+    }
+
+    pub(in crate::native) fn for_session(session: u128) -> Self {
+        Self {
+            session: session.max(1),
             turn: 0,
             op: 0,
         }

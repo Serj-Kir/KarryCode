@@ -213,13 +213,13 @@ impl Agent<'_> {
                     }
                     Ok(Some(next)) if next != self.directory => {
                         if !self.temporary {
-                            let old_index = self.index;
-                            let previous = self.state.sessions[self.index].clone();
+                            let old_index = self.sync_session_index();
+                            let previous = self.state.sessions[old_index].clone();
                             let recent = self.profile.recent.clone();
                             self.profile.recent.remember(self.root, &next);
                             self.index = move_session(
                                 &mut self.state.sessions,
-                                self.index,
+                                old_index,
                                 &self.bundle,
                                 &next,
                             );
@@ -329,8 +329,9 @@ impl Agent<'_> {
                 self.screen
                     .notice(tr!("План не принят.", "Plan not accepted."));
                 if !self.temporary {
-                    self.state.sessions[self.index].proposal = None;
-                    self.state.sessions[self.index].plan = self.plan.clone();
+                    let idx = self.sync_session_index();
+                    self.state.sessions[idx].proposal = None;
+                    self.state.sessions[idx].plan = self.plan.clone();
                     save(self.profile.work.path(), &self.state)?;
                     self.profile.save()?;
                 }
@@ -356,7 +357,8 @@ impl Agent<'_> {
                 self.wire.clear();
                 self.images.clear();
                 if !self.temporary {
-                    self.state.sessions[self.index].model = None;
+                    let idx = self.sync_session_index();
+                    self.state.sessions[idx].model = None;
                     save(self.profile.work.path(), &self.state)?;
                     self.profile.save()?;
                 }
@@ -413,7 +415,8 @@ impl Agent<'_> {
                         self.images.clear();
                     }
                     if !self.temporary {
-                        self.state.sessions[self.index].model = self.choice.clone();
+                        let idx = self.sync_session_index();
+                        self.state.sessions[idx].model = self.choice.clone();
                     }
                     save(self.profile.work.path(), &self.state)?;
                     self.profile.save()?;
@@ -506,7 +509,8 @@ impl Agent<'_> {
                                     {
                                         Ok(()) => {
                                             if !self.temporary {
-                                                self.state.sessions[self.index].efforts =
+                                                let idx = self.sync_session_index();
+                                                self.state.sessions[idx].efforts =
                                                     self.efforts.clone();
                                                 save(self.profile.work.path(), &self.state)?;
                                                 self.profile.save()?;
@@ -554,8 +558,8 @@ impl Agent<'_> {
                                 match set_session_reasoning(&resolved, &mut self.efforts, level) {
                                     Ok(()) => {
                                         if !self.temporary {
-                                            self.state.sessions[self.index].efforts =
-                                                self.efforts.clone();
+                                            let idx = self.sync_session_index();
+                                            self.state.sessions[idx].efforts = self.efforts.clone();
                                             save(self.profile.work.path(), &self.state)?;
                                             self.profile.save()?;
                                         }
@@ -656,35 +660,23 @@ impl Agent<'_> {
             }
             ("/new", _) => {
                 let (project, portable) = project_location(&self.bundle, directory);
+                let id = tabs::fresh_id()?;
+                self.stash_active_tab();
                 self.state.sessions.push(Session {
+                    id: Some(tabs::format_id(id)),
                     project,
                     portable,
                     messages: vec![],
                     mode: DialogMode::Agent,
                     ..Default::default()
                 });
-                self.index = self.state.sessions.len() - 1;
-                self.history.clear();
-                self.wire.clear();
-                self.images.clear();
-                self.proposed_plan = None;
-                self.plan = work_plan::WorkPlan::default();
-                self.choice = None;
-                self.efforts = effort::Efforts::default();
-                self.results = project_tools::Results::default();
-                self.authoring = false;
-                self.last_check = None;
-                self.resume_turn = false;
-                #[cfg(windows)]
-                {
-                    self.desktop_access.reset_chat();
-                    self.desktop = None;
-                    self.screen.desktop_active(false);
-                }
-                self.screen.reset_conversation();
+                self.tabs.open(id);
+                let st = tabs::TabState::fresh(id, self.directory.clone(), false);
+                self.tab_states.insert(id, st);
+                self.activate_tab_state(id)?;
+                self.sync_tab_bar();
                 self.screen
                     .tool_background(&self.history, label, directory)?;
-                self.temporary = false;
                 save(self.profile.work.path(), &self.state)?;
                 self.profile.save()?;
                 return Ok(Flow::Next);
@@ -710,7 +702,9 @@ impl Agent<'_> {
                             .filter(|ch| !ch.is_control())
                             .take(72)
                             .collect();
-                        let mark = if i == self.index && !self.temporary {
+                        let mark = if tabs::session_id(session) == Some(self.session_id)
+                            && !self.temporary
+                        {
                             "●"
                         } else {
                             " "
@@ -723,53 +717,17 @@ impl Agent<'_> {
                     .screen
                     .choose(tr!("Диалоги", "Conversations"), &names)?
                 {
-                    self.index = candidates[selected].0;
-                    self.history = self.state.sessions[self.index].messages.clone();
-                    self.wire.clear();
-                    self.images.clear();
-                    self.plan = self.state.sessions[self.index].plan.clone();
-                    self.proposed_plan = self.state.sessions[self.index].proposal.clone();
-                    self.planning |= self.proposed_plan.is_some();
-                    self.choice = self.state.sessions[self.index].model.clone();
-                    self.efforts = self.state.sessions[self.index].efforts.clone();
-                    self.results = project_tools::Results::default();
-                    self.authoring = false;
-                    self.last_check = None;
-                    self.resume_turn = false;
-                    #[cfg(windows)]
-                    {
-                        self.desktop_access.reset_chat();
-                        self.desktop = None;
-                        self.screen.desktop_active(false);
-                    }
-                    self.screen.reset_conversation();
-                    self.screen
-                        .set_dialog_mode(self.state.sessions[self.index].mode);
-                    self.screen.set_planning(self.planning);
-                    self.temporary = false;
+                    self.open_session_tab(candidates[selected].0)?;
                 }
                 return Ok(Flow::Next);
             }
             ("/temporary", _) => {
-                self.temporary = true;
-                self.history.clear();
-                self.wire.clear();
-                self.images.clear();
-                self.proposed_plan = None;
-                self.plan = work_plan::WorkPlan::default();
-                self.choice = None;
-                self.efforts = effort::Efforts::default();
-                self.results = project_tools::Results::default();
-                self.authoring = false;
-                self.last_check = None;
-                self.resume_turn = false;
-                #[cfg(windows)]
-                {
-                    self.desktop_access.reset_chat();
-                    self.desktop = None;
-                    self.screen.desktop_active(false);
-                }
-                self.screen.reset_conversation();
+                self.stash_active_tab();
+                let id = tabs::fresh_id()?;
+                self.tabs.open(id);
+                let st = tabs::TabState::fresh(id, self.directory.clone(), true);
+                self.tab_states.insert(id, st);
+                self.activate_tab_state(id)?;
                 self.screen.notice(tr!(
                     "Временный чат. История не сохраняется.",
                     "Temporary chat. History will not be saved."
@@ -795,9 +753,10 @@ impl Agent<'_> {
                 self.screen.reset_conversation();
                 self.screen.set_dialog_mode(mode);
                 if !self.temporary {
-                    self.state.sessions[self.index].messages.clear();
-                    self.state.sessions[self.index].plan = self.plan.clone();
-                    self.state.sessions[self.index].proposal = None;
+                    let idx = self.sync_session_index();
+                    self.state.sessions[idx].messages.clear();
+                    self.state.sessions[idx].plan = self.plan.clone();
+                    self.state.sessions[idx].proposal = None;
                     save(self.profile.work.path(), &self.state)?;
                     self.profile.save()?;
                 }
@@ -837,7 +796,8 @@ impl Agent<'_> {
                     },
                 )?;
                 if outcome == compact::Outcome::Compacted && !self.temporary {
-                    self.state.sessions[self.index].messages = self.history.clone();
+                    let idx = self.sync_session_index();
+                    self.state.sessions[idx].messages = self.history.clone();
                     save(self.profile.work.path(), &self.state)?;
                     self.profile.save()?;
                 }
