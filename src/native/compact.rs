@@ -536,6 +536,7 @@ mod tests {
             Reply {
                 content: narration.into(),
                 reasoning: None,
+                public_summary: None,
                 raw_reasoning: format!("reasoning for {}", ids.join(",")),
                 calls,
                 wire_blocks: vec![json!({
@@ -795,6 +796,7 @@ mod tests {
                     let reply = Reply {
                         content: turn.content.clone(),
                         reasoning: turn.reasoning.clone(),
+                        public_summary: None,
                         raw_reasoning: turn.raw_reasoning.clone(),
                         calls,
                         wire_blocks: turn.wire_blocks.clone(),

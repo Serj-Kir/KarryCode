@@ -260,6 +260,8 @@ struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     display: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt: Option<ui::Receipt>,
@@ -1108,6 +1110,7 @@ mod provider_tests {
             Reply {
                 content: String::new(),
                 reasoning: None,
+                public_summary: None,
                 raw_reasoning: String::new(),
                 calls,
                 wire_blocks: Vec::new(),

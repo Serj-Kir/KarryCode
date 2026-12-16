@@ -6,6 +6,7 @@
 //! interaction: history, `/` menu, F2 tool details, scrollback and the
 //! suspend/resume handshake used while a reviewed edit or a task runs.
 
+mod details;
 mod input;
 mod layout;
 #[cfg(test)]
@@ -367,19 +368,22 @@ struct Turn {
     mode: DialogMode,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct CacheKey {
     messages: usize,
     bytes: usize,
-    reasoning_bytes: usize,
-    details: bool,
-    reasoning_details: bool,
+    summary_bytes: usize,
+    details_version: u64,
+    session_key: u128,
+    focused: Option<input::HitTarget>,
     width: usize,
 }
 
 struct Cache {
     key: CacheKey,
-    lines: Vec<Line>,
+    rows: Vec<details::HistoryRow>,
+    last_details: Option<super::events::OpKey>,
+    last_summary: Option<super::events::OpKey>,
 }
 
 pub(super) enum StreamControl {
@@ -470,7 +474,13 @@ pub struct Screen {
     notice: Notice,
     probe_status: Option<String>,
     scroll: usize,
-    details: bool,
+    scroll_anchor: Option<(usize, usize)>,
+    details: details::Details,
+    session_key: u128,
+    history_actions: Vec<input::HitTarget>,
+    history_focus: Option<input::HitTarget>,
+    last_details_key: Option<super::events::OpKey>,
+    last_summary_key: Option<super::events::OpKey>,
     queued: Option<Draft>,
     submit_queued: bool,
     submitted: Vec<Draft>,
@@ -496,7 +506,6 @@ pub struct Screen {
     output_limit: u32,
     input_estimate: Option<u32>,
     reasoning: super::Reasoning,
-    reasoning_details: bool,
     background: Vec<u8>,
     desktop_active: bool,
     panel_frame: Option<PanelFrame>,
@@ -577,7 +586,13 @@ impl Screen {
             notice: Notice::default(),
             probe_status: None,
             scroll: 0,
-            details: false,
+            scroll_anchor: None,
+            details: details::Details::default(),
+            session_key: 1,
+            history_actions: Vec::new(),
+            history_focus: None,
+            last_details_key: None,
+            last_summary_key: None,
             queued: None,
             submit_queued: false,
             submitted: Vec::new(),
@@ -603,7 +618,6 @@ impl Screen {
             output_limit: 4096,
             input_estimate: None,
             reasoning: crate::native::Reasoning::Off,
-            reasoning_details: false,
             background: Vec::new(),
             desktop_active: false,
             panel_frame: None,
@@ -720,6 +734,12 @@ impl Screen {
         self.submitted.clear();
         self.nav = None;
         self.scroll = 0;
+        self.scroll_anchor = None;
+        self.details = details::Details::default();
+        self.history_actions.clear();
+        self.history_focus = None;
+        self.last_details_key = None;
+        self.last_summary_key = None;
         self.selected = 0;
         self.menu_closed = false;
         self.picker.close();
@@ -931,12 +951,17 @@ impl Screen {
                     }
                     input::UiAction::ToggleDetails => {
                         self.selection = None;
-                        self.details = !self.details;
+                        self.toggle_latest_details();
                         continue;
                     }
                     input::UiAction::ToggleTools => {
                         self.selection = None;
-                        self.reasoning_details = !self.reasoning_details;
+                        self.toggle_latest_tools();
+                        continue;
+                    }
+                    input::UiAction::ToggleReasoningSummary => {
+                        self.selection = None;
+                        self.toggle_latest_reasoning();
                         continue;
                     }
                     input::UiAction::ClosePicker => {
@@ -983,7 +1008,14 @@ impl Screen {
                                     &format!("{name} "),
                                 );
                                 self.menu_closed = true;
+                                self.history_focus = None;
+                            } else {
+                                self.cycle_history_focus(false);
                             }
+                            continue;
+                        }
+                        KeyCode::BackTab if count == 0 => {
+                            self.cycle_history_focus(true);
                             continue;
                         }
                         KeyCode::Enter | KeyCode::Tab if count > 0 => {
@@ -1010,6 +1042,10 @@ impl Screen {
                             continue;
                         }
                         KeyCode::Enter => {
+                            if let Some(target) = self.history_focus.clone() {
+                                self.apply_history_target(target);
+                                continue;
+                            }
                             if self.draft.is_empty()
                                 || (self.draft.chips() == 0 && self.draft.plain().trim().is_empty())
                             {
@@ -1035,6 +1071,10 @@ impl Screen {
                             self.paste_clipboard();
                         }
                         KeyCode::Esc => {
+                            if self.history_focus.take().is_some() {
+                                self.focus = input::Focus::Editor;
+                                continue;
+                            }
                             if self.selection.take().is_some() {
                                 continue;
                             }
@@ -1070,9 +1110,11 @@ impl Screen {
                             }
                         }
                         KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            self.scroll_anchor = None;
                             self.scroll = self.scroll.saturating_add(5);
                         }
                         KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            self.scroll_anchor = None;
                             self.scroll = self.scroll.saturating_sub(5);
                         }
                         KeyCode::Up => {
@@ -1138,14 +1180,20 @@ impl Screen {
                         }
                         KeyCode::F(2) => {
                             self.selection = None;
-                            self.details = !self.details;
+                            self.toggle_latest_details();
                         }
                         KeyCode::F(3) => {
                             self.selection = None;
-                            self.reasoning_details = !self.reasoning_details;
+                            self.toggle_latest_tools();
                         }
-                        KeyCode::PageUp => self.scroll = self.scroll.saturating_add(10),
-                        KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+                        KeyCode::PageUp => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_add(10);
+                        }
+                        KeyCode::PageDown => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_sub(10);
+                        }
                         KeyCode::Char('/') if text_key(key) && self.draft.is_empty() => {
                             self.picker.open_from_slash();
                             self.selection = None;
@@ -1160,6 +1208,7 @@ impl Screen {
                         _ => {}
                     }
                     if edited {
+                        self.history_focus = None;
                         self.selection = None;
                         self.selected = 0;
                         self.menu_closed = false;
@@ -1255,12 +1304,17 @@ impl Screen {
                     }
                     input::UiAction::ToggleDetails => {
                         self.selection = None;
-                        self.details = !self.details;
+                        self.toggle_latest_details();
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::ToggleTools => {
                         self.selection = None;
-                        self.reasoning_details = !self.reasoning_details;
+                        self.toggle_latest_tools();
+                        return Ok(StreamControl::Continue);
+                    }
+                    input::UiAction::ToggleReasoningSummary => {
+                        self.selection = None;
+                        self.toggle_latest_reasoning();
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::ClosePicker if self.picker.open => {
@@ -1314,11 +1368,22 @@ impl Screen {
                         }
                         KeyCode::F(2) => {
                             self.selection = None;
-                            self.details = !self.details;
+                            self.toggle_latest_details();
                         }
                         KeyCode::F(3) => {
                             self.selection = None;
-                            self.reasoning_details = !self.reasoning_details;
+                            self.toggle_latest_tools();
+                        }
+                        KeyCode::Tab if items.is_empty() => {
+                            self.cycle_history_focus(false);
+                        }
+                        KeyCode::BackTab if items.is_empty() => {
+                            self.cycle_history_focus(true);
+                        }
+                        KeyCode::Enter if items.is_empty() && self.history_focus.is_some() => {
+                            if let Some(target) = self.history_focus.clone() {
+                                self.apply_history_target(target);
+                            }
                         }
                         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
                             if !self.copy_selection() {
@@ -1347,9 +1412,11 @@ impl Screen {
                             self.selected = (self.selected + 1) % items.len()
                         }
                         KeyCode::PageUp | KeyCode::Up => {
+                            self.scroll_anchor = None;
                             self.scroll = self.scroll.saturating_add(5)
                         }
                         KeyCode::PageDown | KeyCode::Down => {
+                            self.scroll_anchor = None;
                             self.scroll = self.scroll.saturating_sub(5)
                         }
                         KeyCode::Left => self.draft.left(),
@@ -1435,6 +1502,8 @@ impl Screen {
         self.menu_closed = false;
         self.selected = 0;
         self.scroll = 0;
+        self.scroll_anchor = None;
+        self.history_focus = None;
         self.armed = false;
         self.notice.clear();
         command.unwrap_or_default()
@@ -1774,6 +1843,7 @@ impl Screen {
                     }
                     Some(input::UiAction::ScrollHistory(delta)) => {
                         let step = usize::from(delta.unsigned_abs()).max(3);
+                        self.scroll_anchor = None;
                         if delta < 0 {
                             self.scroll = self.scroll.saturating_add(step);
                         } else {
@@ -1789,6 +1859,7 @@ impl Screen {
                     self.selection = None;
                 } else if self.layout.text.contains(mouse.column, mouse.row) {
                     self.selection = None;
+                    self.history_focus = None;
                     self.focus = input::Focus::Editor;
                     self.place_caret_at(mouse.column, mouse.row);
                 } else {
@@ -1836,14 +1907,20 @@ impl Screen {
         let cached = self
             .cache
             .as_ref()
-            .map_or(&[][..], |cache| cache.lines.as_slice());
+            .map_or(&[][..], |cache| cache.rows.as_slice());
         let live = view
             .rows
             .iter()
             .enumerate()
             .map(|(i, line)| (view.start + i, line))
             .filter(|(row, _)| *row >= cached.len());
-        let Some(text) = selection.text(cached.iter().enumerate().chain(live)) else {
+        let Some(text) = selection.text(
+            cached
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, &r.line))
+                .chain(live),
+        ) else {
             return false;
         };
         match selection::copy(&text) {
@@ -2015,8 +2092,93 @@ impl Screen {
                 self.selected = 0;
                 Ok(None)
             }
+            input::HitTarget::DetailsToggle(_)
+            | input::HitTarget::ReasoningToggle(_)
+            | input::HitTarget::ToolsToggle(_)
+            | input::HitTarget::ToolItemToggle(_)
+            | input::HitTarget::ScrollLatest => {
+                self.selection = None;
+                self.apply_history_target(target);
+                Ok(None)
+            }
             _ => Ok(None),
         }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn tool_started(&mut self, key: super::events::OpKey) {
+        self.details.started(key);
+    }
+
+    fn toggle_latest_details(&mut self) {
+        if let Some(key) = self.last_details_key {
+            self.details.toggle_group(key);
+        }
+    }
+
+    fn toggle_latest_tools(&mut self) {
+        if let Some(key) = self.last_details_key {
+            self.details.toggle_tools(key);
+        }
+    }
+
+    fn toggle_latest_reasoning(&mut self) {
+        if let Some(key) = self.last_summary_key {
+            self.details.toggle_reasoning(key);
+        } else {
+            self.notice(tr!(
+                "Провайдер не передал пояснение рассуждений.",
+                "The provider did not return a reasoning summary."
+            ));
+        }
+    }
+
+    fn apply_history_target(&mut self, target: input::HitTarget) {
+        match target {
+            input::HitTarget::DetailsToggle(key) => self.details.toggle_group(key),
+            input::HitTarget::ReasoningToggle(key) => self.details.toggle_reasoning(key),
+            input::HitTarget::ToolsToggle(key) => self.details.toggle_tools(key),
+            input::HitTarget::ToolItemToggle(key) => self.details.toggle_tool(key),
+            input::HitTarget::ScrollLatest => {
+                self.scroll = 0;
+                self.scroll_anchor = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn cycle_history_focus(&mut self, backwards: bool) {
+        if self.history_actions.is_empty() {
+            self.history_focus = None;
+            return;
+        }
+        let next = match &self.history_focus {
+            None => {
+                if backwards {
+                    self.history_actions.len() - 1
+                } else {
+                    0
+                }
+            }
+            Some(current) => match self.history_actions.iter().position(|t| t == current) {
+                Some(idx) if backwards => {
+                    if idx == 0 {
+                        self.history_focus = None;
+                        return;
+                    }
+                    idx - 1
+                }
+                Some(idx) => {
+                    if idx + 1 >= self.history_actions.len() {
+                        self.history_focus = None;
+                        return;
+                    }
+                    idx + 1
+                }
+                None => 0,
+            },
+        };
+        self.history_focus = self.history_actions.get(next).cloned();
     }
 
     pub(in crate::native) fn draw_draft(&mut self, layout: &layout::Layout) -> Result<()> {
@@ -2550,37 +2712,80 @@ impl Screen {
             let key = CacheKey {
                 messages: history.len(),
                 bytes: history.iter().map(|message| message.content.len()).sum(),
-                reasoning_bytes: history
+                summary_bytes: history
                     .iter()
                     .map(|message| {
                         message
-                            .reasoning
+                            .public_summary
                             .as_deref()
-                            .map_or(0, |reasoning| reasoning.len())
+                            .map_or(0, |summary| summary.len())
                     })
                     .sum(),
-                details: self.details,
-                reasoning_details: self.reasoning_details,
+                details_version: self.details.version(),
+                session_key: self.session_key,
+                focused: self.history_focus.clone(),
                 width: hist_w,
             };
-            if self.cache.as_ref().map(|cache| cache.key) != Some(key) {
-                let lines = history_lines(history, hist_w, self.details, self.reasoning_details);
-                self.cache = Some(Cache { key, lines });
+            if self.cache.as_ref().map(|cache| &cache.key) != Some(&key) {
+                let (rows, last_details, last_summary) = details::render_history(
+                    history,
+                    hist_w,
+                    self.session_key,
+                    &self.details,
+                    self.history_focus.as_ref(),
+                );
+                self.cache = Some(Cache {
+                    key,
+                    rows,
+                    last_details,
+                    last_summary,
+                });
             }
-            let mut pending_lines = Vec::new();
-            if let Some((text, reasoning)) = pending {
-                pending_lines.extend(reasoning_lines(reasoning, hist_w, false, true));
-                if !text.is_empty() {
-                    pending_lines.extend(render::assistant(text, hist_w));
+            if let Some(cache) = &self.cache {
+                self.last_details_key = cache.last_details;
+                self.last_summary_key = cache.last_summary;
+                self.history_actions = cache.rows.iter().filter_map(|r| r.action.clone()).collect();
+                if let Some(focused) = &self.history_focus
+                    && !self.history_actions.contains(focused)
+                {
+                    self.history_focus = None;
                 }
             }
-            let total =
-                self.cache.as_ref().map_or(0, |cache| cache.lines.len()) + pending_lines.len();
+            // During live streaming, NEVER render raw internal reasoning; only stream assistant text.
+            let mut pending_lines = Vec::new();
+            if let Some((text, _reasoning)) = pending
+                && !text.is_empty()
+            {
+                pending_lines.extend(render::assistant(text, hist_w));
+            }
+            let cached_len = self.cache.as_ref().map_or(0, |cache| cache.rows.len());
+            let total = cached_len + pending_lines.len();
             let max_scroll = total.saturating_sub(hist_h);
-            let scroll = self.scroll.min(max_scroll);
-            self.scroll = scroll;
-            let end = total - scroll;
-            let start = end.saturating_sub(hist_h);
+            let start = if self.scroll > 0 {
+                if let Some(anchor) = self.scroll_anchor
+                    && let Some(cache) = &self.cache
+                    && let Some(anchor_idx) = details::find_anchor(&cache.rows, anchor)
+                {
+                    let clamped_start = anchor_idx.min(max_scroll);
+                    self.scroll = max_scroll.saturating_sub(clamped_start);
+                    clamped_start
+                } else {
+                    let scroll = self.scroll.min(max_scroll);
+                    self.scroll = scroll;
+                    (total - scroll).saturating_sub(hist_h)
+                }
+            } else {
+                self.scroll_anchor = None;
+                total.saturating_sub(hist_h)
+            };
+            if self.scroll > 0 {
+                if let Some(cache) = &self.cache {
+                    self.scroll_anchor =
+                        cache.rows.get(start).map(|r| (r.message_id, r.line_offset));
+                }
+            } else {
+                self.scroll_anchor = None;
+            }
             if let Some(cache) = &self.cache {
                 let viewport = Viewport {
                     top: hist_y,
@@ -2588,8 +2793,9 @@ impl Screen {
                     width: hist_w,
                     start,
                     rows: cache
-                        .lines
+                        .rows
                         .iter()
+                        .map(|r| &r.line)
                         .chain(pending_lines.iter())
                         .skip(start)
                         .take(hist_h)
@@ -2619,6 +2825,20 @@ impl Screen {
                     } else {
                         put_line(&mut self.frame_out, hist_x, hist_y + row, line, hist_w)?;
                     }
+                    if let Some(hist_row) = cache.rows.get(start + row)
+                        && let Some(target) = &hist_row.action
+                    {
+                        self.hits.push(
+                            layout::Rect::new(
+                                frame.history.x,
+                                (hist_y + row) as u16,
+                                frame.history.w,
+                                1,
+                            ),
+                            history_hit_id(target),
+                            target.clone(),
+                        );
+                    }
                 }
                 self.viewport = Some(viewport);
             }
@@ -2632,6 +2852,19 @@ impl Screen {
                     &hint,
                     used,
                 )?;
+            }
+            if self.scroll > 0 {
+                let label = tr!(" ↓ К концу ", " ↓ Latest ");
+                let pill = Line::of(label, Style::brand().with_bg(render::CHIP_BG).bold());
+                let used = pill.width().min(hist_w);
+                let pill_x = hist_x + hist_w.saturating_sub(used);
+                let pill_y = hist_y + hist_h.saturating_sub(1);
+                put_line(&mut self.frame_out, pill_x, pill_y, &pill, used)?;
+                self.hits.push(
+                    layout::Rect::new(pill_x as u16, pill_y as u16, used as u16, 1),
+                    0x50_0000_0000,
+                    input::HitTarget::ScrollLatest,
+                );
             }
         }
 
@@ -3833,12 +4066,19 @@ impl Screen {
                         }
                         KeyCode::F(2) => {
                             self.selection = None;
-                            self.details = !self.details;
+                            self.toggle_latest_details();
                             redraw = true;
                         }
                         KeyCode::F(3) => {
                             self.selection = None;
-                            self.reasoning_details = !self.reasoning_details;
+                            self.toggle_latest_tools();
+                            redraw = true;
+                        }
+                        KeyCode::Char('r' | 'R' | 'к' | 'К')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
+                            self.selection = None;
+                            self.toggle_latest_reasoning();
                             redraw = true;
                         }
                         _ if newline_key(key) => {
@@ -5444,34 +5684,15 @@ fn clip(text: &str, width: usize) -> String {
     out
 }
 
-fn receipt_line(receipt: Receipt, width: usize) -> Line {
-    let mut line = Line::new();
-    line.push("  ", Style::plain());
-    line.push("╰─ ", Style::dim());
-    line.push(format!("{:.1}s", receipt.duration), Style::dim());
-    let approx = if receipt.estimated { "~" } else { "" };
-    let extras = [
-        Some(trf!(
-            "↑{}{} ↓{}{} токенов",
-            "↑{}{} ↓{}{} tokens",
-            approx,
-            render::human(receipt.input),
-            approx,
-            render::human(receipt.output)
-        )),
-        (receipt.speed > 0.0).then(|| format!("{approx}{:.0} tok/s", receipt.speed)),
-        receipt
-            .ttft
-            .map(|seconds| trf!("первый токен {:.1}s", "first token {:.1}s", seconds)),
-    ];
-    for extra in extras.into_iter().flatten() {
-        let piece = Line::of(format!(" · {extra}"), Style::dim());
-        if line.width().saturating_add(piece.width()) > width {
-            break;
-        }
-        line.extend(piece);
+fn history_hit_id(target: &input::HitTarget) -> u64 {
+    match target {
+        input::HitTarget::DetailsToggle(k) => 0x10_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
+        input::HitTarget::ReasoningToggle(k) => 0x20_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
+        input::HitTarget::ToolsToggle(k) => 0x30_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
+        input::HitTarget::ToolItemToggle(k) => 0x40_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
+        input::HitTarget::ScrollLatest => 0x50_0000_0000,
+        _ => 0x60_0000_0000,
     }
-    line.truncate(width)
 }
 
 /// Joins status segments with ` · ` and drops the rightmost ones that do not fit.
@@ -5493,205 +5714,12 @@ fn join_segments(segments: &[Line], width: usize) -> Line {
     line
 }
 
-fn reasoning_lines(reasoning: &str, width: usize, open: bool, live: bool) -> Vec<Line> {
-    let text = reasoning.trim_end();
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut body = Vec::new();
-    for raw in text.lines() {
-        if raw.trim().is_empty() {
-            body.push(Line::of("  │", Style::dim()));
-            continue;
-        }
-        let mut line = Line::new();
-        line.push(raw, Style::dim());
-        for row in render::wrap(&line, width.saturating_sub(4)) {
-            let mut prefixed = Line::of("  │ ", Style::dim());
-            prefixed.extend(row);
-            body.push(prefixed);
-        }
-    }
-    let limit = if live {
-        2
-    } else if open {
-        80
-    } else {
-        3
-    };
-    let start = if live {
-        body.len().saturating_sub(limit)
-    } else {
-        0
-    };
-    let mut lines = Vec::new();
-    let mut head = Line::of("  │ ", Style::dim());
-    head.push(tr!("reasoning", "reasoning"), Style::brand());
-    lines.push(head);
-    for row in body.iter().skip(start).take(limit) {
-        lines.push(row.clone());
-    }
-    if !live && body.len() > limit {
-        lines.push(Line::of(
-            format!("  │ … +{} · F3", body.len() - limit),
-            Style::dim(),
-        ));
-    }
-    lines.push(Line::new());
-    lines
-}
-
-fn history_lines(
-    history: &[Message],
-    width: usize,
-    details: bool,
-    reasoning_details: bool,
-) -> Vec<Line> {
-    let mut lines = Vec::new();
-    for message in history {
-        if matches!(
-            message.role.as_str(),
-            "assistant" | "narration" | "interrupted"
-        ) {
-            if message.role == "interrupted" {
-                lines.push(Line::of(tr!("  Остановлено", "  Stopped"), Style::dim()));
-            }
-            if let Some(reasoning) = message.reasoning.as_deref() {
-                lines.extend(reasoning_lines(reasoning, width, reasoning_details, false));
-            }
-            if let Some(action) = super::parse_action(&message.content) {
-                lines.push(action_line(&action));
-            } else if !message.content.is_empty() {
-                lines.extend(render::assistant(&message.content, width));
-            }
-        } else if message.role == "event" {
-            for text in message.content.lines() {
-                let line = Line::of(format!("  {text}"), Style::dim());
-                if line.is_blank() {
-                    lines.push(line);
-                } else {
-                    lines.extend(render::wrap(&line, width));
-                }
-            }
-        } else if message.role == "permission" {
-            for line in message.content.lines() {
-                lines.extend(render::wrap(
-                    &Line::of(line, Style::fg(render::WARN).bold()),
-                    width,
-                ));
-            }
-        } else if message.role == "error" {
-            for text in message.content.lines() {
-                lines.extend(render::wrap(
-                    &Line::of(format!("  {text}"), Style::fg(render::WARN)),
-                    width,
-                ));
-            }
-        } else if message.summary {
-            lines.extend(summary_lines(&message.content, width, details));
-        } else if message.content.starts_with("Tool result") {
-            lines.extend(tool_lines(&message.content, width, details));
-        } else {
-            lines.extend(render::user(
-                message.display.as_deref().unwrap_or(&message.content),
-                width,
-            ));
-        }
-        if let Some(receipt) = message.receipt {
-            lines.push(receipt_line(receipt, width));
-        }
-        lines.push(Line::new());
-    }
-    while lines.last().is_some_and(Line::is_blank) {
-        lines.pop();
-    }
-    lines
-}
-
-fn action_line(action: &serde_json::Value) -> Line {
-    let name = action["action"].as_str().unwrap_or("action");
-    let detail = ["path", "query", "task", "text"]
-        .iter()
-        .find_map(|key| action[*key].as_str())
-        .unwrap_or("");
-    let mut line = Line::new();
-    line.push("  ", Style::plain());
-    line.push("· ", Style::dim());
-    line.push(name, Style::fg(render::BRAND));
-    if !detail.is_empty() {
-        line.push(" ", Style::plain());
-        line.push(
-            detail
-                .lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(96)
-                .collect::<String>(),
-            Style::dim(),
-        );
-    }
-    line
-}
-
-fn tool_lines(content: &str, width: usize, details: bool) -> Vec<Line> {
-    if !details {
-        return vec![Line::of("  · tool result · F2", Style::dim())];
-    }
-    let mut lines = vec![Line::of("  · tool result", Style::dim())];
-    let body = content
-        .strip_prefix("Tool result")
-        .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
-        .unwrap_or(content)
-        .trim_start();
-    for raw in body.lines().take(60) {
-        let wrapped = render::wrap(&Line::of(raw, Style::dim()), width.saturating_sub(4));
-        if wrapped.is_empty() {
-            lines.push(Line::new());
-            continue;
-        }
-        for row in wrapped {
-            let mut prefixed = Line::of("    ", Style::plain());
-            prefixed.extend(row);
-            lines.push(prefixed);
-        }
-    }
-    if body.lines().nth(60).is_some() {
-        lines.push(Line::of("    …", Style::dim()));
-    }
-    lines
-}
-
-fn summary_lines(content: &str, width: usize, details: bool) -> Vec<Line> {
-    let title = tr!(
-        "  ◆ Сводка предыдущей части диалога",
-        "  ◆ Summary of the earlier conversation"
-    );
-    if !details {
-        return vec![Line::of(format!("{title} · F2"), Style::brand())];
-    }
-    let mut lines = vec![Line::of(title, Style::brand())];
-    let body = content.split_once("\n\n").map_or(content, |(_, body)| body);
-    for raw in body.lines() {
-        let wrapped = render::wrap(&Line::of(raw, Style::dim()), width.saturating_sub(4));
-        if wrapped.is_empty() {
-            lines.push(Line::new());
-        }
-        for row in wrapped {
-            let mut prefixed = Line::of("    ", Style::plain());
-            prefixed.extend(row);
-            lines.push(prefixed);
-        }
-    }
-    lines
-}
-
 fn help_lines(entries: &[super::catalog::Entry]) -> Vec<Line> {
     let mut lines = Vec::new();
     let heading = |text: &str| Line::of(text, Style::brand().bold());
     let row = |name: &str, description: &str| {
         let mut line = Line::new();
-        line.push(format!("  {name:<12}"), Style::fg(render::FG));
+        line.push(format!("  {name:<16}"), Style::fg(render::FG));
         line.push(description.to_owned(), Style::dim());
         line
     };
@@ -5706,8 +5734,12 @@ fn help_lines(entries: &[super::catalog::Entry]) -> Vec<Line> {
     lines.push(heading(tr!("Файлы и клавиши", "Files and keys")));
     lines.push(row(
         "@путь",
-        tr!("приложить текстовый файл", "attach a text file"),
+        tr!(
+            "приложить текстовый файл или изображение",
+            "attach a text file or image"
+        ),
     ));
+    lines.push(row("Ctrl+P / /", tr!("открыть команды", "open commands")));
     lines.push(row("Enter", tr!("отправить", "send")));
     lines.push(row(
         "Shift/Ctrl+Enter",
@@ -5716,7 +5748,13 @@ fn help_lines(entries: &[super::catalog::Entry]) -> Vec<Line> {
             "new line (fallback: Ctrl+J)"
         ),
     ));
-    lines.push(row("Tab", tr!("дополнить команду", "complete a command")));
+    lines.push(row(
+        "Tab / Shift+Tab",
+        tr!(
+            "дополнить команду или выбрать блок подробностей",
+            "complete a command or focus a details fold"
+        ),
+    ));
     lines.push(row(
         "↑ / ↓",
         tr!(
@@ -5734,23 +5772,39 @@ fn help_lines(entries: &[super::catalog::Entry]) -> Vec<Line> {
     lines.push(row(
         "F2",
         tr!(
-            "показать или скрыть результаты инструментов",
-            "show or hide tool results"
+            "раскрыть или свернуть блок «Подробности»",
+            "expand or collapse the Details block"
         ),
     ));
     lines.push(row(
         "F3",
         tr!(
-            "раскрыть или скрыть reasoning",
-            "expand or collapse reasoning"
+            "раскрыть или свернуть список инструментов",
+            "expand or collapse the tools list"
         ),
+    ));
+    lines.push(row(
+        "Alt+R",
+        tr!(
+            "показать пояснение рассуждений от провайдера",
+            "toggle provider reasoning summary"
+        ),
+    ));
+    lines.push(row(
+        "F4",
+        tr!("показать или скрыть обзор", "toggle the overview panel"),
     ));
     lines.push(row(
         "F6",
         tr!(
-            "сменить разрешения во время работы",
-            "change permissions during a request"
+            "открыть режимы доступа (Ask / Auto / Full Access)",
+            "open Access mode (Ask / Auto / Full Access)"
         ),
+    ));
+    lines.push(row("Alt+M", tr!("выбрать модель", "choose model")));
+    lines.push(row(
+        "Alt+L",
+        tr!("выбрать уровень рассуждений", "choose reasoning level"),
     ));
     lines.push(row(
         "PgUp/PgDn",
@@ -5873,7 +5927,13 @@ mod tests {
             notice: Notice::default(),
             probe_status: None,
             scroll: 0,
-            details: false,
+            scroll_anchor: None,
+            details: details::Details::default(),
+            session_key: 1,
+            history_actions: Vec::new(),
+            history_focus: None,
+            last_details_key: None,
+            last_summary_key: None,
             queued: None,
             submit_queued: false,
             submitted: Vec::new(),
@@ -5899,7 +5959,6 @@ mod tests {
             output_limit: 4096,
             input_estimate: None,
             reasoning: crate::native::Reasoning::Off,
-            reasoning_details: false,
             background: Vec::new(),
             desktop_active: false,
             panel_frame: None,
@@ -5996,12 +6055,46 @@ mod tests {
             reasoning: None,
             ..Default::default()
         };
-        let compact = history_lines(std::slice::from_ref(&message), 60, false, false);
-        let full = history_lines(std::slice::from_ref(&message), 60, true, false);
-        assert!(compact.iter().any(|line| line.plain_text().contains("F2")));
+        let mut details = details::Details::default();
+        let (compact, last_det, _) =
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+        let group_key = last_det.expect("details group key");
+        assert!(
+            !compact
+                .iter()
+                .any(|row| row.line.plain_text().contains("fn agent"))
+        );
+
+        // F3 opens the tools list; expanding the tool item shows its output; F2 collapses & preserves state.
+        details.toggle_tools(group_key);
+        let tool_key = crate::native::events::OpKey {
+            session: group_key.session,
+            turn: group_key.turn,
+            op: 1,
+        };
+        details.toggle_tool(tool_key);
+        let (full, _, _) =
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
         assert!(
             full.iter()
-                .any(|line| line.plain_text().contains("fn agent"))
+                .any(|row| row.line.plain_text().contains("fn agent"))
+        );
+
+        details.toggle_group(group_key);
+        let (recollapsed, _, _) =
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+        assert!(
+            !recollapsed
+                .iter()
+                .any(|row| row.line.plain_text().contains("fn agent"))
+        );
+        details.toggle_group(group_key);
+        let (reopened, _, _) =
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+        assert!(
+            reopened
+                .iter()
+                .any(|row| row.line.plain_text().contains("fn agent"))
         );
     }
 
@@ -6158,19 +6251,33 @@ mod tests {
         let message = Message {
             role: "assistant".into(),
             content: "answer".into(),
-            reasoning: Some("one\ntwo\nthree\nfour".into()),
+            reasoning: Some("raw hidden chain of thought".into()),
+            public_summary: Some("one\ntwo\nthree\nfour".into()),
             ..Default::default()
         };
-        let compact = history_lines(std::slice::from_ref(&message), 60, false, false);
-        let full = history_lines(std::slice::from_ref(&message), 60, false, true);
-        let compact_text: Vec<String> = compact.iter().map(|line| line.plain_text()).collect();
-        let full_text: Vec<String> = full.iter().map(|line| line.plain_text()).collect();
-        assert!(compact_text.iter().any(|line| line.contains("reasoning")));
-        assert!(compact_text.iter().any(|line| line.contains("+1")));
-        assert!(compact_text.iter().any(|line| line.contains("F3")));
+        let mut details = details::Details::default();
+        let (compact, _, last_sum) =
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+        let summary_key = last_sum.expect("public summary key");
+        let compact_text: Vec<String> = compact.iter().map(|row| row.line.plain_text()).collect();
         assert!(!compact_text.iter().any(|line| line.contains("four")));
+        assert!(
+            !compact_text
+                .iter()
+                .any(|line| line.contains("raw hidden chain"))
+        );
+
+        // Alt+R expands only the provider's explicit public summary, never raw reasoning.
+        details.toggle_reasoning(summary_key);
+        let (full, _, _) =
+            details::render_history(std::slice::from_ref(&message), 60, 1, &details, None);
+        let full_text: Vec<String> = full.iter().map(|row| row.line.plain_text()).collect();
         assert!(full_text.iter().any(|line| line.contains("four")));
-        assert!(!full_text.iter().any(|line| line.contains("+1")));
+        assert!(
+            !full_text
+                .iter()
+                .any(|line| line.contains("raw hidden chain"))
+        );
     }
 
     #[test]

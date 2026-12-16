@@ -7,6 +7,7 @@ pub(super) struct ToolRound<'a> {
     pub answer: Reply,
     pub native: bool,
     pub reasoning: Option<String>,
+    pub public_summary: Option<String>,
     pub directory: &'a Path,
     pub label: &'a str,
     pub turn_provider: &'a Provider,
@@ -22,6 +23,7 @@ impl Agent<'_> {
             answer,
             native,
             mut reasoning,
+            mut public_summary,
             directory,
             label,
             turn_provider,
@@ -57,6 +59,7 @@ impl Agent<'_> {
                     role: "assistant".into(),
                     content: arguments.clone(),
                     reasoning: reasoning.take(),
+                    public_summary: public_summary.take(),
                     ..Default::default()
                 });
             }

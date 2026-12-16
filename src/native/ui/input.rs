@@ -60,6 +60,7 @@ pub(in crate::native) enum HitTarget {
     ReasoningToggle(OpKey),
     ToolsToggle(OpKey),
     ToolItemToggle(OpKey),
+    ScrollLatest,
     ConfirmAction { key: OpKey, accept: bool },
     PanelItem(usize),
     PanelClose,

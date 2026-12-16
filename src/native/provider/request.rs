@@ -621,6 +621,7 @@ mod image_tests {
             super::super::Reply {
                 content: String::new(),
                 reasoning: None,
+                public_summary: None,
                 raw_reasoning: String::new(),
                 calls: vec![super::super::ToolCall {
                     id: "call_1".into(),

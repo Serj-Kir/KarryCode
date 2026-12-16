@@ -360,6 +360,7 @@ impl Agent<'_> {
             );
             let native = !answer.calls.is_empty() && !chat_only;
             let mut reasoning = answer.reasoning.clone();
+            let mut public_summary = answer.public_summary.clone();
             if !native || !answer.content.is_empty() {
                 let entry = self.history.len();
                 let fallback = !chat_only && !native && parse_action(&answer.content).is_some();
@@ -367,6 +368,7 @@ impl Agent<'_> {
                     role: if native { "narration" } else { "assistant" }.into(),
                     content: answer.content.clone(),
                     reasoning: reasoning.take(),
+                    public_summary: public_summary.take(),
                     ..Default::default()
                 });
                 if !native && !fallback {
@@ -391,6 +393,7 @@ impl Agent<'_> {
                 answer,
                 native,
                 reasoning,
+                public_summary,
                 directory,
                 label,
                 turn_provider,

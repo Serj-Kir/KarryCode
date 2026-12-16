@@ -20,6 +20,7 @@ pub(in crate::native) enum Delta {
 pub(in crate::native) struct Reply {
     pub(in crate::native) content: String,
     pub(in crate::native) reasoning: Option<String>,
+    pub(in crate::native) public_summary: Option<String>,
     pub(in crate::native) raw_reasoning: String,
     pub(in crate::native) calls: Vec<ToolCall>,
     pub(in crate::native) wire_blocks: Vec<Value>,
@@ -106,6 +107,7 @@ pub(in crate::native) fn decode_stream_mode(
 ) -> Result<Reply> {
     let mut output = String::new();
     let mut reasoning = String::new();
+    let mut public_summary = String::new();
     let mut line = Vec::new();
     let started = std::time::Instant::now();
     let mut complete = false;
@@ -206,7 +208,10 @@ pub(in crate::native) fn decode_stream_mode(
                 }
                 Some("response.reasoning_summary_text.delta") => {
                     if let Some(part) = event["delta"].as_str() {
-                        push_reasoning(&mut reasoning, &sender, part);
+                        push_reasoning(&mut public_summary, &sender, part);
+                        if reasoning.len() < 32 * 1024 {
+                            reasoning.push_str(part);
+                        }
                     }
                 }
                 Some("response.output_item.added" | "response.output_item.done")
@@ -388,9 +393,56 @@ pub(in crate::native) fn decode_stream_mode(
     Ok(Reply {
         content: output,
         reasoning: (!reasoning.is_empty()).then_some(reasoning),
+        public_summary: (!public_summary.is_empty()).then_some(public_summary),
         raw_reasoning,
         calls: tools.into_values().collect(),
         wire_blocks: wire_blocks.into_values().collect(),
         usage,
     })
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn tui12_12_public_summary_isolated_from_raw_reasoning() -> Result<()> {
+        let cancel = AtomicBool::new(false);
+
+        // 1. OpenAI Responses explicit reasoning_summary_text -> populates public_summary
+        let responses_sse = concat!(
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Short summary.\"}\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done.\"}\n",
+            "data: {\"type\":\"response.completed\"}\n"
+        );
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(Cursor::new(responses_sse), false, true, &cancel, tx)?;
+        assert_eq!(reply.public_summary.as_deref(), Some("Short summary."));
+        assert_eq!(reply.content, "Done.");
+
+        // 2. ChatCompletions raw reasoning_content -> stays in raw_reasoning, NEVER public_summary
+        let chat_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden cot\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"},\"finish_reason\":\"stop\"}]}\n",
+            "data: [DONE]\n"
+        );
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(Cursor::new(chat_sse), false, false, &cancel, tx)?;
+        assert_eq!(reply.raw_reasoning, "hidden cot");
+        assert_eq!(reply.public_summary, None);
+
+        // 3. Anthropic thinking_delta -> preserved in wire_blocks, NEVER public_summary
+        let anthropic_sse = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"internal\"}}\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n",
+            "data: {\"type\":\"message_stop\"}\n"
+        );
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(Cursor::new(anthropic_sse), true, false, &cancel, tx)?;
+        assert_eq!(reply.wire_blocks.len(), 1);
+        assert_eq!(reply.public_summary, None);
+        Ok(())
+    }
 }
