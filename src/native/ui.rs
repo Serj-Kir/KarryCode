@@ -5472,13 +5472,16 @@ impl Screen {
                 lines.push(row);
                 row_to_mode.push(index);
                 if show_desc {
-                    let mut desc = Line::of("      ", Style::plain().with_bg(render::SURFACE));
-                    desc.push(
-                        clip(mode.description(), width.saturating_sub(6)),
-                        Style::dim().with_bg(render::SURFACE),
+                    let wrapped = render::wrap(
+                        &Line::of(mode.description(), Style::dim().with_bg(render::SURFACE)),
+                        width.saturating_sub(8).max(16),
                     );
-                    lines.push(desc);
-                    row_to_mode.push(index);
+                    for part in wrapped {
+                        let mut desc = Line::of("      ", Style::plain().with_bg(render::SURFACE));
+                        desc.extend(part);
+                        lines.push(desc);
+                        row_to_mode.push(index);
+                    }
                 }
             }
             let footer = if show_desc {

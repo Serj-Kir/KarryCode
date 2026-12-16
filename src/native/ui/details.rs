@@ -519,6 +519,12 @@ pub(in crate::native) fn render_history(
                     let target = ["command", "path", "query", "task", "text"]
                         .iter()
                         .find_map(|k| action[*k].as_str())
+                        .or_else(|| {
+                            action["questions"]
+                                .as_array()
+                                .and_then(|arr| arr.first())
+                                .and_then(|q| q["title"].as_str().or_else(|| q["text"].as_str()))
+                        })
                         .unwrap_or("")
                         .lines()
                         .next()
@@ -1082,6 +1088,7 @@ fn tool_label(raw: &str) -> &'static str {
         "shell" | "run" | "run_task" => tr!("Команда", "Command"),
         "search" | "glob" | "list" | "stat" => tr!("Поиск", "Search"),
         "web_search" | "web_fetch" => tr!("Веб", "Web"),
+        "ask_user" => tr!("Вопросы", "Questions"),
         _ => tr!("Действие", "Action"),
     }
 }

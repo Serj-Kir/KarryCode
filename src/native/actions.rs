@@ -573,6 +573,7 @@ impl Agent<'_> {
                                     root: directory,
                                     cwd: &cwd,
                                     process: command,
+                                    display_command: script,
                                     detail: &detail,
                                     timeout,
                                     secrets: &secrets,
@@ -670,6 +671,7 @@ impl Agent<'_> {
                                 ));
                             }
                             let (command, detail) = tasks::task(&cwd, task)?;
+                            let display_command = detail.lines().last().unwrap_or(&detail);
                             command_in_chat(
                                 &mut self.screen,
                                 &self.history,
@@ -679,6 +681,7 @@ impl Agent<'_> {
                                     root: directory,
                                     cwd: &cwd,
                                     process: command,
+                                    display_command,
                                     detail: &detail,
                                     timeout: 300,
                                     secrets: &secrets,
@@ -734,30 +737,6 @@ impl Agent<'_> {
                     text
                 }
             };
-            if matches!(
-                field(&action, "action"),
-                "shell"
-                    | "run"
-                    | "run_task"
-                    | "edit"
-                    | "create_file"
-                    | "apply_changes"
-                    | "apply_patch"
-            ) {
-                events.push(Message {
-                    role: "event".into(),
-                    content: format!(
-                        "{}\n{}{}",
-                        field(&action, "action"),
-                        action["command"]
-                            .as_str()
-                            .map_or_else(String::new, |command| format!("{command}\n")),
-                        content
-                    ),
-                    reasoning: None,
-                    ..Default::default()
-                });
-            }
             if matches!(field(&action, "action"), "run" | "run_task" | "shell")
                 || extensions::tool_name(field(&action, "action"))
             {
@@ -825,6 +804,7 @@ struct CommandRequest<'a> {
     root: &'a Path,
     cwd: &'a Path,
     process: std::process::Command,
+    display_command: &'a str,
     detail: &'a str,
     timeout: u64,
     secrets: &'a [String],
@@ -908,11 +888,21 @@ fn command_in_chat(
         root,
         cwd,
         process,
+        display_command,
         detail,
         timeout,
         secrets,
     } = request;
     let masked_detail = output::scrub_text(detail, secrets);
+    let masked_command = output::scrub_text(
+        &display_command
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ; "),
+        secrets,
+    );
     let relative = cwd.strip_prefix(root.canonicalize()?)?.to_path_buf();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut probe = events::Probe::new(op_key);
@@ -991,7 +981,7 @@ fn command_in_chat(
     let (ev_tx, ev_rx) = mpsc::channel::<(events::OpKey, events::CommandEvent)>();
     let sink = tasks::StreamSink {
         key: op_key,
-        command: masked_detail,
+        command: masked_command,
         secrets: secrets.to_vec(),
         sender: ev_tx,
     };
