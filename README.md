@@ -41,14 +41,14 @@ curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/main/install.sh
 **Cargo** (build from a GitHub release tag with Rust 1.100.0)
 
 ```sh
-cargo install --git https://github.com/harzer228/KarryCode --tag v1.3-beta --locked
+cargo install --git https://github.com/harzer228/KarryCode --tag v1.0 --locked
 ```
 
 The scripts verify the downloaded file against the release's SHA-256 manifest. Repeat the install command to update. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [Binaries and checksums](https://github.com/harzer228/KarryCode/releases/latest)
 
 ## Development build
 
-From a checkout of `main`, build with `cargo build --locked`. The executable is under `target/debug/`. [Changes in 1.3-beta](CHANGELOG.md#13-beta)
+From a checkout of `main`, build with `cargo build --locked`. The executable is under `target/debug/`. [Changes in 1.0](CHANGELOG.md#10)
 
 ## Start a project
 
@@ -64,7 +64,7 @@ From a checkout of `main`, build with `cargo build --locked`. The executable is 
 | `/config` | Review profile and project model configuration |
 | `/creator`, `/extensions` | Build, test, review and manage local extensions |
 | `/theme`, `/panels` | Switch theme, language, appearance packs and custom panels |
-| `/setting` | Change language, theme, desktop access, subagent limit and parallel requests per connection |
+| `/setting` | Change language, theme, reply metrics (`Compact`/`Detailed`/`Full`/`Off`), desktop access, subagent limit and parallel requests per connection |
 | `/skills` and `/mcp` | Discover skills and manage MCP servers |
 | `/temporary`, `/overview`, `/header` | Toggle temporary chat, Overview rail, or compact header |
 | `/undo`, `/cd`, `/sessions` | Revert the latest change batch, switch project folders, or switch chats |
@@ -75,9 +75,9 @@ From a checkout of `main`, build with `cargo build --locked`. The executable is 
 The interactive TUI uses a unified two-column workspace: conversation feed and composer on the left, live **Overview** rail (Workspace file explorer, active tasks, changed files, and Context bar) on the right when the terminal is at least 100 columns wide.
 
 - **Commands and mentions:** Press `Ctrl+P` (or `/` on an empty prompt) to search commands without erasing your current draft. Type `@` to attach project files, folders, skills (`✦`), built-in tools (`⚙`), or MCP tools as inline chips; click a chip to remove it.
-- **Workspace explorer:** Expand folders in the right Overview rail, click `+` or a file to attach it to the chat (text, folders, images, or binary file references), and right-click any entry to open it in the system file explorer.
+- **Workspace explorer and Tasks:** Always-visible **Tasks** progress tracker in **Overview** automatically collapses a large **Workspace** file tree when tasks need room (or renders a compact `Tasks` dock in chat when `Workspace` is expanded or `Overview` is hidden). Expand folders, click `+` or a file to attach it to the chat (text, folders, images, or binary file references), and right-click any entry to open it in the system file explorer.
 - **Sessions and parallel tabs:** Open tabs with `Ctrl+T` (or `+`), switch with `Alt+Left`/`Alt+Right` or `Alt+1`–`Alt+9`, close with `Ctrl+W`, and restore closed tabs with `Ctrl+Shift+T`. Background turns show status badges (`◉` running, `?` needs answer, `!` version conflict, `✓` finished) without stealing focus. While a tab is busy, `Enter` offers an explicit confirmation to queue the next message (click the queue banner to retract it).
-- **Views and controls:** `F2` toggles tool/reasoning details, `F3` expands tool calls, `Alt+R` toggles the reasoning summary, `F4` toggles Overview/Feed, `F6` opens Access mode (`Ask` / `Auto` / `Full Access`), `Esc` twice stops a running turn, and `Ctrl+V` / `Shift+Insert` pastes text in dialogs and text/images in the chat composer on Windows.
+- **Views, metrics, and controls:** Every AI reply displays a compact metrics footer (`duration · tok/s · tokens`, customizable in `/setting`), and `/compact` shows a live animated progress banner above the composer. Use left-hand shortcuts with `F`-key aliases: `Alt+D` (`F2`) details, `Alt+E` (`F3`) tools, `Alt+R` reasoning summary, `Alt+S` (`F4`) Overview/Feed, `Alt+A` (`F6`) Access mode (`Ask` / `Approve for me` / `Full Access`, press `Space` to set the default), `Space` in `/model` for default model, `Esc` twice to stop a turn, `Ctrl+A` to select all text, and `Ctrl+V` / `Alt+V` / `Shift+Insert` / `F7` to paste text in dialogs and text/images in the chat composer on Windows.
 - **Conflict safety and process boundaries:** Edits check read-time file identity and SHA-256 versions before writing and present a three-way conflict review (`Compare`, `Refresh edit`, `Cancel`) rather than silently overwriting — even in `Full Access`. Write coordination and direct-process leases apply within a single KarryCode instance; external editors and separate KarryCode processes are not locked by the coordinator.
 - **Legacy command aliases:** Previous slash names (such as `/providers`, `/models`, `/settings`, `/mode`, `/browser`, `/tools`) continue to work alongside the unified command catalog.
 
@@ -139,7 +139,7 @@ PowerShell 7 can pipe a task from a UTF-8 file.
 Get-Content -Raw task.md | karrycode -p -
 ```
 
-Set up the profile first. The run uses the approved project model or profile default and Auto approval rules. Progress and errors go to stderr, the final reply goes to stdout, and a completed reply returns exit code 0. Actions requiring confirmation are declined. Sandboxed commands, reversible project edits and eligible approved extensions may run automatically. The temporary chat and its plan stay in memory. `/skill <name> <task>` is available as a task. Menu commands require the interactive console.
+Set up the profile first. The run uses the approved project model or profile default and Approve for me rules. Progress and errors go to stderr, the final reply goes to stdout, and a completed reply returns exit code 0. Actions requiring confirmation are declined. Sandboxed commands, reversible project edits and eligible approved extensions may run automatically. The temporary chat and its plan stay in memory. `/skill <name> <task>` is available as a task. Menu commands require the interactive console.
 
 On Windows, run under the account that owns the DPAPI profile. On Linux, use an available Secret Service keyring for unattended runs. Password-protected profiles require a terminal to unlock, and recovery from an unreadable snapshot requires interactive approval.
 
@@ -188,7 +188,11 @@ Each value is the median of three runs on Windows 11 with an Intel Core i3-10105
 - **Search, browser and MCP.** Web search sends your query to the search service selected in `/search`. Browser tools connect to the pages they open. Approved MCP servers can make their own requests. The built-in static preview listens on loopback.
 - **Local credentials.** Keys and chat history live in an age-encrypted profile. The editable model file contains endpoints and limits. Windows uses DPAPI for the current user. Linux uses Secret Service when available or a profile password. While unlocked, the profile uses a protected local working directory.
 - **Extensions.** Approvals bind a package's exact content and scope. Rhai code runs in a separate worker and receives JSON and explicitly listed files. External engines require AppContainer or Bubblewrap. Proposed writes use project permissions and conflict checks.
-- **Desktop access.** On Windows, enable or pause desktop tools in `/setting`. Ask and Auto modes request consent on first desktop use in each chat. Full access grants consent when desktop tools are enabled. The model may receive window titles, UI elements or screenshots. Press `Ctrl+Alt+Shift+F12` to stop desktop control.
+- **Desktop access.** On Windows, enable or pause desktop tools in `/setting`. Ask and Approve for me modes request consent on first desktop use in each chat. Full access grants consent when desktop tools are enabled. The model may receive window titles, UI elements or screenshots. Press `Ctrl+Alt+Shift+F12` to stop desktop control.
+
+## Contributors
+
+Special thanks to **[@Serj-Kir](https://github.com/Serj-Kir)** for his security, stability, and dialog paste contributions ([#7](https://github.com/harzer228/KarryCode/pull/7), [#9](https://github.com/harzer228/KarryCode/pull/9)) that helped shape KarryCode 1.0!
 
 ## Uninstall
 

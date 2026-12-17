@@ -78,17 +78,17 @@ Measured via `benchmarks/tui_scenarios.py --case tabs_leak --size 120x30` (180 t
 
 Third-party CLI numbers come from the identical host & fixture setup documented in [windows.md](windows.md) (`Intel Core i3-10105F`, Windows 11, 101-chunk loopback SSE stream).
 
-| Capability / Metric | KarryCode 1.3-beta (`feat/tui-12`) | Claude Code 2.1.328 | OpenCode 2.2.5 |
+| Capability / Metric | KarryCode 1.0 | Claude Code 2.1.328 | OpenCode 2.2.5 |
 | --- | --- | --- | --- |
 | Idle RAM (median) | **13.00 MiB** | 233.8 MiB | 414.7 MiB |
 | Streaming peak RAM (median) | **15.09 MiB** | 284.3 MiB | 523.0 MiB |
 | Streaming CPU (share of 8 logical CPUs) | **0.036%** | 0.248% | 0.326% |
 | Command picker preserving draft & caret (`Ctrl+P`) | Yes (`Ctrl+P`, `/ Commands` click) | Slash autocomplete | Command palette (`Ctrl+P`) |
 | Multi-tab concurrent sessions & background status | Yes (`Ctrl+T`, `Alt+←/→`, `◉/?/!/✓`) | Single session per terminal | Session switcher |
-| Right Overview explorer & right-click Reveal in Explorer | Yes (`F4`, `Overview ‹/▸`) | No | Sidebar |
+| Right Overview explorer & right-click Reveal in Explorer | Yes (`Alt+S` / `F4`, `Overview ‹/▸`) | No | Sidebar |
 | Inline `@` skills, tools, MCP, and binary/folder chips | Yes (`✦`, `⚙`, folder/binary chips) | `@` files | `@` files / agents |
 | Read-version SHA-256 baseline + 3-way conflict UI | Yes (`Compare` / `Refresh edit` / `Cancel`, even in Full Access) | File mtime checks | Diff view |
-| Clipboard paste in dialogs & Windows image paste | Yes (`Ctrl+V`, `Shift+Insert`, `F7`) | Yes | Yes |
+| Clipboard paste in dialogs & Windows image paste | Yes (`Ctrl+V`, `Alt+V`, `Shift+Insert`, `F7`) | Yes | Yes |
 | Encrypted local profile (`age` + `scrypt(18)` + DPAPI/Secret Service) | Yes (async background save) | OS Keychain / plaintext config | Local config |
 
 ## Shortcut fallback matrix for terminals that intercept chords
@@ -96,12 +96,12 @@ Third-party CLI numbers come from the identical host & fixture setup documented 
 | Action | Primary shortcut | Fallback shortcut / mouse control |
 | --- | --- | --- |
 | Open command picker | `Ctrl+P` | `/` on empty prompt, or click `/ Commands` in footer |
-| Toggle Overview / Feed | `F4` | Click `Overview ‹` / `Overview ▸` in top bar, or `/overview` |
-| Toggle Details / Tools | `F2` / `F3` | Click `F2 Details` in footer or click `› Details` / `› Tools` in feed |
+| Toggle Overview / Feed | `Alt+S` (`F4`) | Click `Overview ‹` / `Overview ▸` in top bar, or `/overview` |
+| Toggle Details / Tools | `Alt+D` (`F2`) / `Alt+E` (`F3`) | Click `Alt+D Details` in footer or click `› Details` / `› Tools` in feed |
 | Toggle reasoning summary | `Alt+R` | Click `› Reasoning` in feed |
-| Access mode (`Ask`/`Auto`/`Full`) | `F6` | Click `Auto ▾` pill in composer, or `/permissions` |
+| Access mode (`Ask`/`Approve for me`/`Full`) | `Alt+A` (`F6`) | Click access pill in composer, or `/permissions` |
 | New / close / restore / switch tab | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` / `Alt+←/→` / `Alt+1..9` | Click `+`, `×`, `↶`, or tab titles in top bar; `/sessions` |
-| Paste text / image (Windows) | `Ctrl+V` / `Shift+Insert` | `F7` or click `+` → Paste from clipboard |
+| Paste text / image (Windows) | `Ctrl+V` / `Alt+V` / `Shift+Insert` | `F7` or click `+` → Paste from clipboard |
 
 ## Platforms not executed locally in this run
 
