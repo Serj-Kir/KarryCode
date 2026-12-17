@@ -218,9 +218,9 @@ impl Runtime {
         if let Some(state) = self.sessions.get_mut(&key.session)
             && state.key == key
         {
-            state.cancel.store(true, Ordering::Relaxed);
             state.pending_decision = None;
             if state.phase != Phase::Done {
+                state.cancel.store(true, Ordering::Relaxed);
                 state.phase = Phase::Cancelled;
             }
             state.dirty = true;
