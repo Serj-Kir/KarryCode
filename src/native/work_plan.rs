@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::{collections::HashSet, fmt::Write as _};
 
 const MAX_STEPS: usize = 24;
+const MAX_ID_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,7 +28,7 @@ impl Status {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Step {
     id: String,
     title: String,
@@ -96,82 +97,121 @@ impl WorkPlan {
     }
 
     pub fn apply(&mut self, action: &Value, planning: bool) -> Result<String> {
-        match action["operation"].as_str() {
-            Some("define") => {
+        let op = action["operation"].as_str();
+        // If there is no plan yet and the model sends `steps` with titles under `update` (or omits
+        // `operation`), treat it as defining the plan instead of failing with missing top-level `id`.
+        let define_fallback = matches!(op, Some("update") | None)
+            && self.steps.is_empty()
+            && !self.approved
+            && action["steps"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|item| item["title"].as_str().is_some()));
+
+        if op == Some("define") || define_fallback {
+            ensure!(
+                !self.approved || planning,
+                "{}",
+                tr!(
+                    "Обнови статусы утверждённого плана или открой /plan для его пересмотра.",
+                    "Update the approved plan's steps or use /plan to revise it."
+                )
+            );
+            let raw_steps = action["steps"]
+                .as_array()
+                .context("Supply 1–24 plan steps in 'steps'")?;
+            ensure!(
+                (1..=MAX_STEPS).contains(&raw_steps.len()),
+                "Supply 1–{MAX_STEPS} plan steps"
+            );
+            let constraints: Vec<String> = action
+                .get("constraints")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?
+                .unwrap_or_default();
+            ensure!(
+                constraints.len() <= 12 && constraints.iter().all(|value| value.len() <= 500),
+                "Plan constraints exceed their limit"
+            );
+            let mut ids = HashSet::new();
+            let mut steps = Vec::with_capacity(raw_steps.len());
+            for (idx, item) in raw_steps.iter().enumerate() {
+                let title = item["title"]
+                    .as_str()
+                    .or_else(|| item["name"].as_str())
+                    .or_else(|| item["text"].as_str())
+                    .unwrap_or("")
+                    .trim();
                 ensure!(
-                    !self.approved || planning,
-                    "{}",
-                    tr!(
-                        "Обнови статусы утверждённого плана или открой /plan для его пересмотра.",
-                        "Update the approved plan's steps or use /plan to revise it."
-                    )
+                    !title.is_empty() && title.len() <= 500,
+                    "Each step needs a non-empty title (1–500 bytes)"
                 );
-                let goal = field(action, "goal", 2_000)?;
-                let constraints: Vec<String> = action
-                    .get("constraints")
-                    .map(|value| serde_json::from_value(value.clone()))
-                    .transpose()?
-                    .unwrap_or_default();
-                ensure!(
-                    constraints.len() <= 12 && constraints.iter().all(|value| value.len() <= 500),
-                    "Plan constraints exceed their limit"
-                );
-                let steps: Vec<Step> = serde_json::from_value(action["steps"].clone())?;
-                ensure!(
-                    (1..=MAX_STEPS).contains(&steps.len()),
-                    "Supply 1–{MAX_STEPS} plan steps"
-                );
-                let mut ids = HashSet::new();
-                for step in &steps {
+                let acceptance = item["acceptance"]
+                    .as_str()
+                    .or_else(|| item["check"].as_str())
+                    .unwrap_or("")
+                    .trim();
+                ensure!(acceptance.len() <= 1_000, "Step acceptance is too long");
+                let raw_id = extract_id(item);
+                let id = normalize_step_id(raw_id.as_deref(), idx, &mut ids);
+                let status = parse_status(&item["status"])?.unwrap_or(Status::Pending);
+                let evidence = item["evidence"].as_str().unwrap_or("").trim();
+                ensure!(evidence.len() <= 1_000, "Step result is too long");
+                if planning {
                     ensure!(
-                        (1..=24).contains(&step.id.len())
-                            && step
-                                .id
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                            && ids.insert(&step.id),
-                        "Step IDs must be unique short alphanumeric labels"
+                        status == Status::Pending && evidence.is_empty(),
+                        "New plan steps start pending during /plan"
                     );
+                } else if matches!(status, Status::Completed | Status::Blocked) {
                     ensure!(
-                        !step.title.trim().is_empty()
-                            && step.title.len() <= 500
-                            && !step.acceptance.trim().is_empty()
-                            && step.acceptance.len() <= 1_000,
-                        "Each step needs a title and an observable acceptance criterion"
-                    );
-                    ensure!(
-                        step.status == Status::Pending && step.evidence.is_empty() && !step.recheck,
-                        "New steps start pending"
+                        !evidence.is_empty(),
+                        "Completed and blocked steps need an observed result or a blocker"
                     );
                 }
-                *self = Self {
-                    goal,
-                    constraints,
-                    steps,
-                    approved: false,
-                };
+                steps.push(Step {
+                    id,
+                    title: title.to_owned(),
+                    acceptance: acceptance.to_owned(),
+                    status,
+                    evidence: evidence.to_owned(),
+                    recheck: false,
+                });
             }
+            let goal = match action["goal"].as_str().map(str::trim) {
+                Some(g) if !g.is_empty() => {
+                    ensure!(g.len() <= 2_000, "goal must contain 1–2000 bytes");
+                    g.to_owned()
+                }
+                _ => steps[0].title.clone(),
+            };
+            *self = Self {
+                goal,
+                constraints,
+                steps,
+                approved: false,
+            };
+            return Ok(self.render());
+        }
+
+        match op {
             Some("update") => {
                 ensure!(
                     !planning,
                     "Update execution status after entering coding mode"
                 );
-                let id = field(action, "id", 24)?;
-                let status: Status = serde_json::from_value(action["status"].clone())?;
-                let evidence = action["evidence"].as_str().unwrap_or("").trim();
-                ensure!(evidence.len() <= 1_000, "Step result is too long");
-                ensure!(
-                    !matches!(status, Status::Completed | Status::Blocked) || !evidence.is_empty(),
-                    "Completed and blocked steps need an observed result or a blocker"
-                );
-                let step = self
-                    .steps
-                    .iter_mut()
-                    .find(|step| step.id == id)
-                    .context("Unknown plan step ID")?;
-                step.status = status;
-                step.evidence = evidence.to_owned();
-                step.recheck = false;
+                // Batch update if the model passes `steps: [{id, status, evidence}, ...]`
+                if let Some(batch) = action["steps"].as_array()
+                    && extract_id(action).is_none()
+                {
+                    ensure!(
+                        !batch.is_empty(),
+                        "Provide step 'id' and 'status', or a non-empty 'steps' array to update"
+                    );
+                    for item in batch {
+                        self.apply_single_update(item)?;
+                    }
+                } else {
+                    self.apply_single_update(action)?;
+                }
             }
             None if action["text"].is_string() && !self.approved && self.steps.is_empty() => {
                 let text = field(action, "text", 2_000)?;
@@ -186,6 +226,40 @@ impl WorkPlan {
             _ => anyhow::bail!("Use plan with operation=define or operation=update"),
         }
         Ok(self.render())
+    }
+
+    fn apply_single_update(&mut self, item: &Value) -> Result<()> {
+        let id = extract_id(item).context(
+            "Provide step 'id' for operation=update, or use operation=define with 'goal' and 'steps' to create a task list",
+        )?;
+        ensure!(
+            (1..=MAX_ID_BYTES).contains(&id.len()),
+            "Step 'id' must contain 1–{MAX_ID_BYTES} bytes"
+        );
+        let status = parse_status(&item["status"])?
+            .context("Provide step 'status' (pending, in_progress, completed, blocked)")?;
+        let evidence = item["evidence"].as_str().unwrap_or("").trim();
+        ensure!(evidence.len() <= 1_000, "Step result is too long");
+        ensure!(
+            !matches!(status, Status::Completed | Status::Blocked) || !evidence.is_empty(),
+            "Completed and blocked steps need an observed result or a blocker"
+        );
+        let target_idx = self
+            .steps
+            .iter()
+            .position(|step| step.id == id)
+            .or_else(|| {
+                id.parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1 && n <= self.steps.len())
+                    .map(|n| n - 1)
+            })
+            .context("Unknown plan step ID")?;
+        let step = &mut self.steps[target_idx];
+        step.status = status;
+        step.evidence = evidence.to_owned();
+        step.recheck = false;
+        Ok(())
     }
 
     pub fn render(&self) -> String {
@@ -204,7 +278,9 @@ impl WorkPlan {
                 step.status.label(),
                 step.title
             );
-            let _ = write!(text, "\n{} · {}", tr!("Проверка", "Check"), step.acceptance);
+            if !step.acceptance.is_empty() {
+                let _ = write!(text, "\n{} · {}", tr!("Проверка", "Check"), step.acceptance);
+            }
             if !step.evidence.is_empty() {
                 let _ = write!(text, "\n{}", step.evidence);
             }
@@ -224,6 +300,79 @@ impl WorkPlan {
         }
         serde_json::to_string(self).unwrap_or_default()
     }
+}
+
+fn extract_id(value: &Value) -> Option<String> {
+    for key in ["id", "step_id"] {
+        match &value[key] {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+            Value::Number(n) => return Some(n.to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn normalize_step_id(raw: Option<&str>, index: usize, used: &mut HashSet<String>) -> String {
+    let mut candidate = String::new();
+    if let Some(raw) = raw {
+        for b in raw.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                candidate.push(b as char);
+            } else if matches!(b, b' ' | b'/') && !candidate.ends_with('-') && !candidate.is_empty()
+            {
+                candidate.push('-');
+            }
+            if candidate.len() >= MAX_ID_BYTES {
+                break;
+            }
+        }
+        while candidate.ends_with('-') {
+            candidate.pop();
+        }
+    }
+    if candidate.is_empty() {
+        candidate = format!("step-{}", index + 1);
+    }
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let tag = format!("-{suffix}");
+        let mut next = candidate.clone();
+        next.truncate(MAX_ID_BYTES.saturating_sub(tag.len()));
+        next.push_str(&tag);
+        if used.insert(next.clone()) {
+            return next;
+        }
+        suffix += 1;
+    }
+}
+
+fn parse_status(value: &Value) -> Result<Option<Status>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if let Some(raw) = value.as_str() {
+        let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        let parsed = match norm.as_str() {
+            "pending" | "todo" | "open" | "not_started" => Status::Pending,
+            "in_progress" | "active" | "working" | "wip" | "running" => Status::InProgress,
+            "completed" | "complete" | "done" | "finished" => Status::Completed,
+            "blocked" | "stuck" | "failed" => Status::Blocked,
+            _ => anyhow::bail!(
+                "Unknown step status '{raw}' (use pending, in_progress, completed, blocked)"
+            ),
+        };
+        return Ok(Some(parsed));
+    }
+    Ok(Some(serde_json::from_value(value.clone())?))
 }
 
 fn field(value: &Value, key: &str, limit: usize) -> Result<String> {
@@ -278,6 +427,52 @@ mod tests {
         plan.apply(&json!({"text":"Reword the goal"}), true)?;
         assert_eq!(plan.goal, "Ship a site");
         assert_eq!(plan.steps.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn flexible_ids_batch_updates_and_update_on_empty_plan_succeed() -> Result<()> {
+        let mut plan = WorkPlan::default();
+        // Model calls update with steps on an empty plan + long/underscored/numeric/missing IDs
+        plan.apply(
+            &json!({
+                "operation": "update",
+                "steps": [
+                    {"id": "step_1_very_long_descriptive_identifier_over_24_bytes", "title": "First task", "status": "in_progress"},
+                    {"id": 2, "title": "Second task"},
+                    {"title": "Third task", "extra_field_ignored": true}
+                ]
+            }),
+            false,
+        )?;
+        assert_eq!(plan.steps.len(), 3);
+        assert_eq!(
+            plan.steps[0].id,
+            "step_1_very_long_descriptive_identifier_over_24_bytes"
+        );
+        assert_eq!(plan.steps[0].status, Status::InProgress);
+        assert_eq!(plan.steps[1].id, "2");
+        assert_eq!(plan.steps[2].id, "step-3");
+
+        // Update by numeric ID + batch update + status alias "done"
+        plan.apply(
+            &json!({"operation": "update", "id": 2, "status": "in-progress"}),
+            false,
+        )?;
+        assert_eq!(plan.steps[1].status, Status::InProgress);
+
+        plan.apply(
+            &json!({
+                "operation": "update",
+                "steps": [
+                    {"id": "step_1_very_long_descriptive_identifier_over_24_bytes", "status": "done", "evidence": "ok"},
+                    {"step_id": 3, "status": "in_progress"}
+                ]
+            }),
+            false,
+        )?;
+        assert_eq!(plan.steps[0].status, Status::Completed);
+        assert_eq!(plan.steps[2].status, Status::InProgress);
         Ok(())
     }
 }

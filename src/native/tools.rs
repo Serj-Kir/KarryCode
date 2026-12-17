@@ -257,15 +257,15 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             object(json!({"staged":{"type":"boolean"}}), &[]),
         ),
         "plan" => (
-            "Define a plan with measurable steps or update one step. Completed and blocked steps require evidence or a blocker.",
+            "Define a task plan (operation='define' with 'goal' and 'steps': [{id, title, acceptance}]) or update step status (operation='update' with 'id' and 'status', or batch 'steps'). Completed and blocked steps require 'evidence'.",
             object(
                 json!({
                     "operation":{"type":"string","enum":["define","update"]},
                     "goal":text,
                     "constraints":{"type":"array","maxItems":12,"items":text},
                     "steps":{"type":"array","maxItems":24,"items":object(json!({
-                        "id":text,"title":text,"acceptance":text
-                    }), &["id","title","acceptance"])},
+                        "id":text,"title":text,"acceptance":text,"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"evidence":text
+                    }), &["title"])},
                     "id":text,
                     "status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},
                     "evidence":text

@@ -243,7 +243,13 @@ impl Agent<'_> {
                         }
                     }
                 }
-                "plan" => draft.apply(&action, self.planning),
+                "plan" => {
+                    let res = draft.apply(&action, self.planning);
+                    if res.is_ok() {
+                        self.screen.sync_overview(draft, directory);
+                    }
+                    res
+                }
                 "read" => {
                     let res = project_tools::read(directory, &action);
                     if res.is_ok() {
