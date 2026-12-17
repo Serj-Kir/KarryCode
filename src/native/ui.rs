@@ -3526,12 +3526,36 @@ fn ignored_event(event: &Event) -> bool {
     )
 }
 
+/// Ctrl+V or Shift+Insert as a key event (after layout normalization), not a
+/// bracketed paste.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_paste_key(event: &Event) -> bool {
+    let Event::Key(key) = event else {
+        return false;
+    };
+    let key = normalize_key(*key);
+    (key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL))
+        || (key.code == KeyCode::Insert && key.modifiers.contains(KeyModifiers::SHIFT))
+}
+
 fn read_ui_event() -> io::Result<Event> {
     loop {
         let event = event::read()?;
-        if !ignored_event(&event) {
-            return Ok(event);
+        if ignored_event(&event) {
+            continue;
         }
+        // Windows terminals often report Ctrl+V as a key instead of a bracketed
+        // paste. Turn it into the same Paste event every screen already handles,
+        // so text can be pasted into dialogs too, not only the chat prompt. An
+        // empty or busy clipboard keeps the key event: the chat prompt then
+        // shows its notice, and dialogs simply ignore it.
+        #[cfg(windows)]
+        if is_paste_key(&event)
+            && let Ok(Some(text)) = selection::paste()
+        {
+            return Ok(Event::Paste(text));
+        }
+        return Ok(event);
     }
 }
 
@@ -4201,6 +4225,22 @@ mod tests {
     #[test]
     fn pasted_newlines_stay_in_the_draft() {
         assert_eq!(paste_text("a\r\nb\tc\x07"), "a\nb c");
+    }
+
+    #[test]
+    fn ctrl_v_is_a_paste_key_including_the_cyrillic_layout() {
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::CONTROL));
+        assert!(is_paste_key(&key(KeyCode::Char('v'))));
+        assert!(is_paste_key(&key(KeyCode::Char('м'))));
+        assert!(!is_paste_key(&key(KeyCode::Char('c'))));
+        assert!(!is_paste_key(&Event::Key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::NONE
+        ))));
+        assert!(is_paste_key(&Event::Key(KeyEvent::new(
+            KeyCode::Insert,
+            KeyModifiers::SHIFT
+        ))));
     }
 
     #[test]
