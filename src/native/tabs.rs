@@ -1,6 +1,6 @@
 use super::{
     Message, Protocol, Visual, WireCalls, changes, effort, events, model_config, project_tools, ui,
-    work_plan,
+    work_plan, writes,
 };
 use anyhow::Result;
 use std::{collections::HashSet, ops::Range, path::PathBuf};
@@ -305,6 +305,8 @@ pub(in crate::native) struct TabState {
     pub resume_turn: bool,
     pub images: Vec<Visual>,
     pub batch_undo: Option<changes::Batch>,
+    pub undo_baseline: Option<writes::Baseline>,
+    pub baseline: writes::Baseline,
     pub results: project_tools::Results,
     pub authoring: bool,
     pub last_check: Option<String>,
@@ -331,6 +333,8 @@ impl TabState {
             resume_turn: false,
             images: Vec::new(),
             batch_undo: None,
+            undo_baseline: None,
+            baseline: writes::Baseline::default(),
             results: project_tools::Results::default(),
             authoring: false,
             last_check: None,
@@ -364,6 +368,8 @@ impl TabState {
             resume_turn: false,
             images: Vec::new(),
             batch_undo: None,
+            undo_baseline: None,
+            baseline: writes::Baseline::default(),
             results: project_tools::Results::default(),
             authoring: false,
             last_check: None,

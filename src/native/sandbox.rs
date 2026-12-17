@@ -18,6 +18,7 @@ type Snapshot = BTreeMap<PathBuf, String>;
 pub(super) struct Workspace {
     temp: tempfile::TempDir,
     before: Snapshot,
+    baseline: super::writes::Baseline,
 }
 
 impl Workspace {
@@ -35,7 +36,19 @@ impl Workspace {
         let work = temp.path().join("work");
         fs::create_dir(&work)?;
         let before = snapshot(root, Some(&work), Some(cancel))?;
-        Ok(Self { temp, before })
+        let mut baseline = super::writes::Baseline::default();
+        for rel in before.keys() {
+            let _ = baseline.remember(root, rel);
+        }
+        Ok(Self {
+            temp,
+            before,
+            baseline,
+        })
+    }
+
+    pub fn baseline(&self) -> &super::writes::Baseline {
+        &self.baseline
     }
 
     #[allow(dead_code)]
@@ -106,7 +119,11 @@ impl Workspace {
             file.write_all(text.as_bytes())?;
             before.insert(path.to_owned(), text.clone());
         }
-        Ok(Self { temp, before })
+        Ok(Self {
+            temp,
+            before,
+            baseline: super::writes::Baseline::default(),
+        })
     }
 
     pub fn execute_extension(
@@ -325,7 +342,11 @@ mod tests {
         let before = snapshot(root.path(), Some(&stage), None)?;
         assert!(!stage.join(".env").exists());
         fs::write(stage.join("notes.txt"), "changed")?;
-        let workspace = Workspace { temp, before };
+        let workspace = Workspace {
+            temp,
+            before,
+            baseline: super::super::writes::Baseline::default(),
+        };
         fs::write(root.path().join("notes.txt"), "parallel change")?;
         assert!(super::super::changes::Batch::prepare(root.path(), workspace.changes()?).is_err());
         Ok(())

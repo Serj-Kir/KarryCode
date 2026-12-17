@@ -262,6 +262,8 @@ impl Agent<'_> {
                         self.preview = None;
                         self.proposed_plan = None;
                         self.batch_undo = None;
+                        self.undo_baseline = None;
+                        self.baseline.clear();
                         self.screen.clear_change_log();
                         self.resume_turn = false;
                         self.images.clear();
@@ -373,20 +375,31 @@ impl Agent<'_> {
                         "Switch to /code to revert changes."
                     ));
                 } else if let Some(change) = self.batch_undo.take() {
+                    let undo_base = self.undo_baseline.take();
+                    let mut effective_undo_base = undo_base.clone().unwrap_or_default();
+                    for file in change.files() {
+                        let _ = effective_undo_base.remember_if_absent(change.root(), &file.path);
+                    }
                     if self.screen.review(
                         tr!("Отменить изменения", "Revert changes"),
                         &change.preview(),
                     )? {
-                        match change.apply() {
+                        match self.writes.apply(&effective_undo_base, &change) {
                             Ok(redo) => {
+                                let _ = self.baseline.record_batch_after(&change);
                                 self.screen.record_applied_batch(&redo);
                                 self.screen
                                     .notice(tr!("Изменения отменены.", "Changes reverted."));
                             }
-                            Err(error) => self.screen.notice(&error.to_string()),
+                            Err(error) => {
+                                self.batch_undo = Some(change);
+                                self.undo_baseline = undo_base;
+                                self.screen.notice(&error.to_string());
+                            }
                         }
                     } else {
                         self.batch_undo = Some(change);
+                        self.undo_baseline = undo_base;
                     }
                 }
                 return Ok(Flow::Next);
@@ -584,18 +597,40 @@ impl Agent<'_> {
             ("/init", _) => {
                 match init_document(directory) {
                     Ok(Some((path, content))) => {
-                        if self
-                            .screen
-                            .review(tr!("Новый AGENTS.md", "New AGENTS.md"), &content)?
-                        {
-                            ensure!(
-                                !path.exists(),
-                                tr!("AGENTS.md уже существует", "AGENTS.md already exists")
-                            );
-                            use std::io::Write as _;
-                            fs::File::create_new(&path)?.write_all(content.as_bytes())?;
-                            self.screen
-                                .notice(&trf!("Создан {}", "Created {}", path.display()));
+                        let mut prep_base = self.baseline.clone();
+                        let rel = Path::new("AGENTS.md");
+                        let _ = prep_base.remember_if_absent(directory, rel);
+                        match changes::Batch::prepare(
+                            directory,
+                            vec![changes::Change::Create {
+                                path: rel.to_path_buf(),
+                                content: content.clone(),
+                            }],
+                        ) {
+                            Ok(batch) => {
+                                if self
+                                    .screen
+                                    .review(tr!("Новый AGENTS.md", "New AGENTS.md"), &content)?
+                                {
+                                    match self.writes.apply(&prep_base, &batch) {
+                                        Ok(undo) => {
+                                            let _ = self.baseline.record_batch_after(&batch);
+                                            let mut undo_base = writes::Baseline::default();
+                                            let _ = undo_base.record_batch_after(&batch);
+                                            self.screen.record_applied_batch(&undo);
+                                            self.batch_undo = Some(undo);
+                                            self.undo_baseline = Some(undo_base);
+                                            self.screen.notice(&trf!(
+                                                "Создан {}",
+                                                "Created {}",
+                                                path.display()
+                                            ));
+                                        }
+                                        Err(error) => self.screen.notice(&error.to_string()),
+                                    }
+                                }
+                            }
+                            Err(error) => self.screen.notice(&error.to_string()),
                         }
                     }
                     Ok(None) => self.screen.notice(tr!(
@@ -1018,7 +1053,10 @@ impl Agent<'_> {
                             &Value::Null,
                             directory,
                             project::starter(starter),
+                            &self.writes,
+                            &mut self.baseline,
                             &mut self.batch_undo,
+                            &mut self.undo_baseline,
                         ) {
                             Ok(message) => {
                                 self.screen.notice(&message);

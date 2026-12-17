@@ -497,12 +497,16 @@ impl Tool {
         Ok(output)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn call(
         &self,
         screen: &mut Screen,
         root: &Path,
         args: Value,
+        writes: &super::writes::Writes,
+        baseline: &mut super::writes::Baseline,
         undo: &mut Option<changes::Batch>,
+        undo_baseline: &mut Option<super::writes::Baseline>,
     ) -> Result<String> {
         validate_input(&self.schema, &args)?;
         let mode = screen.permission_mode();
@@ -523,13 +527,18 @@ impl Tool {
             .definition
             .reads
             .iter()
-            .map(|path| Ok((path.clone(), super::read_file(root, path)?)))
+            .map(|path| {
+                let text = super::read_file(root, path)?;
+                let _ = baseline.remember(root, Path::new(path));
+                Ok((path.clone(), text))
+            })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let before = self
             .definition
             .writes
             .iter()
             .map(|path| {
+                let _ = baseline.remember_if_absent(root, Path::new(path));
                 Ok((
                     path.as_str(),
                     changes::snapshot_text(root, Path::new(path))?,
@@ -566,7 +575,10 @@ impl Tool {
             &Value::Null,
             root,
             edits,
+            writes,
+            baseline,
             undo,
+            undo_baseline,
         )?;
         Ok(format!("{}\n{outcome}", output.text))
     }

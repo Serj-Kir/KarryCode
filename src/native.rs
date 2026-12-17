@@ -51,6 +51,7 @@ mod turn;
 mod ui;
 mod web;
 mod work_plan;
+mod writes;
 
 use models::{Connection, Protocol, ReasoningLevel};
 use permissions::DialogMode;

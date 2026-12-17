@@ -213,8 +213,27 @@ impl Agent<'_> {
                     }
                 }
                 "plan" => draft.apply(&action, self.planning),
-                "read" => project_tools::read(directory, &action),
-                "read_many" => project_tools::read_many(directory, &action),
+                "read" => {
+                    let res = project_tools::read(directory, &action);
+                    if res.is_ok() {
+                        let _ = self
+                            .baseline
+                            .remember(directory, Path::new(field(&action, "path")));
+                    }
+                    res
+                }
+                "read_many" => {
+                    let res = project_tools::read_many(directory, &action);
+                    if let Some(files) = action["files"].as_array() {
+                        for file in files {
+                            let rel = field(file, "path");
+                            if !rel.is_empty() {
+                                let _ = self.baseline.remember(directory, Path::new(rel));
+                            }
+                        }
+                    }
+                    res
+                }
                 "read_tool_result" => self.results.read(&action),
                 "extension_author" => self
                     .creator
@@ -256,7 +275,10 @@ impl Agent<'_> {
                             &mut self.screen,
                             directory,
                             action["input"].clone(),
+                            &self.writes,
+                            &mut self.baseline,
                             &mut self.batch_undo,
+                            &mut self.undo_baseline,
                         )
                     }),
                 "apply_patch" if !self.diagnose => project_tools::patch(directory, &action)
@@ -267,7 +289,10 @@ impl Agent<'_> {
                             &action,
                             directory,
                             items,
+                            &self.writes,
+                            &mut self.baseline,
                             &mut self.batch_undo,
+                            &mut self.undo_baseline,
                         )
                     }),
                 "list" => list_files(directory, field(&action, "path")),
@@ -369,7 +394,10 @@ impl Agent<'_> {
                             &action,
                             directory,
                             changes,
+                            &self.writes,
+                            &mut self.baseline,
                             &mut self.batch_undo,
+                            &mut self.undo_baseline,
                         )
                     })
                 }
@@ -598,7 +626,10 @@ impl Agent<'_> {
                                     timeout,
                                     secrets: &secrets,
                                 },
+                                &self.writes,
+                                &mut self.baseline,
                                 &mut self.batch_undo,
+                                &mut self.undo_baseline,
                             )
                         })
                         .map_err(|err| {
@@ -706,7 +737,10 @@ impl Agent<'_> {
                                     timeout: 300,
                                     secrets: &secrets,
                                 },
+                                &self.writes,
+                                &mut self.baseline,
                                 &mut self.batch_undo,
+                                &mut self.undo_baseline,
                             )
                         })
                         .map_err(|err| {
@@ -726,7 +760,10 @@ impl Agent<'_> {
                         &action,
                         directory,
                         vec![change],
+                        &self.writes,
+                        &mut self.baseline,
                         &mut self.batch_undo,
+                        &mut self.undo_baseline,
                     )
                 }
                 _ => Err(anyhow::anyhow!("Action is unavailable in this mode")),
@@ -899,13 +936,17 @@ fn can_launch_after_probe(
     approved && !cancel.load(Ordering::Relaxed) && probe.is_accepted() && probe.key() == expected
 }
 
+#[allow(clippy::too_many_arguments)]
 fn command_in_chat(
     screen: &mut ui::Screen,
     history: &[Message],
     model_label: &str,
     op_key: events::OpKey,
     request: CommandRequest<'_>,
+    writes: &writes::Writes,
+    baseline: &mut writes::Baseline,
     undo: &mut Option<changes::Batch>,
+    undo_baseline: &mut Option<writes::Baseline>,
 ) -> Result<String> {
     crate::platform::require_standard_user()?;
     let CommandRequest {
@@ -1028,26 +1069,37 @@ fn command_in_chat(
         if !edits.is_empty() {
             output.text.push('\n');
             let current = screen.permission_mode();
-            output.text.push_str(&review_changes(
+            let mut merged_base = baseline.clone();
+            merged_base.merge_missing_from(workspace.baseline());
+            let applied_msg = review_changes(
                 screen,
                 current,
                 &Value::Null,
                 root,
                 edits,
+                writes,
+                &mut merged_base,
                 undo,
-            )?);
+                undo_baseline,
+            )?;
+            *baseline = merged_base;
+            output.text.push_str(&applied_msg);
         }
     }
     Ok(output.text)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn review_changes(
     screen: &mut ui::Screen,
     permissions: permissions::Mode,
     action: &Value,
     directory: &Path,
     items: Vec<changes::Change>,
+    writes: &writes::Writes,
+    baseline: &mut writes::Baseline,
     undo: &mut Option<changes::Batch>,
+    undo_baseline: &mut Option<writes::Baseline>,
 ) -> Result<String> {
     let destructive = items.iter().any(|change| {
         matches!(
@@ -1056,6 +1108,10 @@ pub(super) fn review_changes(
         )
     });
     let batch = changes::Batch::prepare(directory, items)?;
+    let mut effective_base = baseline.clone();
+    for file in batch.files() {
+        effective_base.remember_if_absent(directory, &file.path)?;
+    }
     let reason = field(&action["edit"], "reason");
     if (permissions == permissions::Mode::Ask
         || destructive && permissions != permissions::Mode::Full)
@@ -1067,9 +1123,13 @@ pub(super) fn review_changes(
         return Ok(tr!("Изменения отменены.", "Changes canceled.").into());
     }
     let counts = batch.line_counts();
-    let applied = batch.apply()?;
+    let applied = writes.apply(&effective_base, &batch)?;
+    let _ = baseline.record_batch_after(&batch);
+    let mut post_undo_base = writes::Baseline::default();
+    let _ = post_undo_base.record_batch_after(&batch);
     screen.record_applied_batch(&applied);
     *undo = Some(applied);
+    *undo_baseline = Some(post_undo_base);
     let total_plus: usize = counts.iter().map(|(_, p, _)| *p).sum();
     let total_minus: usize = counts.iter().map(|(_, _, m)| *m).sum();
     Ok(trf!(

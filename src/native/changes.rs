@@ -41,15 +41,21 @@ pub enum Change {
     },
 }
 
-struct FileChange {
-    path: PathBuf,
-    before: Option<String>,
-    after: Option<String>,
+#[derive(Clone)]
+pub(in crate::native) struct FileChange {
+    pub(in crate::native) path: PathBuf,
+    pub(in crate::native) before: Option<String>,
+    pub(in crate::native) after: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Batch {
     root: PathBuf,
     files: Vec<FileChange>,
+}
+
+pub(in crate::native) fn checked_path(root: &Path, rel: &Path) -> Result<PathBuf> {
+    checked(root, rel)
 }
 
 fn checked(root: &Path, rel: &Path) -> Result<PathBuf> {
@@ -287,12 +293,28 @@ impl Batch {
         result
     }
 
-    pub fn apply(self) -> Result<Self> {
-        self.apply_inner()
+    pub(in crate::native) fn root(&self) -> &Path {
+        &self.root
     }
 
-    fn apply_inner(mut self) -> Result<Self> {
+    pub(in crate::native) fn files(&self) -> &[FileChange] {
+        &self.files
+    }
+
+    #[allow(dead_code)]
+    pub fn apply(self) -> Result<Self> {
+        self.apply_ref_checked(|_| Ok(()))
+    }
+
+    /// Applies this batch without consuming it on failure, running `pre_write` immediately before
+    /// every individual file mutation. On error, rolls back only files whose current disk contents
+    /// still match what this batch wrote, never clobbering an unexpected external modification.
+    pub(in crate::native) fn apply_ref_checked<F>(&self, mut pre_write: F) -> Result<Self>
+    where
+        F: FnMut(&FileChange) -> Result<()>,
+    {
         for file in &self.files {
+            pre_write(file)?;
             ensure!(
                 read(&checked(&self.root, &file.path)?)? == file.before,
                 "File changed since preview: {}",
@@ -301,7 +323,8 @@ impl Batch {
         }
         let mut dirs = Vec::new();
         for (index, file) in self.files.iter().enumerate() {
-            if let Err(error) = self.write(file, false, &mut dirs) {
+            let step_result = pre_write(file).and_then(|()| self.write(file, false, &mut dirs));
+            if let Err(error) = step_result {
                 let mut failures = Vec::new();
                 for done in self.files[..index].iter().rev() {
                     if let Err(error) = self.write(done, true, &mut dirs) {
@@ -324,11 +347,12 @@ impl Batch {
                 );
             }
         }
-        for file in &mut self.files {
+        let mut inverse = self.clone();
+        for file in &mut inverse.files {
             std::mem::swap(&mut file.before, &mut file.after);
         }
-        self.files.reverse();
-        Ok(self)
+        inverse.files.reverse();
+        Ok(inverse)
     }
 
     fn write(&self, item: &FileChange, reverse: bool, dirs: &mut Vec<PathBuf>) -> Result<()> {

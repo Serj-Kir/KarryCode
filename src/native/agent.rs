@@ -28,6 +28,9 @@ pub(super) struct Agent<'a> {
     pub(super) desktop_access: desktop::Access,
     pub(super) browser_enabled: bool,
     pub(super) batch_undo: Option<changes::Batch>,
+    pub(super) undo_baseline: Option<writes::Baseline>,
+    pub(super) baseline: writes::Baseline,
+    pub(super) writes: writes::Writes,
     pub(super) index: usize,
     pub(super) session_id: u128,
     pub(super) tabs: tabs::Tabs,
@@ -169,6 +172,9 @@ impl<'a> Agent<'a> {
             }
         };
         let batch_undo: Option<changes::Batch> = None;
+        let undo_baseline: Option<writes::Baseline> = None;
+        let baseline = writes::Baseline::default();
+        let writes = writes::Writes::default();
         let browser_enabled = true;
         #[cfg(windows)]
         let desktop_access = desktop::Access::default();
@@ -292,6 +298,9 @@ impl<'a> Agent<'a> {
             recovery,
             authoring,
             batch_undo,
+            undo_baseline,
+            baseline,
+            writes,
             browser,
             browser_enabled,
             bundle,
@@ -534,8 +543,15 @@ impl<'a> Agent<'a> {
                                 .into_iter()
                                 .find(|tool| tool.name == name)
                         {
-                            match tool.call(&mut self.screen, directory, args, &mut self.batch_undo)
-                            {
+                            match tool.call(
+                                &mut self.screen,
+                                directory,
+                                args,
+                                &self.writes,
+                                &mut self.baseline,
+                                &mut self.batch_undo,
+                                &mut self.undo_baseline,
+                            ) {
                                 Ok(content) => {
                                     self.last_check = Some(content.chars().take(2_000).collect());
                                     self.history.push(Message {
@@ -879,6 +895,8 @@ impl<'a> Agent<'a> {
             resume_turn: std::mem::take(&mut self.resume_turn),
             images: std::mem::take(&mut self.images),
             batch_undo: self.batch_undo.take(),
+            undo_baseline: self.undo_baseline.take(),
+            baseline: std::mem::take(&mut self.baseline),
             results: std::mem::take(&mut self.results),
             authoring: std::mem::take(&mut self.authoring),
             last_check: self.last_check.take(),
@@ -913,6 +931,8 @@ impl<'a> Agent<'a> {
         self.resume_turn = next.resume_turn;
         self.images = next.images;
         self.batch_undo = next.batch_undo;
+        self.undo_baseline = next.undo_baseline;
+        self.baseline = next.baseline;
         self.results = next.results;
         self.authoring = next.authoring;
         self.last_check = next.last_check;
@@ -1113,6 +1133,11 @@ impl<'a> Agent<'a> {
         } else if let Some(draft) = draft {
             match draft::prepare_with_skills(&self.directory, &draft, tools, Some(&self.skills)) {
                 Ok(prepared) => {
+                    for part in draft.parts() {
+                        if let draft::Part::File(rel) = part {
+                            let _ = self.baseline.remember(&self.directory, Path::new(rel));
+                        }
+                    }
                     let parts = if prepared.has_images() {
                         prepared.parts
                     } else {
