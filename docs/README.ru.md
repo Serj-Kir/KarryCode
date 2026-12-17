@@ -21,6 +21,7 @@
 [![Установка, выбор проекта и предпросмотр сайта в KarryCode](../.github/media/demo-ru.gif)](https://harzer228.github.io/KarryCode/demo/ru.html)
 
 В ролике показаны установка через PowerShell, переход в проект через `/cd`, выбор модели и локальный предпросмотр сайта. Используется тестовая модель, ожидание сокращено. [Смотреть со звуком](https://harzer228.github.io/KarryCode/demo/ru.html) · [Watch in English](https://harzer228.github.io/KarryCode/demo/)
+(Видео актуально на момент версии KarryCode 1.3-beta)
 
 ## Установка
 
