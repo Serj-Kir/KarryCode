@@ -289,6 +289,13 @@ impl Baseline {
         }
     }
 
+    /// Returns relative display paths from `modified` that intersect files tracked in this baseline.
+    pub(in crate::native) fn intersects_locations(&self, modified: &[LocationKey]) -> bool {
+        modified
+            .iter()
+            .any(|loc| self.by_location.contains_key(loc))
+    }
+
     fn insert_version(&mut self, loc: LocationKey, version: Version) {
         if let Version::Present { id, .. } = &version {
             self.by_object.insert(*id, version.clone());
@@ -307,6 +314,85 @@ impl Baseline {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) enum Scope {
+    #[allow(dead_code)]
+    Tree(PathBuf),
+    Global,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NormalizedScope {
+    Tree(LocationKey),
+    Global,
+}
+
+fn trim_trailing_slash(s: &str) -> &str {
+    if s.len() > 1 && !(s.len() == 3 && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'/') {
+        s.trim_end_matches('/')
+    } else {
+        s
+    }
+}
+
+fn is_same_or_descendant(parent: &LocationKey, child: &LocationKey) -> bool {
+    let p = trim_trailing_slash(&parent.0);
+    let c = trim_trailing_slash(&child.0);
+    if c == p {
+        return true;
+    }
+    if p.ends_with('/') {
+        c.starts_with(p)
+    } else {
+        c.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+fn scopes_conflict(a: &NormalizedScope, b: &NormalizedScope) -> bool {
+    match (a, b) {
+        (NormalizedScope::Global, _) | (_, NormalizedScope::Global) => true,
+        (NormalizedScope::Tree(pa), NormalizedScope::Tree(pb)) => {
+            is_same_or_descendant(pa, pb) || is_same_or_descendant(pb, pa)
+        }
+    }
+}
+
+fn location_conflicts_scope(loc: &LocationKey, scope: &NormalizedScope) -> bool {
+    match scope {
+        NormalizedScope::Global => true,
+        NormalizedScope::Tree(dir) => {
+            is_same_or_descendant(dir, loc) || is_same_or_descendant(loc, dir)
+        }
+    }
+}
+
+fn normalize_scope(scope: Scope) -> Result<NormalizedScope> {
+    match scope {
+        Scope::Global => Ok(NormalizedScope::Global),
+        Scope::Tree(path) => {
+            let mut existing = path.as_path();
+            let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+            while !existing.exists() {
+                let Some(name) = existing.file_name() else {
+                    break;
+                };
+                suffix.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    break;
+                };
+                existing = parent;
+            }
+            let mut resolved = existing
+                .canonicalize()
+                .unwrap_or_else(|_| existing.to_path_buf());
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            Ok(NormalizedScope::Tree(LocationKey::from_resolved(&resolved)))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum LockKey {
     Location(LocationKey),
@@ -315,7 +401,39 @@ enum LockKey {
 
 #[derive(Default)]
 struct CoordState {
+    next_id: u64,
     locked_keys: HashSet<LockKey>,
+    active_batches: Vec<(u64, Vec<LocationKey>)>,
+    active_leases: Vec<(u64, NormalizedScope)>,
+}
+
+impl CoordState {
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
+    }
+
+    fn batch_blocked(&self, keys: &[LockKey], locs: &[LocationKey]) -> bool {
+        if keys.iter().any(|k| self.locked_keys.contains(k)) {
+            return true;
+        }
+        self.active_leases
+            .iter()
+            .any(|(_, scope)| locs.iter().any(|loc| location_conflicts_scope(loc, scope)))
+    }
+
+    fn lease_blocked(&self, scope: &NormalizedScope) -> bool {
+        if self
+            .active_leases
+            .iter()
+            .any(|(_, held)| scopes_conflict(held, scope))
+        {
+            return true;
+        }
+        self.active_batches
+            .iter()
+            .any(|(_, locs)| locs.iter().any(|loc| location_conflicts_scope(loc, scope)))
+    }
 }
 
 struct Coordinator {
@@ -332,22 +450,75 @@ impl Default for Coordinator {
     }
 }
 
+/// Exclusive write lease for a directory tree or global host scope. Released automatically on `Drop`.
+pub(in crate::native) struct Lease {
+    coord: Arc<Coordinator>,
+    id: u64,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut state = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_leases.retain(|(id, _)| *id != self.id);
+        self.coord.cvar.notify_all();
+    }
+}
+
 struct KeyGuard<'a> {
     coord: &'a Coordinator,
+    id: u64,
     keys: Vec<LockKey>,
 }
 
 impl<'a> KeyGuard<'a> {
     fn acquire(coord: &'a Coordinator, keys: BTreeSet<LockKey>) -> Self {
         let list: Vec<LockKey> = keys.into_iter().collect();
+        let locs: Vec<LocationKey> = list
+            .iter()
+            .filter_map(|k| match k {
+                LockKey::Location(loc) => Some(loc.clone()),
+                LockKey::Object(_) => None,
+            })
+            .collect();
         let mut state = coord.state.lock().unwrap_or_else(|e| e.into_inner());
-        while list.iter().any(|k| state.locked_keys.contains(k)) {
+        while state.batch_blocked(&list, &locs) {
             state = coord.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        let id = state.alloc_id();
         for key in &list {
             state.locked_keys.insert(key.clone());
         }
-        Self { coord, keys: list }
+        state.active_batches.push((id, locs));
+        Self {
+            coord,
+            id,
+            keys: list,
+        }
+    }
+
+    fn try_acquire(coord: &'a Coordinator, keys: BTreeSet<LockKey>) -> Option<Self> {
+        let list: Vec<LockKey> = keys.into_iter().collect();
+        let locs: Vec<LocationKey> = list
+            .iter()
+            .filter_map(|k| match k {
+                LockKey::Location(loc) => Some(loc.clone()),
+                LockKey::Object(_) => None,
+            })
+            .collect();
+        let mut state = coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.batch_blocked(&list, &locs) {
+            return None;
+        }
+        let id = state.alloc_id();
+        for key in &list {
+            state.locked_keys.insert(key.clone());
+        }
+        state.active_batches.push((id, locs));
+        Some(Self {
+            coord,
+            id,
+            keys: list,
+        })
     }
 }
 
@@ -357,18 +528,44 @@ impl Drop for KeyGuard<'_> {
         for key in &self.keys {
             state.locked_keys.remove(key);
         }
+        state.active_batches.retain(|(id, _)| *id != self.id);
         self.coord.cvar.notify_all();
     }
 }
 
-/// Process-wide write coordinator enforcing sorted two-key locking (location + object identity)
-/// and read-version baseline verification before any file mutation.
+/// Process-wide write coordinator enforcing sorted two-key locking (location + object identity),
+/// directory/global exclusive leases, and read-version baseline verification before any mutation.
 #[derive(Clone, Default)]
 pub(in crate::native) struct Writes {
     coord: Arc<Coordinator>,
 }
 
 impl Writes {
+    /// Non-blocking acquisition of an exclusive write lease for `scope`.
+    /// Returns `Ok(None)` if any active lease or file batch overlaps `scope`.
+    pub(in crate::native) fn try_exclusive(&self, scope: Scope) -> Result<Option<Lease>> {
+        let normalized = normalize_scope(scope)?;
+        let mut state = self.coord.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.lease_blocked(&normalized) {
+            return Ok(None);
+        }
+        let id = state.alloc_id();
+        state.active_leases.push((id, normalized));
+        Ok(Some(Lease {
+            coord: Arc::clone(&self.coord),
+            id,
+        }))
+    }
+
+    pub(in crate::native) fn batch_locations(batch: &Batch) -> Result<Vec<LocationKey>> {
+        let mut locs = Vec::with_capacity(batch.files().len());
+        for file in batch.files() {
+            let (_, loc) = resolve_location(batch.root(), &file.path)?;
+            locs.push(loc);
+        }
+        Ok(locs)
+    }
+
     fn collect_keys(batch: &Batch) -> Result<BTreeSet<LockKey>> {
         let mut keys = BTreeSet::new();
         for file in batch.files() {
@@ -413,6 +610,35 @@ impl Writes {
             .into());
         }
         Ok(())
+    }
+
+    /// Non-blocking variant of `apply`: returns `Ok(None)` immediately if a conflicting lease or
+    /// file batch currently holds overlapping targets.
+    #[allow(dead_code)]
+    pub(in crate::native) fn try_apply(
+        &self,
+        base: &Baseline,
+        batch: &Batch,
+    ) -> Result<Option<Batch>> {
+        ensure!(!batch.files().is_empty(), "Empty change batch");
+        let mut desired = Self::collect_keys(batch)?;
+        let _guard = loop {
+            let Some(guard) = KeyGuard::try_acquire(&self.coord, desired.clone()) else {
+                return Ok(None);
+            };
+            let rechecked = Self::collect_keys(batch)?;
+            if rechecked == desired {
+                break guard;
+            }
+            drop(guard);
+            desired = rechecked;
+        };
+        for file in batch.files() {
+            Self::verify_file(batch.root(), base, file)?;
+        }
+        batch
+            .apply_ref_checked(|file| Self::verify_file(batch.root(), base, file))
+            .map(Some)
     }
 
     /// Acquires sorted unique two-key locks, re-resolves all paths under lock, verifies every file
@@ -650,6 +876,122 @@ mod tests {
         assert!(t2.join().unwrap().is_ok());
         assert_eq!(std::fs::read_to_string(r.join("one.txt"))?, "a2");
         assert_eq!(std::fs::read_to_string(r.join("two.txt"))?, "b2");
+        Ok(())
+    }
+
+    #[test]
+    fn tui12_18_tree() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        for p in ["app/src", "app2"] {
+            std::fs::create_dir_all(d.path().join(p))?;
+        }
+        let w = Writes::default();
+        let tree = |p: &str| Scope::Tree(d.path().join(p));
+        let hold = w.try_exclusive(tree("app"))?.unwrap();
+        assert!(w.try_exclusive(tree("app/src"))?.is_none());
+        assert!(w.try_exclusive(tree("app2"))?.is_some());
+        assert!(w.try_exclusive(Scope::Global)?.is_none());
+        drop(hold);
+        assert!(w.try_exclusive(Scope::Global)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn tui12_18_mutual_exclusion_both_directions_and_aliases() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        for p in ["app/src", "app2"] {
+            std::fs::create_dir_all(d.path().join(p))?;
+        }
+        std::fs::write(d.path().join("app/src/main.rs"), "v1")?;
+        std::fs::write(d.path().join("app2/other.rs"), "v1")?;
+
+        let w = Writes::default();
+
+        // 1. Lease -> Batch mutual exclusion (overlapping blocked, sibling allowed)
+        let hold_app = w.try_exclusive(Scope::Tree(d.path().join("app")))?.unwrap();
+        // Path alias (app/src/..) conflicts with held app lease
+        assert!(
+            w.try_exclusive(Scope::Tree(d.path().join("app").join("src").join("..")))?
+                .is_none()
+        );
+        let mut base_in = Baseline::default();
+        base_in.remember(&d.path().join("app"), Path::new("src/main.rs"))?;
+        let batch_in = Batch::prepare(
+            &d.path().join("app"),
+            vec![Change::Edit {
+                path: "src/main.rs".into(),
+                before: "v1".into(),
+                after: "v2".into(),
+            }],
+        )?;
+        assert!(w.try_apply(&base_in, &batch_in)?.is_none());
+
+        // Sibling directory batch proceeds concurrently while app lease is held!
+        let mut base_out = Baseline::default();
+        base_out.remember(&d.path().join("app2"), Path::new("other.rs"))?;
+        let batch_out = Batch::prepare(
+            &d.path().join("app2"),
+            vec![Change::Edit {
+                path: "other.rs".into(),
+                before: "v1".into(),
+                after: "v2".into(),
+            }],
+        )?;
+        assert!(w.try_apply(&base_out, &batch_out)?.is_some());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("app2/other.rs"))?,
+            "v2"
+        );
+        drop(hold_app);
+        assert!(w.try_apply(&base_in, &batch_in)?.is_some());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("app/src/main.rs"))?,
+            "v2"
+        );
+
+        // 2. Batch -> Lease mutual exclusion (reverse direction)
+        let keys = Writes::collect_keys(&batch_in)?;
+        let active_batch = KeyGuard::try_acquire(&w.coord, keys).unwrap();
+        assert!(
+            w.try_exclusive(Scope::Tree(d.path().join("app")))?
+                .is_none()
+        );
+        assert!(w.try_exclusive(Scope::Global)?.is_none());
+        // Sibling tree still succeeds while app batch is active
+        assert!(
+            w.try_exclusive(Scope::Tree(d.path().join("app2")))?
+                .is_some()
+        );
+        drop(active_batch);
+        assert!(w.try_exclusive(Scope::Global)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn tui12_18_lease_released_on_cancel_and_three_way_preview() -> anyhow::Result<()> {
+        let d = tempfile::tempdir()?;
+        let w = Writes::default();
+        {
+            let _lease = w.try_exclusive(Scope::Global)?.unwrap();
+            assert!(
+                w.try_exclusive(Scope::Tree(d.path().to_path_buf()))?
+                    .is_none()
+            );
+            // Simulating early return on launch error / cancellation drops `_lease`
+        }
+        assert!(w.try_exclusive(Scope::Global)?.is_some());
+
+        let conflict = Conflict::new(
+            Path::new("src/lib.rs"),
+            Some("base_line".into()),
+            Some("disk_line".into()),
+            Some("proposed_line".into()),
+            "drift",
+        );
+        let preview = conflict.three_way_preview();
+        assert!(preview.contains("base_line"));
+        assert!(preview.contains("disk_line"));
+        assert!(preview.contains("proposed_line"));
         Ok(())
     }
 }

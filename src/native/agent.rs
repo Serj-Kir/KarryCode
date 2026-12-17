@@ -31,6 +31,8 @@ pub(super) struct Agent<'a> {
     pub(super) undo_baseline: Option<writes::Baseline>,
     pub(super) baseline: writes::Baseline,
     pub(super) writes: writes::Writes,
+    pub(super) pending_cd: Option<PathBuf>,
+    pub(super) pending_new_tab_cd: Option<PathBuf>,
     pub(super) index: usize,
     pub(super) session_id: u128,
     pub(super) tabs: tabs::Tabs,
@@ -301,6 +303,8 @@ impl<'a> Agent<'a> {
             undo_baseline,
             baseline,
             writes,
+            pending_cd: None,
+            pending_new_tab_cd: None,
             browser,
             browser_enabled,
             bundle,
@@ -791,6 +795,10 @@ impl<'a> Agent<'a> {
             self.finish_turn(turn_mode, &turn_provider, settings_changed)?;
             if std::mem::take(&mut self.close_after_turn) {
                 self.handle_tab_command(tabs::TabCommand::CloseActive)?;
+            } else if let Some(next_dir) = self.pending_cd.take() {
+                self.apply_directory_change(next_dir)?;
+            } else if let Some(next_dir) = self.pending_new_tab_cd.take() {
+                self.open_new_tab_in(next_dir)?;
             }
         }
         Ok(())
@@ -897,6 +905,7 @@ impl<'a> Agent<'a> {
             batch_undo: self.batch_undo.take(),
             undo_baseline: self.undo_baseline.take(),
             baseline: std::mem::take(&mut self.baseline),
+            pending_cd: self.pending_cd.take(),
             results: std::mem::take(&mut self.results),
             authoring: std::mem::take(&mut self.authoring),
             last_check: self.last_check.take(),
@@ -933,6 +942,7 @@ impl<'a> Agent<'a> {
         self.batch_undo = next.batch_undo;
         self.undo_baseline = next.undo_baseline;
         self.baseline = next.baseline;
+        self.pending_cd = next.pending_cd;
         self.results = next.results;
         self.authoring = next.authoring;
         self.last_check = next.last_check;
@@ -940,6 +950,9 @@ impl<'a> Agent<'a> {
         self.browser_enabled = next.browser_enabled;
         self.screen.load_tab_ui(next.ui);
         self.runtime.set_active_session(self.session_id);
+        if let Some(note) = self.runtime.take_notification(self.session_id) {
+            self.screen.notice(&note);
+        }
         self.screen.set_planning(self.planning);
         self.screen.set_temporary(self.temporary);
         if let Some(idx) = self.find_session_index(self.session_id) {
@@ -986,6 +999,32 @@ impl<'a> Agent<'a> {
             self.tab_states.insert(target_id, st);
         }
         self.activate_tab_state(target_id)
+    }
+
+    pub(super) fn open_new_tab_in(&mut self, directory: PathBuf) -> Result<()> {
+        self.stash_active_tab();
+        let id = tabs::fresh_id()?;
+        self.tabs.open(id);
+        let st = tabs::TabState::fresh(id, directory, self.recovery);
+        self.tab_states.insert(id, st);
+        self.activate_tab_state(id)
+    }
+
+    pub(super) fn notify_stale_tabs(&mut self, batch: &changes::Batch) {
+        let Ok(modified) = writes::Writes::batch_locations(batch) else {
+            return;
+        };
+        for (&id, tab) in &self.tab_states {
+            if tab.baseline.intersects_locations(&modified) {
+                self.runtime.notify(
+                    id,
+                    tr!(
+                        "Файлы в проекте изменились в другой вкладке. Проверь устаревшие предложения.",
+                        "Project files were updated in another tab. Re-check stale proposals."
+                    ),
+                );
+            }
+        }
     }
 
     pub(super) fn handle_tab_command(&mut self, cmd: tabs::TabCommand) -> Result<()> {

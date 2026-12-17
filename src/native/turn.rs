@@ -306,6 +306,54 @@ impl Agent<'_> {
                                     query,
                                 )?;
                             }
+                            _ if catalog::parse(&command).is_some_and(|(k, _)| k == "/cd") => {
+                                let target_arg =
+                                    catalog::parse(&command).map_or("", |(_, arg)| arg);
+                                let resolved_dir = if target_arg.is_empty() {
+                                    self.screen.pick_directory(
+                                        directory,
+                                        self.root,
+                                        &self.profile.recent,
+                                    )
+                                } else {
+                                    crate::folders::resolve_directory(directory, target_arg)
+                                        .map(Some)
+                                };
+                                match resolved_dir {
+                                    Ok(Some(next)) if next.starts_with(&self.bundle) => {
+                                        self.screen.notice(tr!(
+                                            "Выбери папку вне профиля KarryCode.",
+                                            "Choose a folder outside the KarryCode profile."
+                                        ));
+                                    }
+                                    Ok(Some(next)) if next != self.directory => {
+                                        match self.screen.busy_cd_menu(&next)? {
+                                            ui::BusyCdAction::Stop => {
+                                                self.pending_cd = Some(next);
+                                                self.runtime.retire(op_key);
+                                                break;
+                                            }
+                                            ui::BusyCdAction::Wait => {
+                                                self.pending_cd = Some(next);
+                                                self.screen.notice(tr!(
+                                                    "Папка сменится после завершения текущего хода.",
+                                                    "Folder will change after the current turn finishes."
+                                                ));
+                                            }
+                                            ui::BusyCdAction::NewTab => {
+                                                self.pending_new_tab_cd = Some(next);
+                                                self.screen.notice(tr!(
+                                                    "Новая вкладка с выбранной папкой откроется после ответа.",
+                                                    "A new tab in the selected folder will open after this reply."
+                                                ));
+                                            }
+                                            ui::BusyCdAction::Cancel => {}
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => self.screen.notice(&format!("{error:#}")),
+                                }
+                            }
                             _ => {
                                 self.screen.stage_input(command);
                                 self.screen.notice(tr!(

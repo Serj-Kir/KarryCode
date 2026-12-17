@@ -411,6 +411,21 @@ pub(super) enum StreamControl {
     Command(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum ConflictAction {
+    Compare,
+    Refresh,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum BusyCdAction {
+    Stop,
+    Wait,
+    NewTab,
+    Cancel,
+}
+
 #[derive(Default)]
 struct EscapeGate {
     since: Option<Instant>,
@@ -954,6 +969,169 @@ impl Screen {
         );
         self.approval_card = was_approval;
         Ok(picked? == Some(0))
+    }
+
+    pub(in crate::native) fn resolve_conflict(
+        &mut self,
+        conflict: &super::writes::Conflict,
+    ) -> Result<ConflictAction> {
+        if let Some(headless) = &self.headless {
+            headless.declined(&conflict.to_string());
+            return Ok(ConflictAction::Cancel);
+        }
+        let was_approval = std::mem::replace(&mut self.approval_card, true);
+        let title = trf!(
+            "Конфликт версий · {}",
+            "Version conflict · {}",
+            conflict.path.display()
+        );
+        let options = [
+            tr!("Сравнить", "Compare").into(),
+            tr!("Обновить правку", "Refresh edit").into(),
+            tr!("Отменить", "Cancel").into(),
+        ];
+        let picked = self.choose(&title, &options);
+        self.approval_card = was_approval;
+        Ok(match picked? {
+            Some(0) => ConflictAction::Compare,
+            Some(1) => ConflictAction::Refresh,
+            _ => ConflictAction::Cancel,
+        })
+    }
+
+    pub(in crate::native) fn busy_cd_menu(&mut self, target: &Path) -> Result<BusyCdAction> {
+        if self.headless.is_some() {
+            return Ok(BusyCdAction::Cancel);
+        }
+        let was_approval = std::mem::replace(&mut self.approval_card, true);
+        let title = trf!(
+            "Сменить папку во время работы? · {}",
+            "Change folder while busy? · {}",
+            crate::folders::display(target)
+        );
+        let options = [
+            tr!(
+                "Остановить работу и сменить папку",
+                "Stop work and change folder"
+            )
+            .into(),
+            tr!(
+                "Дождаться завершения и сменить папку",
+                "Wait for completion and change folder"
+            )
+            .into(),
+            tr!("Открыть в новой вкладке", "Open in a new tab").into(),
+            tr!("Отменить", "Cancel").into(),
+        ];
+        let picked = self.choose(&title, &options);
+        self.approval_card = was_approval;
+        Ok(match picked? {
+            Some(0) => BusyCdAction::Stop,
+            Some(1) => BusyCdAction::Wait,
+            Some(2) => BusyCdAction::NewTab,
+            _ => BusyCdAction::Cancel,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::native) fn wait_for_write_lease(
+        &mut self,
+        history: &[Message],
+        model: &str,
+        directory: &Path,
+        writes: &super::writes::Writes,
+        scope: super::writes::Scope,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<super::writes::Lease>> {
+        if let Some(lease) = writes.try_exclusive(scope.clone())? {
+            return Ok(Some(lease));
+        }
+        if self.headless.is_some() {
+            while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(lease) = writes.try_exclusive(scope.clone())? {
+                    return Ok(Some(lease));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let mut shown = false;
+        let status = tr!(
+            "Ожидаю освобождения области записи · Esc — отменить",
+            "Waiting for write scope · Esc to cancel"
+        )
+        .to_owned();
+        loop {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                self.probe_status = None;
+                return Ok(None);
+            }
+            if let Some(lease) = writes.try_exclusive(scope.clone())? {
+                self.probe_status = None;
+                if shown {
+                    self.draw(history, None, model, directory)?;
+                }
+                return Ok(Some(lease));
+            }
+            if !shown && started.elapsed() >= Duration::from_millis(super::events::PROBE_SHOW_MS) {
+                shown = true;
+                self.probe_status = Some(status.clone());
+                self.draw(history, None, model, directory)?;
+            }
+            if !event::poll(Duration::from_millis(25))? {
+                continue;
+            }
+            let ev = event::read()?;
+            if ignored_event(&ev) {
+                continue;
+            }
+            match ev {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    if key.code == KeyCode::Esc
+                        || (key.code == KeyCode::Char('c')
+                            && key.modifiers == KeyModifiers::CONTROL)
+                    {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.probe_status = None;
+                        self.draw(history, None, model, directory)?;
+                        return Ok(None);
+                    }
+                }
+                Event::Resize(_, _) => {
+                    self.hits.invalidate();
+                    if shown {
+                        self.draw(history, None, model, directory)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns any queued message back into the draft without clobbering newer draft text.
+    pub(in crate::native) fn return_queued_to_draft(&mut self) -> bool {
+        self.submit_queued = false;
+        let Some(queued) = self.queued.take() else {
+            return false;
+        };
+        if self.draft.is_empty() {
+            self.draft = queued;
+        } else {
+            // Preserve the fresher draft separately by saving it and putting the queued draft first
+            // only if saved_draft is empty, otherwise prepend cleanly with a separator.
+            if self.saved_draft.is_none() {
+                let newer = std::mem::replace(&mut self.draft, queued);
+                self.saved_draft = Some(newer);
+            } else {
+                let newer_text = self.draft.plain();
+                self.draft = queued;
+                self.draft.insert("\n");
+                self.draft.insert(&newer_text);
+            }
+        }
+        true
     }
 
     fn scroll_tab_bar(&mut self, delta: isize) {

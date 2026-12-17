@@ -780,6 +780,20 @@ impl Agent<'_> {
                         self.runtime
                             .record_completed_tool(self.session_id, current_turn, sig);
                     }
+                    if (matches!(
+                        field(&action, "action"),
+                        "edit"
+                            | "create_file"
+                            | "apply_changes"
+                            | "apply_patch"
+                            | "run"
+                            | "run_task"
+                            | "shell"
+                    ) || extensions::tool_name(field(&action, "action")))
+                        && let Some(undo) = self.batch_undo.clone()
+                    {
+                        self.notify_stale_tabs(&undo);
+                    }
                     text
                 }
                 Err(error) => {
@@ -1007,8 +1021,8 @@ fn command_in_chat(
         )
         .to_owned(),
         Err(error) => trf!(
-            "Изоляция недоступна. {}\nОднократный запуск с твоими правами.",
-            "Isolation unavailable. {}\nRun once with your permissions.",
+            "Изоляция недоступна. {}\nГраницы: процесс запускается напрямую с правами пользователя (доступ к файлам и сети).\nКоординатор блокирует записи только внутри этого экземпляра KarryCode.\nОднократный запуск с твоими правами.",
+            "Isolation unavailable. {}\nBoundaries: the process runs directly with your user permissions (filesystem and network access).\nWrite coordination applies only inside this KarryCode instance.\nRun once with your permissions.",
             isolation_reason(error)
         ),
     };
@@ -1043,6 +1057,28 @@ fn command_in_chat(
         .into());
     }
     let container = sandbox.ok();
+    // Direct unisolated processes cannot be confined to `cwd` by the OS, so acquire a Global
+    // exclusive write lease; isolated temporary copies enter the coordinator only when transferring
+    // resulting changes back to the project.
+    let _direct_lease = if container.is_none() {
+        let Some(lease) = screen.wait_for_write_lease(
+            history,
+            model_label,
+            root,
+            writes,
+            writes::Scope::Global,
+            &cancel,
+        )?
+        else {
+            return Ok(tr!("Команда отменена.", "Command canceled.").into());
+        };
+        if !can_launch_after_probe(&probe, op_key, &cancel, approved) || !cwd.is_dir() {
+            return Ok(tr!("Команда отменена.", "Command canceled.").into());
+        }
+        Some(lease)
+    } else {
+        None
+    };
     let (ev_tx, ev_rx) = mpsc::channel::<(events::OpKey, events::CommandEvent)>();
     let sink = tasks::StreamSink {
         key: op_key,
@@ -1062,6 +1098,8 @@ fn command_in_chat(
         });
         screen.wait_for_command((history, model_label, root), op_key, cancel, ev_rx, worker)?
     })?;
+    // Process tree has been fully terminated and reaped inside `execute_streamed`; release lease now.
+    drop(_direct_lease);
     if let Some(workspace) = container
         && output.success
     {
@@ -1107,9 +1145,9 @@ pub(super) fn review_changes(
             changes::Change::Delete { .. } | changes::Change::Move { .. }
         )
     });
-    let batch = changes::Batch::prepare(directory, items)?;
+    let mut current_batch = changes::Batch::prepare(directory, items.clone())?;
     let mut effective_base = baseline.clone();
-    for file in batch.files() {
+    for file in current_batch.files() {
         effective_base.remember_if_absent(directory, &file.path)?;
     }
     let reason = field(&action["edit"], "reason");
@@ -1117,26 +1155,85 @@ pub(super) fn review_changes(
         || destructive && permissions != permissions::Mode::Full)
         && !screen.review(
             tr!("Изменения проекта", "Project changes"),
-            &format!("{reason}\n{}", batch.preview()),
+            &format!("{reason}\n{}", current_batch.preview()),
         )?
     {
         return Ok(tr!("Изменения отменены.", "Changes canceled.").into());
     }
-    let counts = batch.line_counts();
-    let applied = writes.apply(&effective_base, &batch)?;
-    let _ = baseline.record_batch_after(&batch);
-    let mut post_undo_base = writes::Baseline::default();
-    let _ = post_undo_base.record_batch_after(&batch);
-    screen.record_applied_batch(&applied);
-    *undo = Some(applied);
-    *undo_baseline = Some(post_undo_base);
-    let total_plus: usize = counts.iter().map(|(_, p, _)| *p).sum();
-    let total_minus: usize = counts.iter().map(|(_, _, m)| *m).sum();
-    Ok(trf!(
-        "Изменения применены ({} файл., +{total_plus} -{total_minus}).",
-        "Changes applied ({} file(s), +{total_plus} -{total_minus}).",
-        counts.len()
-    ))
+    loop {
+        match writes.apply(&effective_base, &current_batch) {
+            Ok(applied) => {
+                let counts = current_batch.line_counts();
+                let _ = baseline.record_batch_after(&current_batch);
+                let mut post_undo_base = writes::Baseline::default();
+                let _ = post_undo_base.record_batch_after(&current_batch);
+                screen.record_applied_batch(&applied);
+                *undo = Some(applied);
+                *undo_baseline = Some(post_undo_base);
+                let total_plus: usize = counts.iter().map(|(_, p, _)| *p).sum();
+                let total_minus: usize = counts.iter().map(|(_, _, m)| *m).sum();
+                return Ok(trf!(
+                    "Изменения применены ({} файл., +{total_plus} -{total_minus}).",
+                    "Changes applied ({} file(s), +{total_plus} -{total_minus}).",
+                    counts.len()
+                ));
+            }
+            Err(error) => {
+                let Some(conflict) = error.downcast_ref::<writes::Conflict>().cloned() else {
+                    return Err(error);
+                };
+                // Never silently overwrite on version conflict, even in Full Access.
+                loop {
+                    match screen.resolve_conflict(&conflict)? {
+                        ui::ConflictAction::Compare => {
+                            screen.report(
+                                tr!("Сравнение трёх версий", "Three-way comparison"),
+                                &conflict.three_way_preview(),
+                            )?;
+                        }
+                        ui::ConflictAction::Refresh => {
+                            let mut refreshed_base = baseline.clone();
+                            for file in current_batch.files() {
+                                refreshed_base.remember(directory, &file.path)?;
+                            }
+                            let refreshed_batch = match changes::Batch::prepare(
+                                directory,
+                                items.clone(),
+                            ) {
+                                Ok(batch) => batch,
+                                Err(prep_err) => {
+                                    return Ok(trf!(
+                                        "Не удалось обновить правку поверх новой версии файла: {prep_err}. Прочитай файл заново и подготовь новую правку.",
+                                        "Could not refresh the edit onto the newer file version: {prep_err}. Re-read the file and propose an updated edit."
+                                    ));
+                                }
+                            };
+                            if !screen.review(
+                                tr!("Подтвердить обновлённую правку", "Confirm refreshed edit"),
+                                &format!("{reason}\n{}", refreshed_batch.preview()),
+                            )? {
+                                return Ok(tr!(
+                                    "Обновлённая правка отменена.",
+                                    "Refreshed edit canceled."
+                                )
+                                .into());
+                            }
+                            current_batch = refreshed_batch;
+                            effective_base = refreshed_base;
+                            break;
+                        }
+                        ui::ConflictAction::Cancel => {
+                            return Ok(trf!(
+                                "Правка отменена из-за конфликта версий ({}). Прочитай актуальный файл перед повторной правкой.",
+                                "Edit canceled due to a version conflict ({}). Read the current file before editing again.",
+                                conflict.path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

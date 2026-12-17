@@ -208,76 +208,7 @@ impl Agent<'_> {
                         ));
                     }
                     Ok(Some(next)) if next != self.directory => {
-                        if !self.temporary {
-                            let old_index = self.sync_session_index();
-                            let previous = self.state.sessions[old_index].clone();
-                            let recent = self.profile.recent.clone();
-                            self.profile.recent.remember(self.root, &next);
-                            self.index = move_session(
-                                &mut self.state.sessions,
-                                old_index,
-                                &self.bundle,
-                                &next,
-                            );
-                            let mut moved_plan = self.plan.clone();
-                            moved_plan.recheck();
-                            self.state.sessions[self.index].plan = moved_plan;
-                            self.state.sessions[self.index].proposal = None;
-                            self.state.sessions[self.index].model = self.choice.clone();
-                            self.state.sessions[self.index].efforts = self.efforts.clone();
-                            if let Err(error) = save(self.profile.work.path(), &self.state)
-                                .and_then(|()| self.profile.save())
-                            {
-                                self.state.sessions.pop();
-                                self.state.sessions.insert(old_index, previous);
-                                self.index = old_index;
-                                self.profile.recent = recent;
-                                // Restore the in-memory profile's state file if snapshot creation failed.
-                                save(self.profile.work.path(), &self.state)?;
-                                self.screen.notice(&format!("{error:#}"));
-                                return Ok(Flow::Next);
-                            }
-                            *self.workspace = next.clone();
-                        }
-                        self.directory = next;
-                        self.plan.recheck();
-                        self.results = project_tools::Results::default();
-                        self.last_check = None;
-                        self.skills = skills::discover(&self.directory, self.root);
-                        self.registry = extensions::Registry::load(
-                            self.root,
-                            &self.directory,
-                            &self.state.settings.extensions,
-                        );
-                        self.registry.skills(&mut self.skills);
-                        if !self.safe_ui {
-                            self.packs = self.registry.appearances();
-                            restore_appearance(
-                                &mut self.screen,
-                                &self.packs,
-                                &self.state.settings,
-                            )?;
-                        }
-                        self.hub = mcp::Hub::load(&self.directory);
-                        self.preview = None;
-                        self.proposed_plan = None;
-                        self.batch_undo = None;
-                        self.undo_baseline = None;
-                        self.baseline.clear();
-                        self.screen.clear_change_log();
-                        self.resume_turn = false;
-                        self.images.clear();
-                        self.history.push(Message {
-                            role: "event".into(),
-                            content: trf!(
-                                "Папка проекта · {}",
-                                "Project folder · {}",
-                                crate::folders::display(&self.directory)
-                            ),
-                            ..Default::default()
-                        });
-                        self.screen
-                            .notice(tr!("Папка проекта изменена.", "Project folder changed."));
+                        self.apply_directory_change(next)?;
                     }
                     Ok(_) => {}
                     Err(error) => self.screen.notice(&format!("{error:#}")),
@@ -387,6 +318,7 @@ impl Agent<'_> {
                         match self.writes.apply(&effective_undo_base, &change) {
                             Ok(redo) => {
                                 let _ = self.baseline.record_batch_after(&change);
+                                self.notify_stale_tabs(&change);
                                 self.screen.record_applied_batch(&redo);
                                 self.screen
                                     .notice(tr!("Изменения отменены.", "Changes reverted."));
@@ -394,7 +326,31 @@ impl Agent<'_> {
                             Err(error) => {
                                 self.batch_undo = Some(change);
                                 self.undo_baseline = undo_base;
-                                self.screen.notice(&error.to_string());
+                                if let Some(conflict) = error.downcast_ref::<writes::Conflict>() {
+                                    loop {
+                                        match self.screen.resolve_conflict(conflict)? {
+                                            ui::ConflictAction::Compare => {
+                                                self.screen.report(
+                                                    tr!(
+                                                        "Сравнение трёх версий",
+                                                        "Three-way comparison"
+                                                    ),
+                                                    &conflict.three_way_preview(),
+                                                )?;
+                                            }
+                                            ui::ConflictAction::Refresh
+                                            | ui::ConflictAction::Cancel => {
+                                                self.screen.notice(tr!(
+                                                    "Отмена остановлена: файл изменился после записи.",
+                                                    "Undo stopped: file changed after it was written."
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    self.screen.notice(&error.to_string());
+                                }
                             }
                         }
                     } else {
@@ -618,6 +574,7 @@ impl Agent<'_> {
                                             let mut undo_base = writes::Baseline::default();
                                             let _ = undo_base.record_batch_after(&batch);
                                             self.screen.record_applied_batch(&undo);
+                                            self.notify_stale_tabs(&batch);
                                             self.batch_undo = Some(undo);
                                             self.undo_baseline = Some(undo_base);
                                             self.screen.notice(&trf!(
@@ -1059,6 +1016,9 @@ impl Agent<'_> {
                             &mut self.undo_baseline,
                         ) {
                             Ok(message) => {
+                                if let Some(undo) = self.batch_undo.clone() {
+                                    self.notify_stale_tabs(&undo);
+                                }
                                 self.screen.notice(&message);
                             }
                             Err(error) => chat_error(
@@ -1092,6 +1052,85 @@ impl Agent<'_> {
         }
 
         Ok(Flow::Turn(implementation))
+    }
+
+    pub(super) fn apply_directory_change(&mut self, next: PathBuf) -> Result<()> {
+        if next.starts_with(&self.bundle) {
+            self.screen.notice(tr!(
+                "Выбери папку вне профиля KarryCode.",
+                "Choose a folder outside the KarryCode profile."
+            ));
+            return Ok(());
+        }
+        if next == self.directory {
+            return Ok(());
+        }
+        if !self.temporary {
+            let old_index = self.sync_session_index();
+            let previous = self.state.sessions[old_index].clone();
+            let recent = self.profile.recent.clone();
+            self.profile.recent.remember(self.root, &next);
+            self.index = move_session(&mut self.state.sessions, old_index, &self.bundle, &next);
+            let mut moved_plan = self.plan.clone();
+            moved_plan.recheck();
+            self.state.sessions[self.index].plan = moved_plan;
+            self.state.sessions[self.index].proposal = None;
+            self.state.sessions[self.index].model = self.choice.clone();
+            self.state.sessions[self.index].efforts = self.efforts.clone();
+            if let Err(error) =
+                save(self.profile.work.path(), &self.state).and_then(|()| self.profile.save())
+            {
+                self.state.sessions.pop();
+                self.state.sessions.insert(old_index, previous);
+                self.index = old_index;
+                self.profile.recent = recent;
+                save(self.profile.work.path(), &self.state)?;
+                self.screen.notice(&format!("{error:#}"));
+                return Ok(());
+            }
+            *self.workspace = next.clone();
+        }
+        self.directory = next;
+        self.plan.recheck();
+        self.results = project_tools::Results::default();
+        self.last_check = None;
+        self.skills = skills::discover(&self.directory, self.root);
+        self.registry =
+            extensions::Registry::load(self.root, &self.directory, &self.state.settings.extensions);
+        self.registry.skills(&mut self.skills);
+        if !self.safe_ui {
+            self.packs = self.registry.appearances();
+            restore_appearance(&mut self.screen, &self.packs, &self.state.settings)?;
+        }
+        self.hub = mcp::Hub::load(&self.directory);
+        self.preview = None;
+        self.proposed_plan = None;
+        self.batch_undo = None;
+        self.undo_baseline = None;
+        self.baseline.clear();
+        self.screen.clear_change_log();
+        self.resume_turn = false;
+        self.images.clear();
+        let restored_queue = self.screen.return_queued_to_draft();
+        self.history.push(Message {
+            role: "event".into(),
+            content: trf!(
+                "Папка проекта · {}",
+                "Project folder · {}",
+                crate::folders::display(&self.directory)
+            ),
+            ..Default::default()
+        });
+        if restored_queue {
+            self.screen.notice(tr!(
+                "Папка проекта изменена. Очередь возвращена в черновик.",
+                "Project folder changed. Queued message returned to draft."
+            ));
+        } else {
+            self.screen
+                .notice(tr!("Папка проекта изменена.", "Project folder changed."));
+        }
+        Ok(())
     }
 }
 pub(super) fn edit_agent_settings(

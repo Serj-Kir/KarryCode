@@ -821,6 +821,7 @@ impl Drop for ProcessTree {
     fn drop(&mut self) {
         #[cfg(windows)]
         unsafe {
+            let _ = windows_sys::Win32::System::JobObjects::TerminateJobObject(self.1, 1);
             windows_sys::Win32::Foundation::CloseHandle(self.1);
         }
         #[cfg(unix)]

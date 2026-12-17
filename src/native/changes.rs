@@ -10,7 +10,7 @@ use std::{
 const MAX_FILE: u64 = 1024 * 1024;
 const MAX_CHANGES: usize = 24;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
     Create {
