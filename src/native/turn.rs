@@ -262,7 +262,7 @@ impl Agent<'_> {
                     let poll_timeout = if report.hit_limit {
                         std::time::Duration::ZERO
                     } else {
-                        std::time::Duration::from_millis(16)
+                        std::time::Duration::from_millis(8)
                     };
                     let (output_snapshot, reasoning_snapshot) = self
                         .runtime

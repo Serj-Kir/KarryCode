@@ -2162,11 +2162,19 @@ impl Screen {
             return Ok(StreamControl::Continue);
         }
         self.tick = self.tick.wrapping_add(1);
-        if redraw {
+        let mut pending_draw = redraw;
+        if pending_draw && !event::poll(Duration::ZERO)? {
             self.draw(history, Some((output, reasoning)), model, directory)?;
+            pending_draw = false;
         }
         if event::poll(poll_timeout)? {
             let ev = event::read()?;
+            if ignored_event(&ev) {
+                if pending_draw {
+                    self.draw(history, Some((output, reasoning)), model, directory)?;
+                }
+                return Ok(StreamControl::Continue);
+            }
             if let Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Moved,
                 column,
@@ -2174,7 +2182,18 @@ impl Screen {
                 ..
             }) = ev
             {
-                if self.update_hover(column, row) {
+                if self.update_hover(column, row) || pending_draw {
+                    self.draw(history, Some((output, reasoning)), model, directory)?;
+                }
+                return Ok(StreamControl::Continue);
+            }
+            if let Event::Key(key) = &ev
+                && key.kind == KeyEventKind::Release
+            {
+                if key.code == KeyCode::Esc {
+                    self.escape.held = false;
+                }
+                if pending_draw {
                     self.draw(history, Some((output, reasoning)), model, directory)?;
                 }
                 return Ok(StreamControl::Continue);
@@ -2268,6 +2287,7 @@ impl Screen {
                     _ => {}
                 }
             }
+            let is_key = matches!(ev, Event::Key(_));
             match ev {
                 Event::Key(key) if key.code == KeyCode::Esc && !self.picker.open => {
                     let release = cfg!(windows);
@@ -2443,6 +2463,11 @@ impl Screen {
                 }
                 _ => {}
             }
+            if !pending_draw && is_key && self.draw_composer_fast(directory)? {
+                return Ok(StreamControl::Continue);
+            }
+            self.draw(history, Some((output, reasoning)), model, directory)?;
+        } else if pending_draw {
             self.draw(history, Some((output, reasoning)), model, directory)?;
         }
         Ok(StreamControl::Continue)
@@ -4813,6 +4838,43 @@ impl Screen {
             }
         }
         Ok(serde_json::json!({"cancelled": true}))
+    }
+
+    /// Fast path that repaints only the composer box (~350 bytes) when a keystroke changes draft
+    /// text without altering layout, picker, or history — cutting key-to-screen latency sharply.
+    fn draw_composer_fast(&mut self, directory: &Path) -> Result<bool> {
+        if self.headless.is_some()
+            || self.background.is_empty()
+            || self.picker.open
+            || self.pending_questions.is_some()
+            || !self.menu(directory).is_empty()
+        {
+            return Ok(false);
+        }
+        let frame = self.layout;
+        if frame.editor.w == 0 || frame.editor.h == 0 || frame.picker.is_some() {
+            return Ok(false);
+        }
+        let content_w = usize::from(frame.text.w).saturating_sub(6).max(4);
+        let wrapped_lines = self.draft.wrapped_line_count(content_w);
+        let expected = layout::compute(
+            frame.cols,
+            frame.rows,
+            self.overview_wanted,
+            wrapped_lines,
+            0,
+        );
+        if expected != frame {
+            return Ok(false);
+        }
+        self.frame_out.clear();
+        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        self.draw_draft(&frame)?;
+        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&self.frame_out)?;
+        stdout.flush()?;
+        Ok(true)
     }
 
     fn draw(
