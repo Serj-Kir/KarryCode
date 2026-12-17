@@ -338,16 +338,94 @@ pub(super) fn copy(text: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
+fn open_clipboard_retry() -> bool {
+    use windows_sys::Win32::System::DataExchange::OpenClipboard;
+    for attempt in 0..6 {
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            return true;
+        }
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_image_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+            )
+        })
+}
+
+#[cfg(windows)]
+fn read_hdrop_first_image(
+    bytes: &[u8],
+) -> Result<Option<(String, super::super::media::DecodedImage)>> {
+    // DROPFILES struct: pFiles(u32), pt(i32, i32), fNC(i32), fWide(i32) = 20 bytes
+    if bytes.len() < 24 {
+        return Ok(None);
+    }
+    let offset = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let wide = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) != 0;
+    if offset >= bytes.len() {
+        return Ok(None);
+    }
+    let payload = &bytes[offset..];
+    let path_str = if wide {
+        let mut units = Vec::new();
+        for &chunk in payload.as_chunks::<2>().0 {
+            let u = u16::from_le_bytes(chunk);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+        }
+        String::from_utf16_lossy(&units)
+    } else {
+        let end = payload
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(payload.len());
+        String::from_utf8_lossy(&payload[..end]).into_owned()
+    };
+    let path = std::path::Path::new(path_str.trim());
+    if !is_image_ext(path) || !path.is_file() {
+        return Ok(None);
+    }
+    let meta = std::fs::metadata(path)?;
+    ensure!(
+        meta.len() <= super::super::media::MAX_INPUT_BYTES as u64,
+        tr!(
+            "Изображение в буфере обмена превышает 8 МиБ.",
+            "Clipboard image exceeds 8 MiB."
+        )
+    );
+    let raw = std::fs::read(path)?;
+    let decoded = super::super::media::decode_detailed(&raw)?;
+    let label = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clipboard.png".to_owned());
+    Ok(Some((label, decoded)))
+}
+
+#[cfg(windows)]
 pub(super) fn paste_image() -> Result<Option<(String, super::super::media::DecodedImage)>> {
     use windows_sys::Win32::System::{
-        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW},
+        DataExchange::{CloseClipboard, GetClipboardData, RegisterClipboardFormatW},
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::CF_DIB,
+        Ole::{CF_DIB, CF_DIBV5, CF_HDROP},
     };
+    if !open_clipboard_retry() {
+        return Ok(None);
+    }
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Ok(None);
-        }
         let result = (|| {
             let png_fmt = RegisterClipboardFormatW(windows_sys::w!("PNG"));
             if png_fmt != 0 {
@@ -369,22 +447,36 @@ pub(super) fn paste_image() -> Result<Option<(String, super::super::media::Decod
                     return Ok(Some(("clipboard.png".to_owned(), decoded)));
                 }
             }
-            let memory = GetClipboardData(u32::from(CF_DIB));
-            if !memory.is_null() {
-                let size = GlobalSize(memory);
-                ensure!(
-                    size <= super::super::media::MAX_INPUT_BYTES * 4,
-                    tr!(
-                        "Изображение в буфере обмена превышает допустимый размер.",
-                        "Clipboard image exceeds the size limit."
-                    )
-                );
-                let src = GlobalLock(memory).cast::<u8>();
-                ensure!(!src.is_null(), "Clipboard memory is unavailable");
-                let bytes = std::slice::from_raw_parts(src, size).to_vec();
-                GlobalUnlock(memory);
-                let decoded = super::super::media::decode_dib(&bytes)?;
-                return Ok(Some(("clipboard.png".to_owned(), decoded)));
+            for dib_fmt in [u32::from(CF_DIBV5), u32::from(CF_DIB)] {
+                let memory = GetClipboardData(dib_fmt);
+                if !memory.is_null() {
+                    let size = GlobalSize(memory);
+                    ensure!(
+                        size <= super::super::media::MAX_INPUT_BYTES * 4,
+                        tr!(
+                            "Изображение в буфере обмена превышает допустимый размер.",
+                            "Clipboard image exceeds the size limit."
+                        )
+                    );
+                    let src = GlobalLock(memory).cast::<u8>();
+                    ensure!(!src.is_null(), "Clipboard memory is unavailable");
+                    let bytes = std::slice::from_raw_parts(src, size).to_vec();
+                    GlobalUnlock(memory);
+                    let decoded = super::super::media::decode_dib(&bytes)?;
+                    return Ok(Some(("clipboard.png".to_owned(), decoded)));
+                }
+            }
+            let drop_mem = GetClipboardData(u32::from(CF_HDROP));
+            if !drop_mem.is_null() {
+                let size = GlobalSize(drop_mem).min(64 * 1024);
+                let src = GlobalLock(drop_mem).cast::<u8>();
+                if !src.is_null() {
+                    let bytes = std::slice::from_raw_parts(src, size).to_vec();
+                    GlobalUnlock(drop_mem);
+                    if let Some(img) = read_hdrop_first_image(&bytes)? {
+                        return Ok(Some(img));
+                    }
+                }
             }
             Ok(None)
         })();
@@ -396,15 +488,15 @@ pub(super) fn paste_image() -> Result<Option<(String, super::super::media::Decod
 #[cfg(windows)]
 pub(super) fn paste() -> Result<Option<String>> {
     use windows_sys::Win32::System::{
-        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        DataExchange::{CloseClipboard, GetClipboardData},
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
         Ole::CF_UNICODETEXT,
     };
+    ensure!(
+        open_clipboard_retry(),
+        tr!("Буфер обмена занят.", "The clipboard is busy.")
+    );
     unsafe {
-        ensure!(
-            OpenClipboard(std::ptr::null_mut()) != 0,
-            tr!("Буфер обмена занят.", "The clipboard is busy.")
-        );
         let result = (|| {
             let memory = GetClipboardData(u32::from(CF_UNICODETEXT));
             if memory.is_null() {

@@ -483,6 +483,15 @@ impl<'a> Agent<'a> {
                     &tools,
                 );
                 self.screen.set_input_estimate(input_estimate(&request));
+                if self.screen.actual_context_tokens().is_none()
+                    && let Some(ctx) = self
+                        .history
+                        .iter()
+                        .rev()
+                        .find_map(|m| m.receipt.as_ref().and_then(|r| r.context_tokens))
+                {
+                    self.screen.set_actual_context_tokens(Some(ctx));
+                }
                 format!(
                     "{} / {}",
                     provider.connection.display_name(&self.state.connections),
@@ -956,8 +965,9 @@ impl<'a> Agent<'a> {
                             .sum::<usize>())
                     .div_ceil(4) as u32;
                     let out_tok = reply.usage.output.unwrap_or(est_out);
+                    let bg_in = reply.usage.input.unwrap_or(bg.input_tokens);
                     let bg_receipt = ui::Receipt {
-                        input: reply.usage.input.unwrap_or(bg.input_tokens),
+                        input: bg_in,
                         output: out_tok,
                         cached: reply.usage.cached,
                         reasoning: reply.usage.reasoning,
@@ -967,6 +977,7 @@ impl<'a> Agent<'a> {
                         ttft: None,
                         rounds: (bg.step + 1).min(usize::from(u16::MAX)) as u16,
                         model: Some(bg.resolved.provider.model.clone()),
+                        context_tokens: Some(bg_in.saturating_add(out_tok)),
                     };
                     let entry = tab.history.len();
                     tab.history.push(Message {

@@ -161,6 +161,7 @@ fn paste_text(text: &str) -> String {
 struct Editor {
     buffer: Vec<char>,
     caret: usize,
+    selected_all: bool,
 }
 
 impl Editor {
@@ -168,6 +169,7 @@ impl Editor {
         Self {
             buffer: Vec::new(),
             caret: 0,
+            selected_all: false,
         }
     }
 
@@ -177,7 +179,11 @@ impl Editor {
             .filter(|character| !character.is_control() || *character == '\n')
             .collect();
         let caret = buffer.len();
-        Self { buffer, caret }
+        Self {
+            buffer,
+            caret,
+            selected_all: false,
+        }
     }
 
     fn text(&self) -> String {
@@ -188,26 +194,54 @@ impl Editor {
         self.buffer.is_empty()
     }
 
+    fn select_all(&mut self) {
+        if !self.buffer.is_empty() {
+            self.selected_all = true;
+            self.caret = self.buffer.len();
+        }
+    }
+
+    fn is_all_selected(&self) -> bool {
+        self.selected_all && !self.buffer.is_empty()
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected_all = false;
+    }
+
     fn clear(&mut self) {
         self.buffer.clear();
         self.caret = 0;
+        self.selected_all = false;
     }
 
     fn insert(&mut self, text: impl IntoIterator<Item = char>) {
-        if self.buffer.len() >= INPUT_LIMIT {
-            return;
-        }
         let text: Vec<char> = text
             .into_iter()
             .filter(|c| !c.is_control() || *c == '\n')
-            .take(INPUT_LIMIT - self.buffer.len())
+            .take(INPUT_LIMIT)
             .collect();
-        let count = text.len();
-        self.buffer.splice(self.caret..self.caret, text);
+        if text.is_empty() {
+            return;
+        }
+        if self.selected_all {
+            self.clear();
+        }
+        if self.buffer.len() >= INPUT_LIMIT {
+            return;
+        }
+        let room = INPUT_LIMIT - self.buffer.len();
+        let clipped: Vec<char> = text.into_iter().take(room).collect();
+        let count = clipped.len();
+        self.buffer.splice(self.caret..self.caret, clipped);
         self.caret += count;
     }
 
     fn backspace(&mut self) {
+        if self.selected_all {
+            self.clear();
+            return;
+        }
         if self.caret > 0 {
             self.caret -= 1;
             self.buffer.remove(self.caret);
@@ -215,33 +249,49 @@ impl Editor {
     }
 
     fn delete(&mut self) {
+        if self.selected_all {
+            self.clear();
+            return;
+        }
         if self.caret < self.buffer.len() {
             self.buffer.remove(self.caret);
         }
     }
 
     fn left(&mut self) {
+        self.selected_all = false;
         self.caret = self.caret.saturating_sub(1);
     }
 
     fn right(&mut self) {
+        self.selected_all = false;
         self.caret = (self.caret + 1).min(self.buffer.len());
     }
 
     fn home(&mut self) {
+        self.selected_all = false;
         self.caret = 0;
     }
 
     fn end(&mut self) {
+        self.selected_all = false;
         self.caret = self.buffer.len();
     }
 
     fn kill_to_start(&mut self) {
+        if self.selected_all {
+            self.clear();
+            return;
+        }
         self.buffer.drain(..self.caret);
         self.caret = 0;
     }
 
     fn kill_to_end(&mut self) {
+        if self.selected_all {
+            self.clear();
+            return;
+        }
         self.buffer.truncate(self.caret);
     }
 
@@ -357,6 +407,8 @@ pub(super) struct Receipt {
     pub(super) rounds: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) context_tokens: Option<u32>,
 }
 
 pub(super) fn human_tokens(tokens: u32) -> String {
@@ -454,6 +506,7 @@ struct Turn {
     cached: u32,
     reasoning: u32,
     rounds: u16,
+    last_round_context: u32,
     model: Option<String>,
     estimated: bool,
     first: Option<Instant>,
@@ -677,6 +730,7 @@ pub struct Screen {
     input_limit: u32,
     output_limit: u32,
     input_estimate: Option<u32>,
+    actual_context_tokens: Option<u32>,
     reasoning: super::Reasoning,
     background: Vec<u8>,
     desktop_active: bool,
@@ -746,6 +800,7 @@ pub(in crate::native) struct TabUiState {
     notice: Notice,
     session_key: u128,
     input_estimate: Option<u32>,
+    actual_context_tokens: Option<u32>,
     temporary: bool,
 }
 
@@ -775,6 +830,7 @@ impl TabUiState {
             notice: Notice::default(),
             session_key,
             input_estimate: None,
+            actual_context_tokens: None,
             temporary: false,
         }
     }
@@ -874,6 +930,7 @@ impl Screen {
             input_limit: CTX_TOKENS.saturating_sub(4096),
             output_limit: 4096,
             input_estimate: None,
+            actual_context_tokens: None,
             reasoning: crate::native::Reasoning::Off,
             background: Vec::new(),
             desktop_active: false,
@@ -1026,6 +1083,7 @@ impl Screen {
             notice: std::mem::take(&mut self.notice),
             session_key: self.session_key,
             input_estimate: self.input_estimate.take(),
+            actual_context_tokens: self.actual_context_tokens.take(),
             temporary: self.temporary,
         }
     }
@@ -1057,6 +1115,7 @@ impl Screen {
         self.notice = ui.notice;
         self.session_key = ui.session_key;
         self.input_estimate = ui.input_estimate;
+        self.actual_context_tokens = ui.actual_context_tokens;
         self.temporary = ui.temporary || self.recovery;
         self.turn = None;
         self.probe_status = None;
@@ -1601,6 +1660,17 @@ impl Screen {
 
     pub fn set_input_estimate(&mut self, tokens: Option<u32>) {
         self.input_estimate = tokens;
+        if tokens.is_none() {
+            self.actual_context_tokens = None;
+        }
+    }
+
+    pub fn set_actual_context_tokens(&mut self, tokens: Option<u32>) {
+        self.actual_context_tokens = tokens;
+    }
+
+    pub fn actual_context_tokens(&self) -> Option<u32> {
+        self.actual_context_tokens
     }
 
     pub fn report(&mut self, title: &str, body: &str) -> Result<()> {
@@ -1627,6 +1697,7 @@ impl Screen {
         self.stats = Stats::default();
         self.turn = None;
         self.input_estimate = None;
+        self.actual_context_tokens = None;
         self.notice.clear();
         self.probe_status = None;
         self.draft.clear();
@@ -2064,10 +2135,14 @@ impl Screen {
                         #[cfg(windows)]
                         KeyCode::F(7) => self.paste_clipboard(),
                         #[cfg(windows)]
-                        _ if is_paste_key_event(key) => {
+                        _ if is_composer_paste_key(key) => {
                             self.paste_clipboard();
                         }
                         KeyCode::Esc => {
+                            if self.draft.is_all_selected() {
+                                self.draft.clear_selection();
+                                continue;
+                            }
                             if self.history_focus.take().is_some() {
                                 self.focus = input::Focus::Editor;
                                 continue;
@@ -2091,6 +2166,16 @@ impl Screen {
                             if self.copy_selection() {
                                 continue;
                             }
+                            if self.draft.is_all_selected() {
+                                let text = self.draft.plain();
+                                match selection::copy(&text) {
+                                    Ok(()) => self.notice(tr!("Скопировано.", "Copied.")),
+                                    Err(error) => self.notice(&error.to_string()),
+                                }
+                                self.draft.clear_selection();
+                                self.armed = false;
+                                continue;
+                            }
                             if !self.draft.is_empty() {
                                 self.draft.clear();
                                 self.saved_draft = None;
@@ -2099,6 +2184,19 @@ impl Screen {
                                 return Ok(None);
                             } else {
                                 self.armed = true;
+                            }
+                        }
+                        KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => {
+                            if self.draft.is_all_selected() {
+                                let text = self.draft.plain();
+                                match selection::copy(&text) {
+                                    Ok(()) => self.notice(tr!("Вырезано.", "Cut.")),
+                                    Err(error) => self.notice(&error.to_string()),
+                                }
+                                self.draft.clear();
+                                self.saved_draft = None;
+                                edited = true;
+                                self.armed = false;
                             }
                         }
                         KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => {
@@ -2158,7 +2256,7 @@ impl Screen {
                             edited = true;
                         }
                         KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.home();
+                            self.draft.select_all();
                         }
                         KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
                             self.draft.end();
@@ -2240,7 +2338,7 @@ impl Screen {
                             self.picker.push_char(ch);
                         }
                     } else {
-                        self.paste_prompt(&text);
+                        self.handle_composer_paste(&text);
                         self.selected = 0;
                         self.menu_closed = false;
                         self.nav = None;
@@ -2455,7 +2553,7 @@ impl Screen {
                         #[cfg(windows)]
                         KeyCode::F(7) => self.paste_clipboard(),
                         #[cfg(windows)]
-                        _ if is_paste_key_event(key) => {
+                        _ if is_composer_paste_key(key) => {
                             self.paste_clipboard();
                         }
                         KeyCode::F(6) => {
@@ -2482,8 +2580,27 @@ impl Screen {
                             }
                         }
                         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                            if !self.copy_selection() {
+                            if self.copy_selection() {
+                                // copied history selection
+                            } else if self.draft.is_all_selected() {
+                                let text = self.draft.plain();
+                                match selection::copy(&text) {
+                                    Ok(()) => self.notice(tr!("Скопировано.", "Copied.")),
+                                    Err(error) => self.notice(&error.to_string()),
+                                }
+                                self.draft.clear_selection();
+                            } else {
                                 return Ok(StreamControl::Stop);
+                            }
+                        }
+                        KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => {
+                            if self.draft.is_all_selected() {
+                                let text = self.draft.plain();
+                                match selection::copy(&text) {
+                                    Ok(()) => self.notice(tr!("Вырезано.", "Cut.")),
+                                    Err(error) => self.notice(&error.to_string()),
+                                }
+                                self.draft.clear();
                             }
                         }
                         KeyCode::Enter | KeyCode::Tab if !items.is_empty() => {
@@ -2551,7 +2668,7 @@ impl Screen {
                             self.menu_closed = false;
                         }
                         KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.home();
+                            self.draft.select_all();
                         }
                         KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
                             self.draft.end();
@@ -2602,7 +2719,7 @@ impl Screen {
                             self.picker.push_char(ch);
                         }
                     } else {
-                        self.paste_prompt(&text);
+                        self.handle_composer_paste(&text);
                         self.selected = 0;
                         self.menu_closed = false;
                     }
@@ -2649,6 +2766,76 @@ impl Screen {
     fn paste_prompt(&mut self, text: &str) {
         self.draft.paste(text);
         self.notice.clear();
+    }
+
+    fn try_attach_pasted_image_path(&mut self, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+            return false;
+        }
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix('\'')
+                    .and_then(|s| s.strip_suffix('\''))
+            })
+            .unwrap_or(trimmed);
+        let path = Path::new(unquoted);
+        let is_img = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+                )
+            });
+        if !is_img || !path.is_file() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if meta.len() > super::media::MAX_INPUT_BYTES as u64 {
+            self.notice(tr!("Изображение превышает 8 МиБ.", "Image exceeds 8 MiB."));
+            return true;
+        }
+        match std::fs::read(path).and_then(|raw| {
+            super::media::decode_detailed(&raw)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+        }) {
+            Ok(decoded) => {
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "image.png".to_owned());
+                self.draft.insert_part(Part::Image(super::draft::ImagePart {
+                    label,
+                    path: Some(unquoted.to_owned()),
+                    decoded: Some(decoded),
+                }));
+                self.notice.clear();
+                true
+            }
+            Err(error) => {
+                self.notice(&error.to_string());
+                true
+            }
+        }
+    }
+
+    fn handle_composer_paste(&mut self, text: &str) {
+        #[cfg(windows)]
+        if text.is_empty() {
+            self.paste_clipboard();
+            return;
+        }
+        if self.try_attach_pasted_image_path(text) {
+            return;
+        }
+        self.paste_prompt(text);
     }
 
     #[cfg(windows)]
@@ -2720,6 +2907,7 @@ impl Screen {
             cached: 0,
             reasoning: 0,
             rounds: 0,
+            last_round_context: 0,
             model: None,
             estimated: false,
             first: None,
@@ -2765,6 +2953,7 @@ impl Screen {
             turn.cached = turn.cached.saturating_add(cached.unwrap_or(0));
             turn.reasoning = turn.reasoning.saturating_add(reasoning.unwrap_or(0));
             turn.rounds = turn.rounds.saturating_add(1);
+            turn.last_round_context = input.saturating_add(output);
             turn.estimated |= estimated;
             turn.request_seconds += elapsed;
             turn.writing = false;
@@ -2792,6 +2981,7 @@ impl Screen {
             ttft,
             rounds: turn.rounds,
             model: turn.model,
+            context_tokens: (turn.last_round_context > 0).then_some(turn.last_round_context),
         };
         self.stats.last = Some(receipt.clone());
         Some(receipt)
@@ -3686,8 +3876,8 @@ impl Screen {
         {
             options.push(
                 tr!(
-                    "Вставить из буфера (текст или изображение)",
-                    "Paste from clipboard (text or image)"
+                    "Вставить из буфера · Ctrl+V / Alt+V / F7",
+                    "Paste from clipboard · Ctrl+V / Alt+V / F7"
                 )
                 .into(),
             );
@@ -3935,15 +4125,16 @@ impl Screen {
             } else if let Some(idx) = line_idx
                 && let Some(line) = inline.lines.get(idx)
             {
+                let all_selected = self.draft.is_all_selected();
                 let mut used = 0usize;
                 for span in &line.spans {
                     match span.kind {
                         super::draft::InlineKind::Text { stop } => {
-                            let is_caret = stop == inline.caret_stop;
+                            let is_caret = !all_selected && stop == inline.caret_stop;
                             if is_caret && span.text == " " {
                                 row.push("▏", focus_input.bold());
                             } else {
-                                let style = if is_caret {
+                                let style = if all_selected || is_caret {
                                     Style::fg(render::BG).with_bg(render::BRAND)
                                 } else {
                                     input_fg
@@ -3956,7 +4147,7 @@ impl Screen {
                             let hovered = self.is_hovered(chip_id);
                             let style = if hovered {
                                 Style::fg(render::BG).with_bg(render::WARN).bold()
-                            } else if stop == inline.caret_stop {
+                            } else if all_selected || stop == inline.caret_stop {
                                 Style::fg(render::BG).with_bg(render::BRAND)
                             } else {
                                 Style::brand().with_bg(render::CHIP_BG)
@@ -3977,6 +4168,8 @@ impl Screen {
                             let chip_id = 2000 + part as u64;
                             let style = if self.is_hovered(chip_id) {
                                 Style::fg(render::BG).with_bg(render::WARN).bold()
+                            } else if all_selected {
+                                Style::fg(render::BG).with_bg(render::BRAND)
                             } else {
                                 Style::dim().with_bg(render::CHIP_BG)
                             };
@@ -3996,7 +4189,11 @@ impl Screen {
                     used += span.width;
                 }
                 // Thin caret marker when caret is at end of this line
-                if idx == inline.caret_row && inline.caret_col == used && used < content_w {
+                if !all_selected
+                    && idx == inline.caret_row
+                    && inline.caret_col == used
+                    && used < content_w
+                {
                     row.push("▏", focus_input.bold());
                 }
             }
@@ -4832,7 +5029,7 @@ impl Screen {
                             #[cfg(windows)]
                             KeyCode::F(7) => self.paste_clipboard(),
                             #[cfg(windows)]
-                            _ if is_paste_key_event(key) => {
+                            _ if is_composer_paste_key(key) => {
                                 self.paste_clipboard();
                             }
                             KeyCode::Left => self.draft.left(),
@@ -4842,7 +5039,7 @@ impl Screen {
                             KeyCode::Backspace => self.draft.backspace(),
                             KeyCode::Delete => self.draft.delete(),
                             KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                                self.draft.home();
+                                self.draft.select_all();
                             }
                             KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
                                 self.draft.end();
@@ -4857,7 +5054,16 @@ impl Screen {
                                 self.draft.kill_word();
                             }
                             KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                                let _ = self.copy_selection();
+                                if !self.copy_selection() && self.draft.is_all_selected() {
+                                    let _ = selection::copy(&self.draft.plain());
+                                    self.draft.clear_selection();
+                                }
+                            }
+                            KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => {
+                                if self.draft.is_all_selected() {
+                                    let _ = selection::copy(&self.draft.plain());
+                                    self.draft.clear();
+                                }
                             }
                             KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
                                 let mut buf = [0u8; 4];
@@ -5873,7 +6079,7 @@ impl Screen {
         }
 
         // Right overview rail on wide screens (>= 100 cols)
-        let (live_ctx_pct, live_ctx_over) = self.live_context_usage(directory);
+        let (live_ctx_pct, live_ctx_tokens, live_ctx_over) = self.live_context_usage(directory);
         if let Some(rail) = frame.rail {
             overview::draw_rail(
                 &mut self.frame_out,
@@ -5881,6 +6087,7 @@ impl Screen {
                 &self.overview,
                 rail_plan.unwrap_or_default(),
                 live_ctx_pct,
+                live_ctx_tokens,
                 live_ctx_over,
                 self.hovered_id,
                 &mut self.hits,
@@ -6415,19 +6622,36 @@ impl Screen {
         line
     }
 
-    fn input_percentage(&self) -> Option<u64> {
-        self.input_estimate
-            .map(|used| u64::from(used) * 100 / u64::from(self.input_limit.max(1)))
+    fn effective_context_base(&self) -> Option<u32> {
+        match (self.input_estimate, self.actual_context_tokens) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
     }
 
-    fn live_context_usage(&self, directory: &Path) -> (Option<u64>, bool) {
-        let Some(base) = self.input_estimate else {
-            return (None, false);
+    fn context_percent_for(&self, used: u32) -> u64 {
+        if used == 0 {
+            return 0;
+        }
+        (u64::from(used) * 100)
+            .div_ceil(u64::from(self.input_limit.max(1)))
+            .max(1)
+    }
+
+    fn input_percentage(&self) -> Option<u64> {
+        self.effective_context_base()
+            .map(|used| self.context_percent_for(used))
+    }
+
+    fn live_context_usage(&self, directory: &Path) -> (Option<u64>, Option<u32>, bool) {
+        let Some(base) = self.effective_context_base() else {
+            return (None, None, false);
         };
         let extra = self.draft.estimated_extra_tokens(directory);
         let used = base.saturating_add(extra);
-        let pct = u64::from(used) * 100 / u64::from(self.input_limit.max(1));
-        (Some(pct), used > self.input_limit)
+        let pct = self.context_percent_for(used);
+        (Some(pct), Some(used), used > self.input_limit)
     }
 
     #[cfg(test)]
@@ -7113,21 +7337,43 @@ impl Screen {
                 shown = "•".repeat(shown.width());
             }
             let mut line = Line::new();
-            line.push(shown, Style::fg(render::FG));
+            let text_style = if editor.is_all_selected() {
+                Style::fg(render::BG).with_bg(render::BRAND)
+            } else {
+                Style::fg(render::FG)
+            };
+            line.push(shown, text_style);
             let panel = self.draw_panel(
                 title,
                 tr!("Enter — принять · Esc — назад", "Enter accept · Esc back"),
                 &[line],
                 0,
-                Some((0, caret)),
+                (!editor.is_all_selected()).then_some((0, caret)),
             )?;
             match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
                     match key.code {
-                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Esc => {
+                            if editor.is_all_selected() {
+                                editor.clear_selection();
+                            } else {
+                                return Ok(None);
+                            }
+                        }
                         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                            return Ok(None);
+                            if editor.is_all_selected() && !secret {
+                                let _ = selection::copy(&editor.text());
+                                editor.clear_selection();
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                        KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => {
+                            if editor.is_all_selected() && !secret {
+                                let _ = selection::copy(&editor.text());
+                                editor.clear();
+                            }
                         }
                         KeyCode::Enter if !editor.text().trim().is_empty() => {
                             return Ok(Some(editor.text()));
@@ -7139,7 +7385,7 @@ impl Screen {
                         KeyCode::Backspace => editor.backspace(),
                         KeyCode::Delete => editor.delete(),
                         KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                            editor.home();
+                            editor.select_all();
                         }
                         KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
                             editor.end();
@@ -7449,7 +7695,7 @@ impl Screen {
                             redraw = true;
                         }
                         #[cfg(windows)]
-                        _ if is_paste_key_event(key) => {
+                        _ if is_composer_paste_key(key) => {
                             self.paste_clipboard();
                             redraw = true;
                         }
@@ -7494,7 +7740,7 @@ impl Screen {
                             redraw = true;
                         }
                         KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.home();
+                            self.draft.select_all();
                             redraw = true;
                         }
                         KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
@@ -7523,7 +7769,7 @@ impl Screen {
                 }
                 Event::Paste(text) => {
                     self.selection = None;
-                    self.paste_prompt(&text);
+                    self.handle_composer_paste(&text);
                     redraw = true;
                 }
                 Event::Mouse(mouse) => {
@@ -7757,7 +8003,7 @@ impl Screen {
                             redraw = true;
                         }
                         #[cfg(windows)]
-                        _ if is_paste_key_event(key) => {
+                        _ if is_composer_paste_key(key) => {
                             self.paste_clipboard();
                             redraw = true;
                         }
@@ -7786,7 +8032,7 @@ impl Screen {
                             redraw = true;
                         }
                         KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.home();
+                            self.draft.select_all();
                             redraw = true;
                         }
                         KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
@@ -7815,7 +8061,7 @@ impl Screen {
                 }
                 Event::Paste(text) => {
                     self.selection = None;
-                    self.paste_prompt(&text);
+                    self.handle_composer_paste(&text);
                     redraw = true;
                 }
                 Event::Mouse(mouse) => {
@@ -8070,16 +8316,23 @@ impl Screen {
                 } else {
                     String::new()
                 };
-                line.push(
+                let compact_label = if banner.before_pct > banner.target_pct {
                     trf!(
                         "Сжатие {}%→~{}%{} · {elapsed}",
                         "Compacting {}%→~{}%{} · {elapsed}",
                         banner.before_pct,
                         banner.target_pct,
                         part_txt
-                    ),
-                    fg,
-                );
+                    )
+                } else {
+                    trf!(
+                        "Сжатие {} ток{} · {elapsed}",
+                        "Compacting {} tok{} · {elapsed}",
+                        render::human(banner.before_tokens),
+                        part_txt
+                    )
+                };
+                line.push(compact_label, fg);
                 let cancel_label = " Esc × ";
                 let cw = cancel_label.width();
                 if width > cw + 12 {
@@ -8186,7 +8439,7 @@ impl Screen {
         row1 = row1.truncate(width);
         row1.pad_to(width, surf);
 
-        // Row 2: Shrinking context progress bar + live percentage / token delta
+        // Row 2: Live compaction progress bar (0% → 100%) + context tokens / % change
         let mut row2 = Line::of("┃   ", bar_accent);
         let bar_w = width.saturating_sub(42).clamp(10, 26);
         match banner.phase {
@@ -8195,84 +8448,85 @@ impl Screen {
                 after_pct,
             } => {
                 let saved = banner.before_tokens.saturating_sub(after_tokens);
-                row2.push(format!("{}%", banner.before_pct), dim);
-                row2.push(" → ", dim);
-                row2.push(format!("{after_pct}%  "), add.bold());
-                let (full, half) = overview::context_bar_steps(Some(after_pct), bar_w);
-                if full > 0 {
-                    row2.push("━".repeat(full), add);
+                if banner.before_pct > after_pct {
+                    row2.push(format!("{}%", banner.before_pct), dim);
+                    row2.push(" → ", dim);
+                    row2.push(format!("{after_pct}%  "), add.bold());
+                } else {
+                    row2.push(
+                        format!(
+                            "{} → {}  ",
+                            render::human(banner.before_tokens),
+                            render::human(after_tokens)
+                        ),
+                        add.bold(),
+                    );
                 }
-                if half {
-                    row2.push("╸", add);
-                }
-                let empty = bar_w.saturating_sub(full + usize::from(half));
-                if empty > 0 {
-                    row2.push("─".repeat(empty), track);
-                }
+                row2.push("━".repeat(bar_w), add);
                 row2.push("  ", surf);
                 if saved > 0 {
                     row2.push(trf!("−{} ток", "−{} tok", render::human(saved)), add.bold());
-                    row2.push(
-                        trf!(" ({} ток)", " ({} tok)", render::human(after_tokens)),
-                        dim,
-                    );
+                    if banner.before_pct > after_pct {
+                        row2.push(
+                            trf!(" ({} ток)", " ({} tok)", render::human(after_tokens)),
+                            dim,
+                        );
+                    }
                 } else {
                     row2.push(trf!("{} ток", "{} tok", render::human(after_tokens)), dim);
                 }
             }
             CompactionPhase::Summarizing | CompactionPhase::Applying => {
                 let frac = banner.progress_fraction();
-                let before_f = banner.before_pct as f32;
-                let target_f = banner.target_pct.min(banner.before_pct) as f32;
-                let cur_pct = (before_f - (before_f - target_f) * frac).round() as u64;
-                let cur_fill = ((cur_pct.min(100) as usize * bar_w) / 100).clamp(1, bar_w);
-                let orig_fill =
-                    ((banner.before_pct.min(100) as usize * bar_w) / 100).clamp(cur_fill, bar_w);
-                let fill_style = if cur_pct >= 75 { warn } else { brand };
+                let pct_done = (frac * 100.0).round() as u64;
+                if banner.before_pct > banner.target_pct {
+                    row2.push(
+                        format!("{}%", banner.before_pct),
+                        if banner.before_pct >= 85 { warn } else { dim },
+                    );
+                    row2.push(" → ", dim);
+                    row2.push(format!("~{}%  ", banner.target_pct), brand);
+                } else {
+                    row2.push(
+                        trf!("{} ток  ", "{} tok  ", render::human(banner.before_tokens)),
+                        dim,
+                    );
+                }
 
-                row2.push(
-                    format!("{}%", banner.before_pct),
-                    if banner.before_pct >= 85 { warn } else { dim },
-                );
-                row2.push(" → ", dim);
-                row2.push(format!("~{}%  ", banner.target_pct), brand);
-
-                // Filled shrinking portion + animated inward compression shimmer
-                let solid = cur_fill.saturating_sub(1);
+                // Fill bar smoothly left-to-right according to real compaction progress (0% → 100%).
+                let filled = ((frac * bar_w as f32).round() as usize).clamp(1, bar_w);
+                let solid = filled.saturating_sub(1);
                 if solid > 0 {
-                    row2.push("━".repeat(solid), fill_style);
+                    row2.push("━".repeat(solid), brand);
                 }
-                let edge_glyph = ["▓", "▒", "░", "▒"][(tick / 2) % 4];
-                row2.push(edge_glyph, brand.bold());
-
-                // Newly freed ghost zone with subtle inward wave
-                let ghost = orig_fill.saturating_sub(cur_fill);
-                if ghost > 0 {
-                    let wave = ghost.saturating_sub(1 + (tick / 2) % ghost.max(1));
-                    for idx in 0..ghost {
-                        if idx == wave {
-                            row2.push("◂", add);
-                        } else {
-                            row2.push("┄", add);
-                        }
-                    }
-                }
-                let empty = bar_w.saturating_sub(orig_fill);
+                let head = ["▓", "▒", "▓", "━"][(tick / 2) % 4];
+                row2.push(head, brand.bold());
+                let empty = bar_w.saturating_sub(filled);
                 if empty > 0 {
                     row2.push("─".repeat(empty), track);
                 }
 
                 row2.push("  ", surf);
-                let pct_done = (frac * 100.0).round() as u64;
-                row2.push(format!("{pct_done}%"), fg);
-                row2.push(
-                    trf!(
-                        " · {} ток",
-                        " · {} tok",
-                        render::human(banner.before_tokens)
-                    ),
-                    dim,
-                );
+                row2.push(format!("{pct_done}%"), fg.bold());
+                if banner.before_pct > banner.target_pct {
+                    row2.push(
+                        trf!(
+                            " · {} ток",
+                            " · {} tok",
+                            render::human(banner.before_tokens)
+                        ),
+                        dim,
+                    );
+                } else {
+                    row2.push(
+                        if banner.phase == CompactionPhase::Applying {
+                            tr!(" · применяю…", " · applying…")
+                        } else {
+                            tr!(" · сжимаю…", " · compacting…")
+                        },
+                        dim,
+                    );
+                }
             }
         }
         row2 = row2.truncate(width);
@@ -10416,6 +10670,15 @@ fn is_paste_key_event(key: KeyEvent) -> bool {
         || (key.code == KeyCode::Insert && key.modifiers == KeyModifiers::SHIFT)
 }
 
+/// Composer paste keys also accept Alt+V / Alt+М, which bypasses Windows Terminal's default
+/// Ctrl+V interception when the clipboard holds only an image and no text.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_composer_paste_key(key: KeyEvent) -> bool {
+    is_paste_key_event(key)
+        || (matches!(key.code, KeyCode::Char('v' | 'V' | 'м' | 'М'))
+            && key.modifiers == KeyModifiers::ALT)
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn is_paste_key(event: &Event) -> bool {
     let Event::Key(key) = event else {
@@ -10713,10 +10976,21 @@ fn help_lines(entries: &[super::catalog::Entry]) -> Vec<Line> {
         tr!("прокрутить историю", "scroll history"),
     ));
     lines.push(row(
+        "Ctrl+A",
+        tr!("выделить весь текст в поле ввода", "select all input text"),
+    ));
+    lines.push(row(
+        "Ctrl+V / Alt+V",
+        tr!(
+            "вставить текст или изображение из буфера (Alt+V работает в Windows Terminal)",
+            "paste text or image from clipboard (Alt+V works inside Windows Terminal)"
+        ),
+    ));
+    lines.push(row(
         "Ctrl-C",
         tr!(
-            "копировать выделенное мышью; иначе очистить ввод",
-            "copy mouse selection; otherwise clear the input"
+            "копировать выделение; иначе очистить ввод",
+            "copy selection; otherwise clear the input"
         ),
     ));
     lines.push(row(
@@ -10856,6 +11130,7 @@ mod tests {
             input_limit: CTX_TOKENS.saturating_sub(4096),
             output_limit: 4096,
             input_estimate: None,
+            actual_context_tokens: None,
             reasoning: crate::native::Reasoning::Off,
             background: Vec::new(),
             desktop_active: false,
@@ -11314,6 +11589,29 @@ mod tests {
             done_lines[1].plain_text()
         );
         assert!(done_txt.contains("✓") && done_txt.contains("86%") && done_txt.contains("24%"));
+
+        // On a 1M-context model (1% context), bar STILL fills with real compaction progress (not 1 cell!)
+        let mut low_pct = CompactionBanner::start(
+            crate::native::compact::Trigger::Manual,
+            11_500,
+            1,
+            1,
+            1_000_000,
+            43,
+            6,
+            1,
+        );
+        low_pct.streamed_bytes = 2_400;
+        let (low_lines, _) = Screen::format_compaction_lines(&low_pct, 4, 84, 2, false);
+        let row2 = low_lines[1].plain_text();
+        assert!(
+            !row2.contains("~15%"),
+            "must not show upward target: {row2}"
+        );
+        assert!(
+            row2.matches('━').count() >= 8,
+            "bar must visibly fill with compaction progress: {row2}"
+        );
     }
 
     #[test]
@@ -11359,5 +11657,71 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(t5.contains("Step 2") && (t5.contains("+6") || t5.contains("6")));
+    }
+
+    #[test]
+    fn large_context_models_never_stay_stuck_at_zero_and_use_actual_round_tokens() {
+        let mut screen = test_screen();
+        // 1M context window model (like nemotron-3.5): 8.5k tokens must show >= 1%, not 0%!
+        screen.set_limits(1_000_000, 991_808, 8_192, super::super::Reasoning::Off);
+        screen.set_input_estimate(Some(8_500));
+        let (pct, toks, over) = screen.live_context_usage(Path::new("."));
+        assert_eq!(pct, Some(1));
+        assert_eq!(toks, Some(8_500));
+        assert!(!over);
+
+        // Actual provider-reported context tokens supersede a lower byte estimate.
+        screen.set_actual_context_tokens(Some(42_000));
+        let (pct2, toks2, _) = screen.live_context_usage(Path::new("."));
+        assert_eq!(toks2, Some(42_000));
+        assert_eq!(pct2, Some(5));
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_and_replaces_or_clears_in_draft_and_editor() {
+        let mut draft = Draft::from_text("hello world");
+        draft.select_all();
+        assert!(draft.is_all_selected());
+        draft.insert("new");
+        assert!(!draft.is_all_selected());
+        assert_eq!(draft.plain(), "new");
+
+        draft.select_all();
+        draft.backspace();
+        assert!(draft.is_empty());
+
+        let mut ed = Editor::from("abc def");
+        ed.select_all();
+        assert!(ed.is_all_selected());
+        ed.insert("xyz".chars());
+        assert!(!ed.is_all_selected());
+        assert_eq!(ed.text(), "xyz");
+
+        ed.select_all();
+        ed.left();
+        assert!(!ed.is_all_selected());
+        ed.select_all();
+        ed.delete();
+        assert!(ed.is_empty());
+    }
+
+    #[test]
+    fn composer_paste_keys_include_alt_v_and_reject_altgr() {
+        assert!(is_composer_paste_key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::ALT
+        )));
+        assert!(is_composer_paste_key(KeyEvent::new(
+            KeyCode::Char('м'),
+            KeyModifiers::ALT
+        )));
+        assert!(is_composer_paste_key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!is_composer_paste_key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )));
     }
 }

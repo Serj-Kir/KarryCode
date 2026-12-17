@@ -120,6 +120,7 @@ pub(in crate::native) struct Draft {
     parts: Vec<Part>,
     caret: usize,
     pasted_command: bool,
+    selected_all: bool,
 }
 
 impl Draft {
@@ -228,10 +229,28 @@ impl Draft {
         true
     }
 
+    pub(in crate::native) fn select_all(&mut self) {
+        if !self.is_empty() {
+            self.selected_all = true;
+            self.caret = self.total_stops();
+        }
+    }
+
+    pub(in crate::native) fn is_all_selected(&self) -> bool {
+        self.selected_all && !self.is_empty()
+    }
+
+    pub(in crate::native) fn clear_selection(&mut self) {
+        self.selected_all = false;
+    }
+
     pub(in crate::native) fn insert(&mut self, text: &str) {
         let cleaned = clean_typed(text);
         if cleaned.is_empty() {
             return;
+        }
+        if self.selected_all {
+            self.clear();
         }
         let added = cleaned.graphemes(true).count();
         self.insert_text_raw(&cleaned);
@@ -252,6 +271,9 @@ impl Draft {
         if let Part::Text(text) = part {
             self.insert(&text);
             return;
+        }
+        if self.selected_all {
+            self.clear();
         }
         let (index, byte_offset) = self.locate(self.caret);
         if let Some(Part::Text(existing)) = self.parts.get_mut(index) {
@@ -276,6 +298,9 @@ impl Draft {
         if normalized.is_empty() {
             return;
         }
+        if self.selected_all {
+            self.clear();
+        }
         if is_large_paste(&normalized) {
             self.insert_part(Part::Paste(normalized));
             return;
@@ -290,22 +315,27 @@ impl Draft {
     }
 
     pub(in crate::native) fn left(&mut self) {
+        self.selected_all = false;
         self.caret = self.caret.saturating_sub(1);
     }
 
     pub(in crate::native) fn right(&mut self) {
+        self.selected_all = false;
         self.caret = (self.caret + 1).min(self.total_stops());
     }
 
     pub(in crate::native) fn home(&mut self) {
+        self.selected_all = false;
         self.caret = 0;
     }
 
     pub(in crate::native) fn end(&mut self) {
+        self.selected_all = false;
         self.caret = self.total_stops();
     }
 
     pub(in crate::native) fn set_caret(&mut self, stop: usize) {
+        self.selected_all = false;
         self.caret = stop.min(self.total_stops());
     }
 
@@ -339,6 +369,7 @@ impl Draft {
         self.parts.clear();
         self.caret = 0;
         self.pasted_command = false;
+        self.selected_all = false;
     }
 
     fn remove_stop(&mut self, stop: usize) {
@@ -367,6 +398,10 @@ impl Draft {
     }
 
     pub(in crate::native) fn backspace(&mut self) {
+        if self.selected_all {
+            self.clear();
+            return;
+        }
         if self.caret == 0 {
             return;
         }
@@ -376,6 +411,10 @@ impl Draft {
     }
 
     pub(in crate::native) fn delete(&mut self) {
+        if self.selected_all {
+            self.clear();
+            return;
+        }
         if self.caret >= self.total_stops() {
             return;
         }
@@ -384,6 +423,10 @@ impl Draft {
     }
 
     pub(in crate::native) fn kill_to_start(&mut self) {
+        if self.selected_all {
+            self.clear();
+            return;
+        }
         while self.caret > 0 {
             self.backspace();
         }

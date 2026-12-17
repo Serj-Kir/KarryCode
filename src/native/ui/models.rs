@@ -143,7 +143,7 @@ fn edit(editor: &mut Editor, key: KeyEvent, number: bool) {
         KeyCode::End => editor.end(),
         KeyCode::Backspace => editor.backspace(),
         KeyCode::Delete => editor.delete(),
-        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => editor.home(),
+        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => editor.select_all(),
         KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => editor.end(),
         KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => editor.kill_to_end(),
         KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => editor.kill_word(),

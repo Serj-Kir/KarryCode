@@ -1433,6 +1433,7 @@ mod tests {
             ttft: Some(0.3),
             rounds: 3,
             model: Some("Provider / qwen4-35".into()),
+            context_tokens: Some(1620),
         };
         let compact = format_receipt_line(&receipt, ReplyMetricsMode::Compact, 80)
             .expect("compact")

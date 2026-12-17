@@ -257,7 +257,7 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             object(json!({"staged":{"type":"boolean"}}), &[]),
         ),
         "plan" => (
-            "Define a task plan (operation='define' with 'goal' and 'steps': [{id, title, acceptance}]) or update step status (operation='update' with 'id' and 'status', or batch 'steps'). Completed and blocked steps require 'evidence'.",
+            "Define a task plan (operation='define', goal, steps) or update step status (operation='update', id+status or steps array). Always call update to mark steps in_progress/completed so the UI updates.",
             object(
                 json!({
                     "operation":{"type":"string","enum":["define","update"]},
@@ -265,7 +265,7 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
                     "constraints":{"type":"array","maxItems":12,"items":text},
                     "steps":{"type":"array","maxItems":24,"items":object(json!({
                         "id":text,"title":text,"acceptance":text,"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"evidence":text
-                    }), &["title"])},
+                    }), &[])},
                     "id":text,
                     "status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},
                     "evidence":text

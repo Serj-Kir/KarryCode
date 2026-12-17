@@ -31,6 +31,7 @@
 - Show per-reply metrics (duration, tok/s, tokens) under every AI reply (default `Compact`, configurable in `/setting` as `Compact` / `Detailed` / `Full` / `Off`), parse cached & reasoning tokens across all protocols, and request `stream_options.include_usage` on Chat Completions with automatic fallback.
 - Add an animated context compaction banner above the composer for manual `/compact` and auto-compaction with live shrinking progress, `Esc`/`×` cancellation, and a post-compaction savings summary.
 - Always show the `Tasks` section in the right `Overview` rail, add collapsible & auto-collapsing `Workspace` file tree when tasks need space, and display a size-capped `Tasks` dock in chat when tasks overflow or `Overview` is hidden.
+- Track actual last-round provider context tokens in the `Context` gauge (displaying live tokens + `%`, never stuck at `0%` on 1M-context models), fill the `/compact` progress bar left-to-right on real compaction progress without bogus target percentages on small-percentage contexts, relax `evidence` on unapproved ad-hoc `plan` task updates so `Overview → Tasks` updates reliably, support `Ctrl+A` select-all in the composer and text editors, and improve Windows clipboard image paste (`OpenClipboard` retry, `CF_DIBV5`, `BI_BITFIELDS`, `CF_HDROP`, `Alt+V`, and pasted/dropped local image paths).
 
 ## 1.3-beta
 

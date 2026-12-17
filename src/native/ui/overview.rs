@@ -222,6 +222,7 @@ pub(in crate::native) fn draw_rail(
     data: &OverviewData,
     plan: RailPlan,
     context_percent: Option<u64>,
+    context_tokens: Option<u32>,
     over_limit: bool,
     hovered_id: Option<u64>,
     hits: &mut HitMap,
@@ -699,7 +700,21 @@ pub(in crate::native) fn draw_rail(
         let pct_warn = over_limit || context_percent.is_some_and(|p| p >= 85);
         let pct_label = match context_percent {
             Some(_) if over_limit => "100%+".to_owned(),
-            Some(p) => format!("{}%", p.min(100)),
+            Some(p) => {
+                let pct_s = format!("{}%", p.min(100));
+                match context_tokens {
+                    Some(tok) if tok > 0 => {
+                        let combined = format!("{} · {pct_s}", render::human(tok));
+                        let title_w = tr!("Контекст", "Context").width();
+                        if title_w + 1 + combined.width() <= inner_w {
+                            combined
+                        } else {
+                            pct_s
+                        }
+                    }
+                    _ => pct_s,
+                }
+            }
             None => "—".to_owned(),
         };
         let mut ctx_line = Line::of(

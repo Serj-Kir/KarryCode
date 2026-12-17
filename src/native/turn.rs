@@ -638,14 +638,18 @@ impl Agent<'_> {
                     .sum::<usize>())
             .div_ceil(4) as u32;
             self.screen.set_turn_model(&turn_provider.model);
+            let round_in = answer.usage.input.unwrap_or(input_tokens);
+            let round_out = answer.usage.output.unwrap_or(output_tokens);
             self.screen.record_reply_details(
-                answer.usage.input.unwrap_or(input_tokens),
-                answer.usage.output.unwrap_or(output_tokens),
+                round_in,
+                round_out,
                 answer.usage.cached,
                 answer.usage.reasoning,
                 answer.usage.input.is_none() || answer.usage.output.is_none(),
                 reply_started.elapsed().as_secs_f32(),
             );
+            self.screen
+                .set_actual_context_tokens(Some(round_in.saturating_add(round_out)));
             let native = !answer.calls.is_empty() && !chat_only;
             let mut reasoning = answer.reasoning.clone();
             let mut public_summary = answer.public_summary.clone();

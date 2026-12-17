@@ -448,8 +448,18 @@ pub(super) fn run(
             .map(|e| e.len().div_ceil(4) as u32)
             .fold(0u32, u32::saturating_add)
     });
-    let before_pct = (u64::from(before_tokens) * 100 / u64::from(input_limit)).min(100);
-    let target_pct = u64::from(TARGET_PERCENT).min(before_pct.saturating_sub(5).max(15));
+    let before_pct = if before_tokens == 0 {
+        0
+    } else {
+        (u64::from(before_tokens) * 100)
+            .div_ceil(u64::from(input_limit))
+            .clamp(1, 100)
+    };
+    let target_pct = if before_pct <= 2 {
+        before_pct
+    } else {
+        u64::from(TARGET_PERCENT).min(before_pct / 2).max(1)
+    };
     let kept = history.len().saturating_sub(plan.cut);
     let initial_parts = part_bytes(provider)
         .ok()
@@ -514,13 +524,20 @@ pub(super) fn run(
     );
     let after = estimate(history, wire);
     screen.set_input_estimate(after);
+    screen.set_actual_context_tokens(after);
     let after_tokens = after.unwrap_or_else(|| {
         history
             .iter()
             .map(|m| m.content.len().div_ceil(4) as u32)
             .fold(0u32, u32::saturating_add)
     });
-    let after_pct = (u64::from(after_tokens) * 100 / u64::from(input_limit)).min(100);
+    let after_pct = if after_tokens == 0 {
+        0
+    } else {
+        (u64::from(after_tokens) * 100)
+            .div_ceil(u64::from(input_limit))
+            .clamp(1, 100)
+    };
     screen.finish_compaction_banner(
         history,
         &provider.model,
@@ -545,11 +562,21 @@ pub(super) fn run(
     };
     if let (Some(before), Some(after)) = (before, after) {
         let saved = before.saturating_sub(after);
-        notice.push_str(&trf!(
-            " {before_pct}% → {after_pct}% (−{} ток).",
-            " {before_pct}% → {after_pct}% (−{} tok).",
-            ui::human_tokens(saved)
-        ));
+        if before_pct > after_pct {
+            notice.push_str(&trf!(
+                " {before_pct}% → {after_pct}% (−{} ток).",
+                " {before_pct}% → {after_pct}% (−{} tok).",
+                ui::human_tokens(saved)
+            ));
+        } else {
+            notice.push_str(&trf!(
+                " {} → {} (−{} ток).",
+                " {} → {} (−{} tok).",
+                ui::human_tokens(before),
+                ui::human_tokens(after),
+                ui::human_tokens(saved)
+            ));
+        }
     }
     screen.notice(&notice);
     Ok(Outcome::Compacted)

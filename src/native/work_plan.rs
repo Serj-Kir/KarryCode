@@ -154,17 +154,12 @@ impl WorkPlan {
                 let raw_id = extract_id(item);
                 let id = normalize_step_id(raw_id.as_deref(), idx, &mut ids);
                 let status = parse_status(&item["status"])?.unwrap_or(Status::Pending);
-                let evidence = item["evidence"].as_str().unwrap_or("").trim();
+                let evidence = extract_evidence(item);
                 ensure!(evidence.len() <= 1_000, "Step result is too long");
                 if planning {
                     ensure!(
                         status == Status::Pending && evidence.is_empty(),
                         "New plan steps start pending during /plan"
-                    );
-                } else if matches!(status, Status::Completed | Status::Blocked) {
-                    ensure!(
-                        !evidence.is_empty(),
-                        "Completed and blocked steps need an observed result or a blocker"
                     );
                 }
                 steps.push(Step {
@@ -172,7 +167,7 @@ impl WorkPlan {
                     title: title.to_owned(),
                     acceptance: acceptance.to_owned(),
                     status,
-                    evidence: evidence.to_owned(),
+                    evidence,
                     recheck: false,
                 });
             }
@@ -198,8 +193,11 @@ impl WorkPlan {
                     !planning,
                     "Update execution status after entering coding mode"
                 );
-                // Batch update if the model passes `steps: [{id, status, evidence}, ...]`
-                if let Some(batch) = action["steps"].as_array()
+                // Batch update if the model passes `steps`/`updates`/`tasks`: [{id, status, evidence}, ...]
+                if let Some(batch) = action["steps"]
+                    .as_array()
+                    .or_else(|| action["updates"].as_array())
+                    .or_else(|| action["tasks"].as_array())
                     && extract_id(action).is_none()
                 {
                     ensure!(
@@ -207,10 +205,28 @@ impl WorkPlan {
                         "Provide step 'id' and 'status', or a non-empty 'steps' array to update"
                     );
                     for item in batch {
-                        self.apply_single_update(item)?;
+                        self.apply_single_update(item, None)?;
                     }
                 } else {
-                    self.apply_single_update(action)?;
+                    self.apply_single_update(action, None)?;
+                }
+            }
+            Some("complete" | "finish" | "done") => {
+                ensure!(
+                    !planning,
+                    "Update execution status after entering coding mode"
+                );
+                if let Some(batch) = action["steps"]
+                    .as_array()
+                    .or_else(|| action["updates"].as_array())
+                    .or_else(|| action["tasks"].as_array())
+                    && extract_id(action).is_none()
+                {
+                    for item in batch {
+                        self.apply_single_update(item, Some(Status::Completed))?;
+                    }
+                } else {
+                    self.apply_single_update(action, Some(Status::Completed))?;
                 }
             }
             None if action["text"].is_string() && !self.approved && self.steps.is_empty() => {
@@ -228,36 +244,55 @@ impl WorkPlan {
         Ok(self.render())
     }
 
-    fn apply_single_update(&mut self, item: &Value) -> Result<()> {
-        let id = extract_id(item).context(
-            "Provide step 'id' for operation=update, or use operation=define with 'goal' and 'steps' to create a task list",
-        )?;
+    fn apply_single_update(&mut self, item: &Value, default_status: Option<Status>) -> Result<()> {
+        let id = extract_id(item)
+            .or_else(|| {
+                item["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .context(
+                "Provide step 'id' for operation=update, or use operation=define with 'goal' and 'steps' to create a task list",
+            )?;
         ensure!(
-            (1..=MAX_ID_BYTES).contains(&id.len()),
+            (1..=500).contains(&id.len()),
             "Step 'id' must contain 1–{MAX_ID_BYTES} bytes"
         );
         let status = parse_status(&item["status"])?
+            .or(default_status)
             .context("Provide step 'status' (pending, in_progress, completed, blocked)")?;
-        let evidence = item["evidence"].as_str().unwrap_or("").trim();
+        let evidence = extract_evidence(item);
         ensure!(evidence.len() <= 1_000, "Step result is too long");
-        ensure!(
-            !matches!(status, Status::Completed | Status::Blocked) || !evidence.is_empty(),
-            "Completed and blocked steps need an observed result or a blocker"
-        );
+        if self.approved && matches!(status, Status::Completed | Status::Blocked) {
+            ensure!(
+                !evidence.is_empty(),
+                "Completed and blocked steps need an observed result or a blocker"
+            );
+        }
         let target_idx = self
             .steps
             .iter()
-            .position(|step| step.id == id)
+            .position(|step| step.id == id || step.id.eq_ignore_ascii_case(&id))
             .or_else(|| {
                 id.parse::<usize>()
                     .ok()
                     .filter(|&n| n >= 1 && n <= self.steps.len())
                     .map(|n| n - 1)
             })
+            .or_else(|| {
+                let needle = id.to_lowercase();
+                self.steps
+                    .iter()
+                    .position(|step| step.title.to_lowercase() == needle)
+            })
             .context("Unknown plan step ID")?;
         let step = &mut self.steps[target_idx];
         step.status = status;
-        step.evidence = evidence.to_owned();
+        if !evidence.is_empty() || !matches!(status, Status::Completed | Status::Blocked) {
+            step.evidence = evidence;
+        }
         step.recheck = false;
         Ok(())
     }
@@ -300,6 +335,20 @@ impl WorkPlan {
         }
         serde_json::to_string(self).unwrap_or_default()
     }
+}
+
+fn extract_evidence(value: &Value) -> String {
+    for key in [
+        "evidence", "result", "note", "notes", "summary", "reason", "message",
+    ] {
+        if let Some(s) = value[key].as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    String::new()
 }
 
 fn extract_id(value: &Value) -> Option<String> {
@@ -360,12 +409,17 @@ fn parse_status(value: &Value) -> Result<Option<Status>> {
         return Ok(None);
     }
     if let Some(raw) = value.as_str() {
-        let norm = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        let norm = trimmed.to_lowercase().replace(['-', ' '], "_");
         let parsed = match norm.as_str() {
-            "pending" | "todo" | "open" | "not_started" => Status::Pending,
-            "in_progress" | "active" | "working" | "wip" | "running" => Status::InProgress,
-            "completed" | "complete" | "done" | "finished" => Status::Completed,
-            "blocked" | "stuck" | "failed" => Status::Blocked,
+            "pending" | "todo" | "open" | "not_started" | "ожидает" => Status::Pending,
+            "in_progress" | "active" | "working" | "wip" | "running" | "в_работе" => {
+                Status::InProgress
+            }
+            "completed" | "complete" | "done" | "finished" | "готово" | "выполнено" => {
+                Status::Completed
+            }
+            "blocked" | "stuck" | "failed" | "заблокировано" => Status::Blocked,
             _ => anyhow::bail!(
                 "Unknown step status '{raw}' (use pending, in_progress, completed, blocked)"
             ),
@@ -473,6 +527,13 @@ mod tests {
         )?;
         assert_eq!(plan.steps[0].status, Status::Completed);
         assert_eq!(plan.steps[2].status, Status::InProgress);
+
+        // Unapproved ad-hoc task list allows completing steps without evidence & by title
+        plan.apply(
+            &json!({"operation": "update", "id": "Second task", "status": "completed"}),
+            false,
+        )?;
+        assert_eq!(plan.steps[1].status, Status::Completed);
         Ok(())
     }
 }

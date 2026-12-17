@@ -140,6 +140,7 @@ pub(in crate::native) fn decode_dib(bytes: &[u8]) -> Result<DecodedImage> {
             "Clipboard image {width}×{height} exceeds the 16M pixel limit."
         )
     );
+    let clr_used = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
     ensure!(
         matches!(bit_count, 24 | 32) && matches!(compression, 0 | 3),
         "Unsupported DIB pixel format"
@@ -149,7 +150,12 @@ pub(in crate::native) fn decode_dib(bytes: &[u8]) -> Result<DecodedImage> {
     } else {
         0
     };
-    let pixel_offset = header_size + extra_masks;
+    let palette_bytes = if header_size == 40 && compression == 0 && clr_used <= 256 {
+        clr_used * 4
+    } else {
+        0
+    };
+    let pixel_offset = header_size + extra_masks + palette_bytes;
     let bpp = usize::from(bit_count / 8);
     let row_stride = (usize::try_from(width)? * bpp).div_ceil(4) * 4;
     let needed = row_stride
@@ -158,21 +164,75 @@ pub(in crate::native) fn decode_dib(bytes: &[u8]) -> Result<DecodedImage> {
         .context("DIB size overflow")?;
     ensure!(needed <= bytes.len(), "Truncated DIB pixel data");
 
+    // Parse optional BI_BITFIELDS RGBA masks (present in BITMAPINFOHEADER+12 or BITMAPV4/V5 headers).
+    let masks = if bpp == 4 && compression == 3 && bytes.len() >= 52 {
+        let r_mask = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+        let g_mask = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
+        let b_mask = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
+        let a_mask = if header_size >= 56 && bytes.len() >= 56 {
+            u32::from_le_bytes(bytes[52..56].try_into().unwrap())
+        } else {
+            0
+        };
+        if r_mask != 0 && g_mask != 0 && b_mask != 0 {
+            Some((r_mask, g_mask, b_mask, a_mask))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let extract = |word: u32, mask: u32| -> u8 {
+        if mask == 0 {
+            return 255;
+        }
+        let shift = mask.trailing_zeros();
+        let max = mask >> shift;
+        let val = (word & mask) >> shift;
+        if max == 0 {
+            0
+        } else if max == 255 {
+            val as u8
+        } else {
+            ((u64::from(val) * 255) / u64::from(max)) as u8
+        }
+    };
+
     let mut rgba = image::RgbaImage::new(width, height);
+    let mut any_nonzero_alpha = false;
     for y in 0..height {
         let src_y = if top_down { y } else { height - 1 - y } as usize;
         let row = &bytes[pixel_offset + src_y * row_stride..];
         for x in 0..width {
             let off = (x as usize) * bpp;
-            let b = row[off];
-            let g = row[off + 1];
-            let r = row[off + 2];
-            let a = if bpp == 4 && row[off + 3] != 0 {
-                row[off + 3]
+            let (r, g, b, a) = if let Some((rm, gm, bm, am)) = masks {
+                let px = u32::from_le_bytes(row[off..off + 4].try_into().unwrap());
+                let alpha = if am != 0 { extract(px, am) } else { 255 };
+                if am != 0 && alpha != 0 {
+                    any_nonzero_alpha = true;
+                }
+                (extract(px, rm), extract(px, gm), extract(px, bm), alpha)
             } else {
-                255
+                let b = row[off];
+                let g = row[off + 1];
+                let r = row[off + 2];
+                let a = if bpp == 4 {
+                    if row[off + 3] != 0 {
+                        any_nonzero_alpha = true;
+                    }
+                    row[off + 3]
+                } else {
+                    255
+                };
+                (r, g, b, a)
             };
             rgba.put_pixel(x, y, image::Rgba([r, g, b, a]));
+        }
+    }
+    // Many Windows apps (Snipping Tool, GDI) leave alpha byte = 0 for opaque 32-bit DIBs.
+    if bpp == 4 && !any_nonzero_alpha {
+        for px in rgba.pixels_mut() {
+            px[3] = 255;
         }
     }
     let mut png_bytes = Vec::new();
