@@ -21,6 +21,7 @@
 [![KarryCode demo showing installation, project selection, and a site preview](.github/media/demo.gif)](https://harzer228.github.io/KarryCode/demo/)
 
 The demo shows a PowerShell install, `/cd`, model selection, and a local site preview. It uses a test model and compresses waiting time. [Play with sound](https://harzer228.github.io/KarryCode/demo/) · [Смотреть на русском](https://harzer228.github.io/KarryCode/demo/ru.html)
+(Video is current as of KarryCode 1.3-beta.)
 
 ## Install
 
