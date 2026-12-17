@@ -471,6 +471,7 @@ pub(in crate::native) fn reveal_in_explorer(
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::process::{Command, Stdio};
+        let _ = select_file;
         let target = if clean.is_dir() {
             clean.as_path()
         } else {

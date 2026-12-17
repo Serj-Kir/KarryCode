@@ -918,6 +918,10 @@ mod tests {
         use std::sync::{Arc, mpsc};
         use std::time::{Duration, Instant};
 
+        if crate::platform::is_elevated()? {
+            return Ok(());
+        }
+
         let dir = tempfile::tempdir()?;
         let barrier = dir.path().join("go.flag");
         let cmd = {
@@ -1049,6 +1053,10 @@ mod tests {
         use crate::native::events::{CommandEvent, OpKey};
         use std::sync::{Arc, mpsc};
         use std::time::{Duration, Instant};
+
+        if crate::platform::is_elevated()? {
+            return Ok(());
+        }
 
         let dir = tempfile::tempdir()?;
         let key = OpKey {
