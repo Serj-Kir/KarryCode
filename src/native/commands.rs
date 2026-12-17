@@ -786,6 +786,7 @@ impl Agent<'_> {
                 let outcome = compact::run(
                     &mut self.screen,
                     &provider,
+                    directory,
                     &mut self.history,
                     &mut self.wire,
                     compact::Trigger::Manual,

@@ -117,6 +117,7 @@ impl<'a> Agent<'a> {
             ui::theme::Theme::load(profile.work.path())
         };
         screen.set_theme(theme);
+        screen.set_reply_metrics(state.settings.reply_metrics);
         if !recovery {
             let def_mode = state.settings.default_permission_mode;
             screen.set_default_permission_mode(def_mode);
@@ -817,6 +818,7 @@ impl<'a> Agent<'a> {
             self.tabs.set_busy(self.session_id, true);
             self.sync_tab_bar();
             self.screen.begin_turn(submitted_at);
+            self.screen.set_turn_model(&turn_provider.model);
 
             let outcome = self.run_turn(&turn_resolved, turn_mode, &label)?;
             self.handle_turn_outcome(turn_mode, &turn_provider, outcome)?;
@@ -940,12 +942,39 @@ impl<'a> Agent<'a> {
                 self.runtime.retire(bg.op_key);
                 self.tabs.set_busy(sid, false);
                 if let Some(tab) = self.tab_states.get_mut(&sid) {
+                    let elapsed = bg.reply_started.elapsed().as_secs_f32();
+                    let est_out = (reply.content.len()
+                        + reply
+                            .reasoning
+                            .as_deref()
+                            .map_or(0, str::len)
+                            .max(reply.raw_reasoning.len())
+                        + reply
+                            .calls
+                            .iter()
+                            .map(|call| call.arguments.len())
+                            .sum::<usize>())
+                    .div_ceil(4) as u32;
+                    let out_tok = reply.usage.output.unwrap_or(est_out);
+                    let bg_receipt = ui::Receipt {
+                        input: reply.usage.input.unwrap_or(bg.input_tokens),
+                        output: out_tok,
+                        cached: reply.usage.cached,
+                        reasoning: reply.usage.reasoning,
+                        estimated: reply.usage.input.is_none() || reply.usage.output.is_none(),
+                        duration: elapsed,
+                        speed: out_tok as f32 / elapsed.max(0.05),
+                        ttft: None,
+                        rounds: (bg.step + 1).min(usize::from(u16::MAX)) as u16,
+                        model: Some(bg.resolved.provider.model.clone()),
+                    };
                     let entry = tab.history.len();
                     tab.history.push(Message {
                         role: "assistant".into(),
                         content: reply.content.clone(),
                         reasoning: reply.reasoning.clone(),
                         public_summary: reply.public_summary.clone(),
+                        receipt: Some(bg_receipt),
                         ..Default::default()
                     });
                     if tab.planning && (!reply.content.trim().is_empty() || !tab.plan.is_empty()) {

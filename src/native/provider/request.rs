@@ -421,10 +421,11 @@ pub(in crate::native) fn prepare_work_request_with_extensions(
         )
     } else {
         messages.insert(0, json!({"role":"system","content":system}));
-        (
-            "chat/completions",
-            json!({"model":provider.model,"messages":messages,"stream":true}),
-        )
+        let mut body = json!({"model":provider.model,"messages":messages,"stream":true});
+        if super::http::stream_options_supported(&provider.connection.url) {
+            body["stream_options"] = json!({"include_usage": true});
+        }
+        ("chat/completions", body)
     };
     apply_reasoning(provider, &mut body)?;
     if !provider.chat_only {

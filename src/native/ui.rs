@@ -335,17 +335,110 @@ fn editor_width(character: char) -> usize {
     }
 }
 
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(super) struct Receipt {
-    input: u32,
-    output: u32,
-    estimated: bool,
-    duration: f32,
-    speed: f32,
-    ttft: Option<f32>,
+fn is_zero_u16(n: &u16) -> bool {
+    *n == 0
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct Receipt {
+    pub(super) input: u32,
+    pub(super) output: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cached: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) reasoning: Option<u32>,
+    pub(super) estimated: bool,
+    pub(super) duration: f32,
+    pub(super) speed: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ttft: Option<f32>,
+    #[serde(skip_serializing_if = "is_zero_u16")]
+    pub(super) rounds: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) model: Option<String>,
+}
+
+pub(super) fn human_tokens(tokens: u32) -> String {
+    render::human(tokens)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompactionPhase {
+    Summarizing,
+    Applying,
+    Done { after_tokens: u32, after_pct: u64 },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CompactionBanner {
+    trigger: super::compact::Trigger,
+    before_tokens: u32,
+    before_pct: u64,
+    target_pct: u64,
+    #[allow(dead_code)]
+    input_limit: u32,
+    cut_messages: usize,
+    kept_messages: usize,
+    part: usize,
+    total_parts: usize,
+    streamed_bytes: usize,
+    phase: CompactionPhase,
+    started: Instant,
+}
+
+impl CompactionBanner {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start(
+        trigger: super::compact::Trigger,
+        before_tokens: u32,
+        before_pct: u64,
+        target_pct: u64,
+        input_limit: u32,
+        cut_messages: usize,
+        kept_messages: usize,
+        total_parts: usize,
+    ) -> Self {
+        Self {
+            trigger,
+            before_tokens,
+            before_pct: before_pct.min(100),
+            target_pct: target_pct.min(100),
+            input_limit: input_limit.max(1),
+            cut_messages,
+            kept_messages,
+            part: 1,
+            total_parts: total_parts.max(1),
+            streamed_bytes: 0,
+            phase: CompactionPhase::Summarizing,
+            started: Instant::now(),
+        }
+    }
+
+    fn progress_fraction(&self) -> f32 {
+        match self.phase {
+            CompactionPhase::Done { .. } => 1.0,
+            CompactionPhase::Applying => 0.96,
+            CompactionPhase::Summarizing => {
+                let total = self.total_parts.max(1) as f32;
+                let done_parts = self.part.saturating_sub(1).min(self.total_parts) as f32;
+                let elapsed = self.started.elapsed().as_secs_f32();
+                let time_frac = 1.0 - (-elapsed / 6.0).exp();
+                let stream_frac = 1.0 - (-(self.streamed_bytes as f32) / 1400.0).exp();
+                let in_part = (0.28 * time_frac + 0.72 * stream_frac).clamp(0.06, 0.94);
+                ((done_parts + in_part) / total * 0.92).clamp(0.05, 0.92)
+            }
+        }
+    }
+}
+
+struct ChatTasksRendered {
+    lines: Vec<Line>,
+    toggle_span: Option<(usize, usize)>,
+    open_span: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Default)]
 struct Stats {
     tin: u32,
     tout: u32,
@@ -353,11 +446,15 @@ struct Stats {
     last: Option<Receipt>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Turn {
     started: Instant,
     input: u32,
     output: u32,
+    cached: u32,
+    reasoning: u32,
+    rounds: u16,
+    model: Option<String>,
     estimated: bool,
     first: Option<Instant>,
     request_seconds: f32,
@@ -370,6 +467,8 @@ struct CacheKey {
     messages: usize,
     bytes: usize,
     summary_bytes: usize,
+    receipts_sig: u64,
+    reply_metrics: super::settings::ReplyMetricsMode,
     details_version: u64,
     commands_version: u64,
     session_key: u128,
@@ -542,6 +641,7 @@ pub struct Screen {
     saved_draft: Option<Draft>,
     notice: Notice,
     probe_status: Option<String>,
+    compaction: Option<CompactionBanner>,
     scroll: usize,
     scroll_anchor: Option<(usize, usize)>,
     details: details::Details,
@@ -590,6 +690,8 @@ pub struct Screen {
     pending_questions: Option<(super::questions::Questions, bool)>,
     overview_wanted: bool,
     overview: overview::OverviewData,
+    workspace_fold: overview::WorkspaceFold,
+    chat_tasks_expanded: Option<bool>,
     explorer_root: std::path::PathBuf,
     explorer_expanded: std::collections::BTreeSet<String>,
     mentions: Vec<MentionSource>,
@@ -603,6 +705,7 @@ pub struct Screen {
     permission_mode: super::permissions::Mode,
     default_permission_mode: super::permissions::Mode,
     default_permission_dirty: bool,
+    reply_metrics: super::settings::ReplyMetricsMode,
     dialog_mode: DialogMode,
     recovery: bool,
     temporary: bool,
@@ -735,6 +838,7 @@ impl Screen {
             saved_draft: None,
             notice: Notice::default(),
             probe_status: None,
+            compaction: None,
             scroll: 0,
             scroll_anchor: None,
             details: details::Details::default(),
@@ -783,6 +887,8 @@ impl Screen {
             pending_questions: None,
             overview_wanted: true,
             overview: overview::OverviewData::default(),
+            workspace_fold: overview::WorkspaceFold::Auto,
+            chat_tasks_expanded: None,
             explorer_root: std::path::PathBuf::new(),
             explorer_expanded: std::collections::BTreeSet::new(),
             mentions: Vec::new(),
@@ -796,6 +902,7 @@ impl Screen {
             permission_mode: Default::default(),
             default_permission_mode: Default::default(),
             default_permission_dirty: false,
+            reply_metrics: Default::default(),
             dialog_mode: DialogMode::Agent,
             recovery: false,
             temporary: false,
@@ -1552,6 +1659,8 @@ impl Screen {
         self.panel_hover = None;
         self.background.clear();
         self.change_log.clear();
+        self.workspace_fold = overview::WorkspaceFold::Auto;
+        self.chat_tasks_expanded = None;
     }
 
     pub(super) fn record_applied_batch(&mut self, undo: &super::changes::Batch) {
@@ -2595,18 +2704,37 @@ impl Screen {
         )
     }
 
+    pub(super) fn set_reply_metrics(&mut self, mode: super::settings::ReplyMetricsMode) {
+        if self.reply_metrics != mode {
+            self.reply_metrics = mode;
+            self.cache = None;
+        }
+    }
+
     pub(super) fn begin_turn(&mut self, started: Instant) {
         self.notice.clear();
         self.turn = Some(Turn {
             started,
             input: 0,
             output: 0,
+            cached: 0,
+            reasoning: 0,
+            rounds: 0,
+            model: None,
             estimated: false,
             first: None,
             request_seconds: 0.0,
             writing: false,
             mode: self.dialog_mode,
         });
+    }
+
+    pub(super) fn set_turn_model(&mut self, model: &str) {
+        if let Some(turn) = &mut self.turn
+            && !model.is_empty()
+        {
+            turn.model = Some(model.to_owned());
+        }
     }
 
     pub(super) fn track(&mut self, output: &str, reasoning: &str) {
@@ -2619,9 +2747,24 @@ impl Screen {
     }
 
     pub(super) fn record_reply(&mut self, input: u32, output: u32, estimated: bool, elapsed: f32) {
+        self.record_reply_details(input, output, None, None, estimated, elapsed);
+    }
+
+    pub(super) fn record_reply_details(
+        &mut self,
+        input: u32,
+        output: u32,
+        cached: Option<u32>,
+        reasoning: Option<u32>,
+        estimated: bool,
+        elapsed: f32,
+    ) {
         if let Some(turn) = &mut self.turn {
             turn.input = turn.input.saturating_add(input);
             turn.output = turn.output.saturating_add(output);
+            turn.cached = turn.cached.saturating_add(cached.unwrap_or(0));
+            turn.reasoning = turn.reasoning.saturating_add(reasoning.unwrap_or(0));
+            turn.rounds = turn.rounds.saturating_add(1);
             turn.estimated |= estimated;
             turn.request_seconds += elapsed;
             turn.writing = false;
@@ -2641,12 +2784,16 @@ impl Screen {
         let receipt = Receipt {
             input: turn.input,
             output: turn.output,
+            cached: (turn.cached > 0).then_some(turn.cached),
+            reasoning: (turn.reasoning > 0).then_some(turn.reasoning),
             estimated: turn.estimated,
             duration,
             speed,
             ttft,
+            rounds: turn.rounds,
+            model: turn.model,
         };
-        self.stats.last = Some(receipt);
+        self.stats.last = Some(receipt.clone());
         Some(receipt)
     }
 
@@ -3009,7 +3156,8 @@ impl Screen {
             MouseEventKind::Down(MouseButton::Right) => {
                 if let Some((_, _, target)) = self.hits.hit(mouse.column, mouse.row) {
                     match target.clone() {
-                        input::HitTarget::OverviewFolder => {
+                        input::HitTarget::OverviewFolder
+                        | input::HitTarget::OverviewToggleWorkspace => {
                             return Some(input::HitTarget::OverviewContextMenu {
                                 rel: None,
                                 is_dir: true,
@@ -3270,6 +3418,31 @@ impl Screen {
                 Ok(None)
             }
             input::HitTarget::OverviewFolder => Ok(Some("/cd".into())),
+            input::HitTarget::OverviewToggleWorkspace => {
+                let currently_collapsed = self
+                    .layout
+                    .rail
+                    .map(|r| {
+                        overview::plan_rail(r.h, &self.overview, self.workspace_fold)
+                            .workspace_collapsed
+                    })
+                    .unwrap_or(self.workspace_fold == overview::WorkspaceFold::ManualCollapsed);
+                self.workspace_fold = if currently_collapsed {
+                    overview::WorkspaceFold::ManualExpanded
+                } else {
+                    overview::WorkspaceFold::ManualCollapsed
+                };
+                self.hits.invalidate();
+                Ok(None)
+            }
+            input::HitTarget::ToggleChatTasks => {
+                let auto_expand = self.overview.steps.len() <= 4;
+                let current = self.chat_tasks_expanded.unwrap_or(auto_expand);
+                self.chat_tasks_expanded = Some(!current);
+                self.hits.invalidate();
+                Ok(None)
+            }
+            input::HitTarget::CancelCompaction => Ok(None),
             input::HitTarget::OverviewToggleDir(rel) => {
                 if !self.explorer_expanded.remove(&rel) {
                     self.explorer_expanded.insert(rel);
@@ -4956,6 +5129,7 @@ impl Screen {
             || self.background.is_empty()
             || self.picker.open
             || self.pending_questions.is_some()
+            || self.compaction.is_some()
             || !self.menu(directory).is_empty()
         {
             return Ok(false);
@@ -5379,8 +5553,63 @@ impl Screen {
         } else {
             None
         };
+        // Pre-plan right Overview rail so Tasks overflow into the chat dock stays in sync
+        // on the exact same frame with zero duplication.
+        if frame.rail.is_some() {
+            self.ensure_explorer_loaded(directory);
+        }
+        let rail_plan = frame
+            .rail
+            .map(|r| overview::plan_rail(r.h, &self.overview, self.workspace_fold));
+        let tasks_overflow_to_chat = !self.overview.steps.is_empty()
+            && self.compaction.is_none()
+            && rail_plan.is_none_or(|p| p.tasks_overflow);
+
+        let compaction_band = if self.compaction.is_some() {
+            if hist_h >= 6 {
+                hist_h -= 2;
+                Some((hist_y + hist_h, 2usize))
+            } else if hist_h >= 2 {
+                hist_h -= 1;
+                Some((hist_y + hist_h, 1usize))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let chat_tasks_band = if tasks_overflow_to_chat && hist_h >= 2 {
+            let total = self.overview.steps.len();
+            let auto_expand = total <= 4 && hist_h >= 10;
+            let expanded = self.chat_tasks_expanded.unwrap_or(auto_expand) && hist_h >= 8;
+            let wanted = if !expanded {
+                1usize
+            } else if total <= 4 {
+                1 + total
+            } else {
+                5usize
+            };
+            let rows = wanted.min(hist_h.saturating_sub(2).max(1));
+            hist_h -= rows;
+            Some((hist_y + hist_h, rows, expanded))
+        } else {
+            None
+        };
 
         if hist_h > 0 && hist_w > 0 {
+            let receipts_sig = history
+                .iter()
+                .enumerate()
+                .fold(0u64, |acc, (idx, message)| match &message.receipt {
+                    Some(r) => {
+                        acc.wrapping_mul(0x100000001b3)
+                            .wrapping_add((idx as u64) + 1)
+                            ^ (u64::from(r.input) << 32)
+                            ^ u64::from(r.output)
+                            ^ u64::from(r.duration.to_bits())
+                    }
+                    None => acc,
+                });
             let key = CacheKey {
                 messages: history.len(),
                 bytes: history.iter().map(|message| message.content.len()).sum(),
@@ -5393,6 +5622,8 @@ impl Screen {
                             .map_or(0, |summary| summary.len())
                     })
                     .sum(),
+                receipts_sig,
+                reply_metrics: self.reply_metrics,
                 details_version: self.details.version(),
                 commands_version: self.commands_version,
                 session_key: self.session_key,
@@ -5400,13 +5631,14 @@ impl Screen {
                 width: hist_w,
             };
             if self.cache.as_ref().map(|cache| &cache.key) != Some(&key) {
-                let (rows, last_details, last_summary) = details::render_history(
+                let (rows, last_details, last_summary) = details::render_history_with_metrics(
                     history,
                     hist_w,
                     self.session_key,
                     &self.details,
                     &self.commands,
                     self.history_focus.as_ref(),
+                    self.reply_metrics,
                 );
                 self.cache = Some(Cache {
                     key,
@@ -5563,6 +5795,16 @@ impl Screen {
             }
         }
 
+        if let Some((y, rows)) = compaction_band
+            && let Some(banner) = self.compaction.clone()
+        {
+            self.draw_compaction_banner(hist_x, y, hist_w, rows, &banner)?;
+        }
+
+        if let Some((y, rows, expanded)) = chat_tasks_band {
+            self.draw_chat_tasks_dock(hist_x, y, hist_w, rows, expanded)?;
+        }
+
         if let Some(y) = queued_y
             && let Some(queued) = &self.queued
         {
@@ -5633,11 +5875,11 @@ impl Screen {
         // Right overview rail on wide screens (>= 100 cols)
         let (live_ctx_pct, live_ctx_over) = self.live_context_usage(directory);
         if let Some(rail) = frame.rail {
-            self.ensure_explorer_loaded(directory);
             overview::draw_rail(
                 &mut self.frame_out,
                 rail,
                 &self.overview,
+                rail_plan.unwrap_or_default(),
                 live_ctx_pct,
                 live_ctx_over,
                 self.hovered_id,
@@ -6162,7 +6404,12 @@ impl Screen {
                 Style::fg(render::BRAND),
             );
         }
-        if self.turn.map_or(self.dialog_mode, |turn| turn.mode) == DialogMode::Chat {
+        if self
+            .turn
+            .as_ref()
+            .map_or(self.dialog_mode, |turn| turn.mode)
+            == DialogMode::Chat
+        {
             line.push(format!(" · {}", DialogMode::Chat.label()), Style::dim());
         }
         line
@@ -6256,7 +6503,7 @@ impl Screen {
 
     fn spinner_line(&self, width: usize) -> Line {
         let frame = render::SPIN[(self.tick / 2) % render::SPIN.len()];
-        let Some(turn) = self.turn else {
+        let Some(turn) = &self.turn else {
             return Line::of(tr!("  Думаю…", "  Thinking…"), Style::brand());
         };
         let elapsed = render::dur(turn.started.elapsed().as_secs());
@@ -6352,12 +6599,14 @@ impl Screen {
                 tr!("скорость", "speed"),
                 self.stats
                     .last
+                    .as_ref()
                     .map_or("—".into(), |reply| format!("{:.0} tok/s", reply.speed)),
             ),
             (
                 tr!("последний", "last"),
                 self.stats
                     .last
+                    .as_ref()
                     .map_or("—".into(), |reply| format!("{:.1}s", reply.duration)),
             ),
             (
@@ -6368,6 +6617,7 @@ impl Screen {
             (
                 tr!("диалог", "conversation"),
                 self.turn
+                    .as_ref()
                     .map_or(self.dialog_mode, |turn| turn.mode)
                     .label()
                     .into(),
@@ -7624,6 +7874,689 @@ impl Screen {
             .map_err(|_| anyhow::anyhow!(tr!("Инструмент остановился", "Tool worker stopped")))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn wait_for_compaction<T: Send>(
+        &mut self,
+        history: &[Message],
+        model: &str,
+        directory: &Path,
+        banner: CompactionBanner,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress_rx: std::sync::mpsc::Receiver<super::compact::CompactEvent>,
+        delta_rx: std::sync::mpsc::Receiver<super::provider::Delta>,
+        worker: std::thread::ScopedJoinHandle<'_, T>,
+    ) -> Result<T> {
+        if self.headless.is_some() {
+            return worker.join().map_err(|_| {
+                anyhow::anyhow!(tr!("Сжатие остановилось", "Compaction worker stopped"))
+            });
+        }
+        self.compaction = Some(banner);
+        self.draw(history, None, model, directory)?;
+        let mut last_draw = Instant::now();
+        while !worker.is_finished() {
+            let mut dirty = false;
+            while let Ok(ev) = progress_rx.try_recv() {
+                if let Some(b) = &mut self.compaction {
+                    match ev {
+                        super::compact::CompactEvent::PartStarted { index, total } => {
+                            b.part = index;
+                            b.total_parts = total.max(1);
+                            b.streamed_bytes = 0;
+                            b.phase = CompactionPhase::Summarizing;
+                        }
+                        super::compact::CompactEvent::Applying => {
+                            b.phase = CompactionPhase::Applying;
+                        }
+                    }
+                }
+                dirty = true;
+            }
+            while let Ok(delta) = delta_rx.try_recv() {
+                let bytes = match &delta {
+                    super::provider::Delta::Content(s) | super::provider::Delta::Reasoning(s) => {
+                        s.len()
+                    }
+                };
+                if let Some(b) = &mut self.compaction {
+                    b.streamed_bytes = b.streamed_bytes.saturating_add(bytes);
+                }
+                dirty = true;
+            }
+            if event::poll(Duration::from_millis(45))? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Release => {
+                        if key.code == KeyCode::Esc {
+                            self.escape.held = false;
+                        }
+                    }
+                    Event::Key(key) => {
+                        let key = normalize_key(key);
+                        if key.code == KeyCode::Esc
+                            || (key.code == KeyCode::Char('c')
+                                && key.modifiers == KeyModifiers::CONTROL)
+                        {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            dirty = true;
+                        }
+                    }
+                    Event::Mouse(mouse) => match mouse.kind {
+                        MouseEventKind::Moved => {
+                            if self.update_hover(mouse.column, mouse.row) {
+                                dirty = true;
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            self.hits.mouse_down(mouse.column, mouse.row);
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            self.hits.mouse_drag(mouse.column, mouse.row);
+                        }
+                        MouseEventKind::Up(MouseButton::Left)
+                            if self.hits.mouse_up(mouse.column, mouse.row)
+                                == Some(input::HitTarget::CancelCompaction) =>
+                        {
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            dirty = true;
+                        }
+                        _ => {}
+                    },
+                    Event::Resize(_, _) => {
+                        self.hits.invalidate();
+                        dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            if dirty || last_draw.elapsed() >= Duration::from_millis(85) {
+                self.tick = self.tick.wrapping_add(1);
+                self.draw(history, None, model, directory)?;
+                last_draw = Instant::now();
+            }
+        }
+        worker
+            .join()
+            .map_err(|_| anyhow::anyhow!(tr!("Сжатие остановилось", "Compaction worker stopped")))
+    }
+
+    pub(super) fn finish_compaction_banner(
+        &mut self,
+        history: &[Message],
+        model: &str,
+        directory: &Path,
+        after_tokens: u32,
+        after_pct: u64,
+        auto: bool,
+    ) -> Result<()> {
+        if self.headless.is_some() {
+            self.compaction = None;
+            return Ok(());
+        }
+        if let Some(banner) = &mut self.compaction {
+            banner.phase = CompactionPhase::Done {
+                after_tokens,
+                after_pct,
+            };
+        }
+        self.draw(history, None, model, directory)?;
+        let hold = Duration::from_millis(if auto { 550 } else { 1050 });
+        let until = Instant::now() + hold;
+        while Instant::now() < until {
+            let slice = until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(40));
+            if event::poll(slice)? {
+                // Leave the user's key/click in the queue and dismiss the beat immediately.
+                break;
+            }
+        }
+        self.compaction = None;
+        Ok(())
+    }
+
+    pub(super) fn clear_compaction_banner(&mut self) {
+        self.compaction = None;
+    }
+
+    fn format_compaction_lines(
+        banner: &CompactionBanner,
+        tick: usize,
+        width: usize,
+        rows: usize,
+        cancel_hovered: bool,
+    ) -> (Vec<Line>, Option<(usize, usize)>) {
+        let surf = Style::plain().with_bg(render::SURFACE);
+        let fg = Style::fg(render::FG).with_bg(render::SURFACE);
+        let dim = Style::dim().with_bg(render::SURFACE);
+        let brand = Style::brand().with_bg(render::SURFACE);
+        let add = Style::fg(render::ADD).with_bg(render::SURFACE);
+        let warn = Style::fg(render::WARN).with_bg(render::SURFACE);
+        let track = Style::fg(render::LINE).with_bg(render::SURFACE);
+
+        let is_done = matches!(banner.phase, CompactionPhase::Done { .. });
+        let bar_accent = if is_done { add } else { brand };
+        let elapsed = format!(
+            "{:.1}{}",
+            banner.started.elapsed().as_secs_f32().max(0.1),
+            tr!("с", "s")
+        );
+
+        if rows <= 1 {
+            let mut line = Line::of("┃ ", bar_accent.bold());
+            let mut cancel_span = None;
+            if let CompactionPhase::Done {
+                after_tokens,
+                after_pct,
+            } = banner.phase
+            {
+                let saved = banner.before_tokens.saturating_sub(after_tokens);
+                line.push("✓ ", add.bold());
+                line.push(
+                    trf!(
+                        "Сжато {}%→{}% · −{} ток",
+                        "Compacted {}%→{}% · −{} tok",
+                        banner.before_pct,
+                        after_pct,
+                        render::human(saved)
+                    ),
+                    add,
+                );
+            } else {
+                let spin = render::SPIN[(tick / 2) % render::SPIN.len()];
+                line.push(spin, brand.bold());
+                line.push(" ", surf);
+                let part_txt = if banner.total_parts > 1 {
+                    format!(" {}/{}", banner.part, banner.total_parts)
+                } else {
+                    String::new()
+                };
+                line.push(
+                    trf!(
+                        "Сжатие {}%→~{}%{} · {elapsed}",
+                        "Compacting {}%→~{}%{} · {elapsed}",
+                        banner.before_pct,
+                        banner.target_pct,
+                        part_txt
+                    ),
+                    fg,
+                );
+                let cancel_label = " Esc × ";
+                let cw = cancel_label.width();
+                if width > cw + 12 {
+                    let target = width.saturating_sub(cw);
+                    if line.width() > target {
+                        line = line.truncate(target.saturating_sub(1));
+                        line.push("…", dim);
+                    }
+                    line.pad_to(target, surf);
+                    let x0 = line.width();
+                    let style = if cancel_hovered {
+                        Style::fg(render::BG).with_bg(render::WARN).bold()
+                    } else {
+                        dim
+                    };
+                    line.push(cancel_label, style);
+                    cancel_span = Some((x0, cw));
+                }
+            }
+            line = line.truncate(width);
+            line.pad_to(width, surf);
+            return (vec![line], cancel_span);
+        }
+
+        // Row 1: Spinner / ✓ · Title · message count · part · elapsed · [Esc ×]
+        let mut row1 = Line::of("┃ ", bar_accent.bold());
+        let mut cancel_span = None;
+        if is_done {
+            row1.push("✓ ", add.bold());
+            row1.push(tr!("Контекст сжат", "Context compacted"), add.bold());
+            row1.push(
+                trf!(
+                    " · {} сообщ. → сводка · сохранено {}",
+                    " · {} msgs → summary · {} kept",
+                    banner.cut_messages,
+                    banner.kept_messages
+                ),
+                dim,
+            );
+            let right = format!(" {elapsed} ");
+            let rw = right.width();
+            if width > rw + 16 {
+                let target = width.saturating_sub(rw);
+                if row1.width() > target {
+                    row1 = row1.truncate(target.saturating_sub(1));
+                    row1.push("…", dim);
+                }
+                row1.pad_to(target, surf);
+                row1.push(right, dim);
+            }
+        } else {
+            let spin = render::SPIN[(tick / 2) % render::SPIN.len()];
+            row1.push(spin, brand.bold());
+            row1.push(" ", surf);
+            let title = match banner.trigger {
+                super::compact::Trigger::Auto => {
+                    tr!("Авто-сжатие контекста", "Auto-compacting context")
+                }
+                super::compact::Trigger::Manual => {
+                    tr!("Сжатие контекста", "Compacting context")
+                }
+            };
+            row1.push(title, fg.bold());
+            let stage_note = if banner.phase == CompactionPhase::Applying {
+                tr!(" · применяю…", " · applying…").to_owned()
+            } else if banner.total_parts > 1 {
+                trf!(
+                    " · {} сообщ. · часть {}/{}",
+                    " · {} msgs · part {}/{}",
+                    banner.cut_messages,
+                    banner.part,
+                    banner.total_parts
+                )
+            } else {
+                trf!(
+                    " · {} сообщ. → сводка",
+                    " · {} msgs → summary",
+                    banner.cut_messages
+                )
+            };
+            row1.push(stage_note, dim);
+
+            let cancel_label = " Esc × ";
+            let right_time = format!(" {elapsed} ");
+            let right_total = right_time.width() + cancel_label.width();
+            if width > right_total + 18 {
+                let target = width.saturating_sub(right_total);
+                if row1.width() > target {
+                    row1 = row1.truncate(target.saturating_sub(1));
+                    row1.push("…", dim);
+                }
+                row1.pad_to(target, surf);
+                row1.push(right_time, dim);
+                let x0 = row1.width();
+                let c_style = if cancel_hovered {
+                    Style::fg(render::BG).with_bg(render::WARN).bold()
+                } else {
+                    dim
+                };
+                row1.push(cancel_label, c_style);
+                cancel_span = Some((x0, cancel_label.width()));
+            }
+        }
+        row1 = row1.truncate(width);
+        row1.pad_to(width, surf);
+
+        // Row 2: Shrinking context progress bar + live percentage / token delta
+        let mut row2 = Line::of("┃   ", bar_accent);
+        let bar_w = width.saturating_sub(42).clamp(10, 26);
+        match banner.phase {
+            CompactionPhase::Done {
+                after_tokens,
+                after_pct,
+            } => {
+                let saved = banner.before_tokens.saturating_sub(after_tokens);
+                row2.push(format!("{}%", banner.before_pct), dim);
+                row2.push(" → ", dim);
+                row2.push(format!("{after_pct}%  "), add.bold());
+                let (full, half) = overview::context_bar_steps(Some(after_pct), bar_w);
+                if full > 0 {
+                    row2.push("━".repeat(full), add);
+                }
+                if half {
+                    row2.push("╸", add);
+                }
+                let empty = bar_w.saturating_sub(full + usize::from(half));
+                if empty > 0 {
+                    row2.push("─".repeat(empty), track);
+                }
+                row2.push("  ", surf);
+                if saved > 0 {
+                    row2.push(trf!("−{} ток", "−{} tok", render::human(saved)), add.bold());
+                    row2.push(
+                        trf!(" ({} ток)", " ({} tok)", render::human(after_tokens)),
+                        dim,
+                    );
+                } else {
+                    row2.push(trf!("{} ток", "{} tok", render::human(after_tokens)), dim);
+                }
+            }
+            CompactionPhase::Summarizing | CompactionPhase::Applying => {
+                let frac = banner.progress_fraction();
+                let before_f = banner.before_pct as f32;
+                let target_f = banner.target_pct.min(banner.before_pct) as f32;
+                let cur_pct = (before_f - (before_f - target_f) * frac).round() as u64;
+                let cur_fill = ((cur_pct.min(100) as usize * bar_w) / 100).clamp(1, bar_w);
+                let orig_fill =
+                    ((banner.before_pct.min(100) as usize * bar_w) / 100).clamp(cur_fill, bar_w);
+                let fill_style = if cur_pct >= 75 { warn } else { brand };
+
+                row2.push(
+                    format!("{}%", banner.before_pct),
+                    if banner.before_pct >= 85 { warn } else { dim },
+                );
+                row2.push(" → ", dim);
+                row2.push(format!("~{}%  ", banner.target_pct), brand);
+
+                // Filled shrinking portion + animated inward compression shimmer
+                let solid = cur_fill.saturating_sub(1);
+                if solid > 0 {
+                    row2.push("━".repeat(solid), fill_style);
+                }
+                let edge_glyph = ["▓", "▒", "░", "▒"][(tick / 2) % 4];
+                row2.push(edge_glyph, brand.bold());
+
+                // Newly freed ghost zone with subtle inward wave
+                let ghost = orig_fill.saturating_sub(cur_fill);
+                if ghost > 0 {
+                    let wave = ghost.saturating_sub(1 + (tick / 2) % ghost.max(1));
+                    for idx in 0..ghost {
+                        if idx == wave {
+                            row2.push("◂", add);
+                        } else {
+                            row2.push("┄", add);
+                        }
+                    }
+                }
+                let empty = bar_w.saturating_sub(orig_fill);
+                if empty > 0 {
+                    row2.push("─".repeat(empty), track);
+                }
+
+                row2.push("  ", surf);
+                let pct_done = (frac * 100.0).round() as u64;
+                row2.push(format!("{pct_done}%"), fg);
+                row2.push(
+                    trf!(
+                        " · {} ток",
+                        " · {} tok",
+                        render::human(banner.before_tokens)
+                    ),
+                    dim,
+                );
+            }
+        }
+        row2 = row2.truncate(width);
+        row2.pad_to(width, surf);
+        (vec![row1, row2], cancel_span)
+    }
+
+    fn draw_compaction_banner(
+        &mut self,
+        x: usize,
+        y: usize,
+        width: usize,
+        rows: usize,
+        banner: &CompactionBanner,
+    ) -> io::Result<()> {
+        if width < 8 || rows == 0 {
+            return Ok(());
+        }
+        let cancel_hovered = self.is_hovered(1031);
+        let (lines, cancel_span) =
+            Self::format_compaction_lines(banner, self.tick, width, rows, cancel_hovered);
+        for (i, line) in lines.iter().enumerate() {
+            put_line(&mut self.frame_out, x, y + i, line, width)?;
+        }
+        if let Some((cx, cw)) = cancel_span {
+            self.hits.push(
+                layout::Rect::new((x + cx) as u16, y as u16, cw as u16, 1),
+                1031,
+                input::HitTarget::CancelCompaction,
+            );
+        }
+        Ok(())
+    }
+
+    fn format_chat_tasks_lines(
+        steps: &[super::work_plan::StepSummary],
+        width: usize,
+        rows: usize,
+        expanded: bool,
+        toggle_hovered: bool,
+        open_hovered: bool,
+    ) -> ChatTasksRendered {
+        let surf = Style::plain().with_bg(render::SURFACE);
+        let fg = Style::fg(render::FG).with_bg(render::SURFACE);
+        let dim = Style::dim().with_bg(render::SURFACE);
+        let brand = Style::brand().with_bg(render::SURFACE);
+        let add = Style::fg(render::ADD).with_bg(render::SURFACE);
+        let track = Style::fg(render::LINE).with_bg(render::SURFACE);
+        let hover_brand = Style::brand().with_bg(render::CHIP_BG).bold();
+        let hover_inv = Style::fg(render::BG).with_bg(render::BRAND).bold();
+
+        let total = steps.len();
+        let done = steps.iter().filter(|s| s.done).count();
+        let active_idx = steps
+            .iter()
+            .position(|s| s.active)
+            .or_else(|| steps.iter().position(|s| !s.done))
+            .unwrap_or(total.saturating_sub(1));
+
+        let open_label = " /tasks ";
+        let open_w = open_label.width();
+        let fold_glyph = if expanded && rows > 1 {
+            " ▾ "
+        } else {
+            " ▸ "
+        };
+        let fold_w = fold_glyph.width();
+
+        if !expanded || rows <= 1 {
+            let mut line = Line::of("┃ ", brand.bold());
+            let (glyph, g_style, cur_title) = if done == total {
+                (
+                    "✓",
+                    add.bold(),
+                    tr!("Все задачи выполнены", "All tasks done").to_owned(),
+                )
+            } else {
+                let st = &steps[active_idx];
+                (
+                    if st.active { "◉" } else { "○" },
+                    if st.active { brand.bold() } else { dim },
+                    st.title.clone(),
+                )
+            };
+            line.push(glyph, g_style);
+            line.push(" ", surf);
+            line.push(
+                trf!("Задачи {done}/{total}", "Tasks {done}/{total}"),
+                if toggle_hovered {
+                    hover_brand
+                } else {
+                    fg.bold()
+                },
+            );
+            // Mini progress bar when wide enough
+            if width >= 46 {
+                line.push("  ", surf);
+                let segs = 6usize;
+                let filled = (done * segs).div_ceil(total.max(1)).min(segs);
+                if filled > 0 {
+                    line.push("━".repeat(filled), add);
+                }
+                if segs > filled {
+                    line.push("─".repeat(segs - filled), track);
+                }
+            }
+            let right_w = fold_w + open_w;
+            let title_room = width.saturating_sub(line.width() + right_w + 3);
+            if title_room >= 8 {
+                line.push("  ", surf);
+                line.push(clip(&cur_title, title_room), fg);
+            }
+            let mut toggle_span = None;
+            let mut open_span = None;
+            if width > right_w + 10 {
+                let target = width.saturating_sub(right_w);
+                line = line.truncate(target);
+                line.pad_to(target, surf);
+                toggle_span = Some((0, target + fold_w));
+                line.push(fold_glyph, if toggle_hovered { hover_brand } else { dim });
+                let ox = line.width();
+                line.push(open_label, if open_hovered { hover_inv } else { brand });
+                open_span = Some((ox, open_w));
+            }
+            line = line.truncate(width);
+            line.pad_to(width, surf);
+            return ChatTasksRendered {
+                lines: vec![line],
+                toggle_span,
+                open_span,
+            };
+        }
+
+        // Expanded compact card (header + up to 3–4 steps, strictly <= 5 rows)
+        let mut out_lines = Vec::with_capacity(rows);
+        let mut head = Line::of("┃ ", brand.bold());
+        head.push(
+            trf!("Задачи · {done}/{total}", "Tasks · {done}/{total}"),
+            if toggle_hovered {
+                hover_brand
+            } else {
+                fg.bold()
+            },
+        );
+        if width >= 44 {
+            head.push("  ", surf);
+            let bar_w = 10usize;
+            let filled = (done * bar_w).div_ceil(total.max(1)).min(bar_w);
+            if filled > 0 {
+                head.push("━".repeat(filled), add);
+            }
+            if bar_w > filled {
+                head.push("─".repeat(bar_w - filled), track);
+            }
+        }
+        let right_w = fold_w + open_w;
+        let mut toggle_span = None;
+        let mut open_span = None;
+        if width > right_w + 10 {
+            let target = width.saturating_sub(right_w);
+            head = head.truncate(target);
+            head.pad_to(target, surf);
+            toggle_span = Some((0, target + fold_w));
+            head.push(fold_glyph, if toggle_hovered { hover_brand } else { dim });
+            let ox = head.width();
+            head.push(open_label, if open_hovered { hover_inv } else { brand });
+            open_span = Some((ox, open_w));
+        }
+        head = head.truncate(width);
+        head.pad_to(width, surf);
+        out_lines.push(head);
+
+        let body_rows = rows.saturating_sub(1);
+        let need_more_row = total > body_rows;
+        let visible_steps = if need_more_row {
+            body_rows.saturating_sub(1).max(1)
+        } else {
+            total.min(body_rows)
+        };
+        let win_start = if total <= visible_steps {
+            0
+        } else {
+            active_idx
+                .saturating_sub(visible_steps / 2)
+                .min(total.saturating_sub(visible_steps))
+        };
+        for step in steps.iter().skip(win_start).take(visible_steps) {
+            let (glyph, g_style, t_style) = if step.done {
+                ("✓", add, dim)
+            } else if step.active {
+                ("◉", brand.bold(), fg.bold())
+            } else {
+                ("○", dim, dim)
+            };
+            let mut row = Line::of("┃   ", brand);
+            row.push(glyph, g_style);
+            row.push("  ", surf);
+            row.push(clip(&step.title, width.saturating_sub(7)), t_style);
+            row = row.truncate(width);
+            row.pad_to(width, surf);
+            out_lines.push(row);
+        }
+        if need_more_row && out_lines.len() < rows {
+            let hidden = total.saturating_sub(visible_steps);
+            let mut more = Line::of("┃   ", brand);
+            more.push(
+                clip(
+                    &trf!(
+                        "… ещё {} · открой /tasks для полного списка",
+                        "… +{} more · open /tasks for full list",
+                        hidden
+                    ),
+                    width.saturating_sub(4),
+                ),
+                dim,
+            );
+            more = more.truncate(width);
+            more.pad_to(width, surf);
+            out_lines.push(more);
+        }
+        ChatTasksRendered {
+            lines: out_lines,
+            toggle_span,
+            open_span,
+        }
+    }
+
+    fn draw_chat_tasks_dock(
+        &mut self,
+        x: usize,
+        y: usize,
+        width: usize,
+        rows: usize,
+        expanded: bool,
+    ) -> io::Result<()> {
+        if width < 10 || rows == 0 || self.overview.steps.is_empty() {
+            return Ok(());
+        }
+        let toggle_hov = self.is_hovered(1032);
+        let open_hov = self.is_hovered(1033);
+        let ChatTasksRendered {
+            lines,
+            toggle_span,
+            open_span,
+        } = Self::format_chat_tasks_lines(
+            &self.overview.steps,
+            width,
+            rows,
+            expanded,
+            toggle_hov,
+            open_hov,
+        );
+        for (i, line) in lines.iter().enumerate() {
+            put_line(&mut self.frame_out, x, y + i, line, width)?;
+        }
+        if let Some((tx, tw)) = toggle_span {
+            self.hits.push(
+                layout::Rect::new((x + tx) as u16, y as u16, tw as u16, 1),
+                1032,
+                input::HitTarget::ToggleChatTasks,
+            );
+        }
+        if let Some((ox, ow)) = open_span {
+            self.hits.push(
+                layout::Rect::new((x + ox) as u16, y as u16, ow as u16, 1),
+                1033,
+                input::HitTarget::OverviewTasks,
+            );
+        }
+        if lines.len() > 1 {
+            self.hits.push(
+                layout::Rect::new(
+                    x as u16,
+                    (y + 1) as u16,
+                    width as u16,
+                    (lines.len() - 1) as u16,
+                ),
+                1033,
+                input::HitTarget::OverviewTasks,
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn wait_for_web<T: Send + 'static>(
         &mut self,
         label: &str,
@@ -8077,6 +9010,7 @@ impl Screen {
                         screen.dialog_mode = mode;
                         if screen
                             .turn
+                            .as_ref()
                             .is_some_and(|turn| turn.mode != screen.dialog_mode)
                         {
                             screen.notice(&trf!(
@@ -9886,6 +10820,7 @@ mod tests {
             saved_draft: None,
             notice: Notice::default(),
             probe_status: None,
+            compaction: None,
             scroll: 0,
             scroll_anchor: None,
             details: details::Details::default(),
@@ -9934,6 +10869,8 @@ mod tests {
             pending_questions: None,
             overview_wanted: true,
             overview: overview::OverviewData::default(),
+            workspace_fold: overview::WorkspaceFold::Auto,
+            chat_tasks_expanded: None,
             explorer_root: std::path::PathBuf::new(),
             explorer_expanded: std::collections::BTreeSet::new(),
             mentions: Vec::new(),
@@ -9947,6 +10884,7 @@ mod tests {
             permission_mode: crate::native::permissions::Mode::Ask,
             default_permission_mode: crate::native::permissions::Mode::Auto,
             default_permission_dirty: false,
+            reply_metrics: Default::default(),
             dialog_mode: crate::native::permissions::DialogMode::Agent,
             recovery: false,
             temporary: false,
@@ -9968,10 +10906,10 @@ mod tests {
         let mut screen = test_screen();
         screen.begin_turn(Instant::now());
         screen.set_dialog_mode(DialogMode::Chat);
-        assert_eq!(screen.turn.unwrap().mode, DialogMode::Agent);
+        assert_eq!(screen.turn.as_ref().unwrap().mode, DialogMode::Agent);
         let _ = screen.finish_turn();
         screen.begin_turn(Instant::now());
-        assert_eq!(screen.turn.unwrap().mode, DialogMode::Chat);
+        assert_eq!(screen.turn.as_ref().unwrap().mode, DialogMode::Chat);
         screen.reset_conversation();
         assert_eq!(screen.dialog_mode(), DialogMode::Agent);
     }
@@ -10002,9 +10940,10 @@ mod tests {
         screen.track("second", "");
         screen.record_reply(200, 20, true, 0.1);
         let _ = screen.finish_turn();
-        let receipt = screen.stats.last.expect("receipt");
+        let receipt = screen.stats.last.as_ref().expect("receipt");
         assert_eq!(receipt.input, 300);
         assert_eq!(receipt.output, 30);
+        assert_eq!(receipt.rounds, 2);
         assert!(receipt.duration >= 2.0 && receipt.estimated);
         assert_eq!(screen.stats.turns, 1);
         screen.stage_input("old draft".to_owned());
@@ -10335,5 +11274,90 @@ mod tests {
             assert!(!screen.frame_out.is_empty());
         }
         Ok(())
+    }
+
+    #[test]
+    fn compaction_banner_formats_running_done_and_compact_rows_without_box_corners() {
+        let mut banner = CompactionBanner::start(
+            crate::native::compact::Trigger::Auto,
+            112_000,
+            86,
+            50,
+            130_000,
+            18,
+            6,
+            2,
+        );
+        banner.streamed_bytes = 900;
+        let (lines2, cancel_span) = Screen::format_compaction_lines(&banner, 4, 84, 2, false);
+        assert_eq!(lines2.len(), 2);
+        assert!(cancel_span.is_some());
+        let txt2 = format!("{}\n{}", lines2[0].plain_text(), lines2[1].plain_text());
+        assert!(txt2.contains("86%") && txt2.contains("~50%") && txt2.contains("Esc ×"));
+        assert!(!txt2.contains('╭') && !txt2.contains('╰'));
+
+        let (lines1, cancel_span1) = Screen::format_compaction_lines(&banner, 6, 38, 1, true);
+        assert_eq!(lines1.len(), 1);
+        assert!(cancel_span1.is_some());
+        assert!(lines1[0].plain_text().contains("86%"));
+
+        banner.phase = CompactionPhase::Done {
+            after_tokens: 31_000,
+            after_pct: 24,
+        };
+        let (done_lines, done_cancel) = Screen::format_compaction_lines(&banner, 8, 84, 2, false);
+        assert_eq!(done_lines.len(), 2);
+        assert!(done_cancel.is_none());
+        let done_txt = format!(
+            "{}\n{}",
+            done_lines[0].plain_text(),
+            done_lines[1].plain_text()
+        );
+        assert!(done_txt.contains("✓") && done_txt.contains("86%") && done_txt.contains("24%"));
+    }
+
+    #[test]
+    fn chat_tasks_dock_caps_large_lists_and_stays_box_free() {
+        let make = |n: usize| -> Vec<crate::native::work_plan::StepSummary> {
+            (0..n)
+                .map(|i| crate::native::work_plan::StepSummary {
+                    title: format!("Step {i}"),
+                    done: i < 2,
+                    active: i == 2,
+                    recheck: false,
+                })
+                .collect()
+        };
+        // Small list (3 steps) expanded: 4 lines (header + 3 steps), no ╭╰ corners
+        let small = make(3);
+        let rendered_small = Screen::format_chat_tasks_lines(&small, 84, 4, true, false, false);
+        assert_eq!(rendered_small.lines.len(), 4);
+        assert!(rendered_small.toggle_span.is_some() && rendered_small.open_span.is_some());
+        let txt_small: String = rendered_small
+            .lines
+            .iter()
+            .map(Line::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(txt_small.contains("2/3") && txt_small.contains("Step 2"));
+        assert!(!txt_small.contains('╭') && !txt_small.contains('╰'));
+
+        // Large list (9 steps) collapsed to 1 sleek row
+        let large = make(9);
+        let rendered_1 = Screen::format_chat_tasks_lines(&large, 84, 1, false, false, false);
+        assert_eq!(rendered_1.lines.len(), 1);
+        let t1 = rendered_1.lines[0].plain_text();
+        assert!(t1.contains("2/9") && t1.contains("Step 2") && t1.contains("/tasks"));
+
+        // Large list manually expanded: strictly capped at 5 rows (header + 3 focal steps + "+6 more")
+        let rendered_5 = Screen::format_chat_tasks_lines(&large, 84, 5, true, false, false);
+        assert_eq!(rendered_5.lines.len(), 5);
+        let t5: String = rendered_5
+            .lines
+            .iter()
+            .map(Line::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(t5.contains("Step 2") && (t5.contains("+6") || t5.contains("6")));
     }
 }

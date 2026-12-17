@@ -4,9 +4,12 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc,
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 /// Automatic compaction starts once a request is estimated at this share of the
@@ -47,6 +50,12 @@ impl std::error::Error for HistoryTooLarge {}
 pub(super) enum Trigger {
     Manual,
     Auto,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum CompactEvent {
+    PartStarted { index: usize, total: usize },
+    Applying,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -296,14 +305,32 @@ pub(super) fn summary_request(
 
 /// Summarizes the transcript part by part, folding each part into the running
 /// summary, so a prefix larger than one request still fits.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn summarize(
     provider: &Provider,
     entries: Vec<String>,
+    send: impl FnMut(&RequestPlan) -> Result<String>,
+) -> Result<String> {
+    summarize_with_progress(provider, entries, None, send)
+}
+
+pub(super) fn summarize_with_progress(
+    provider: &Provider,
+    entries: Vec<String>,
+    progress: Option<&mpsc::Sender<CompactEvent>>,
     mut send: impl FnMut(&RequestPlan) -> Result<String>,
 ) -> Result<String> {
     let budget = part_bytes(provider)?;
+    let chunks = parts(entries, budget);
+    let total = chunks.len().max(1);
     let mut summary: Option<String> = None;
-    for part in parts(entries, budget) {
+    for (idx, part) in chunks.into_iter().enumerate() {
+        if let Some(tx) = progress {
+            let _ = tx.send(CompactEvent::PartStarted {
+                index: idx + 1,
+                total,
+            });
+        }
         let plan = summary_request(provider, summary.as_deref(), &part)?;
         let text = send(&plan)?;
         let text = text.trim();
@@ -315,6 +342,9 @@ pub(super) fn summarize(
             )
         );
         summary = Some(text.to_owned());
+    }
+    if let Some(tx) = progress {
+        let _ = tx.send(CompactEvent::Applying);
     }
     summary.context(tr!("Нечего сжимать.", "Nothing to compact."))
 }
@@ -397,6 +427,7 @@ pub(super) fn apply(
 pub(super) fn run(
     screen: &mut ui::Screen,
     provider: &Provider,
+    directory: &Path,
     history: &mut Vec<Message>,
     wire: &mut WireCalls,
     trigger: Trigger,
@@ -410,31 +441,62 @@ pub(super) fn run(
         return Ok(Outcome::Skipped);
     };
     let before = estimate(history, wire);
+    let input_limit = provider.input_limit().max(1);
+    let before_tokens = before.unwrap_or_else(|| {
+        plan.entries
+            .iter()
+            .map(|e| e.len().div_ceil(4) as u32)
+            .fold(0u32, u32::saturating_add)
+    });
+    let before_pct = (u64::from(before_tokens) * 100 / u64::from(input_limit)).min(100);
+    let target_pct = u64::from(TARGET_PERCENT).min(before_pct.saturating_sub(5).max(15));
+    let kept = history.len().saturating_sub(plan.cut);
+    let initial_parts = part_bytes(provider)
+        .ok()
+        .map_or(1, |b| parts(plan.entries.clone(), b).len().max(1));
     let cancel = AtomicBool::new(false);
-    let label = match trigger {
-        Trigger::Manual => tr!("Сжимаю контекст…", "Compacting context…"),
-        Trigger::Auto => tr!(
-            "Контекст почти заполнен, сжимаю…",
-            "Context is nearly full, compacting…"
-        ),
-    };
+    let (progress_tx, progress_rx) = mpsc::channel::<CompactEvent>();
+    let (delta_tx, delta_rx) = mpsc::channel::<super::provider::Delta>();
+    let banner = ui::CompactionBanner::start(
+        trigger,
+        before_tokens,
+        before_pct,
+        target_pct,
+        input_limit,
+        plan.cut,
+        kept,
+        initial_parts,
+    );
     let summary = std::thread::scope(|scope| {
         let (cancel, entries) = (&cancel, plan.entries);
         let worker = scope.spawn(move || {
-            summarize(provider, entries, |plan| {
-                let (sender, _) = mpsc::channel();
-                super::request(provider, plan, cancel, sender).map(|reply| reply.content)
-            })
+            let res = summarize_with_progress(provider, entries, Some(&progress_tx), |req| {
+                super::request(provider, req, cancel, delta_tx.clone()).map(|reply| reply.content)
+            });
+            drop(progress_tx);
+            drop(delta_tx);
+            res
         });
-        screen.wait_for_tool(label, cancel, worker)
+        screen.wait_for_compaction(
+            history,
+            &provider.model,
+            directory,
+            banner,
+            cancel,
+            progress_rx,
+            delta_rx,
+            worker,
+        )
     })?;
     if cancel.load(Ordering::Relaxed) {
+        screen.clear_compaction_banner();
         screen.notice(tr!("Сжатие отменено.", "Compaction canceled."));
         return Ok(Outcome::Canceled);
     }
     let summary = match summary {
         Ok(summary) => summary,
         Err(error) => {
+            screen.clear_compaction_banner();
             chat_error(
                 history,
                 tr!("Сжатие контекста", "Context compaction"),
@@ -444,33 +506,49 @@ pub(super) fn run(
             return Ok(Outcome::Skipped);
         }
     };
-    let kept = history.len() - plan.cut;
     apply(
         history,
         wire,
         plan.cut,
         summary_message(&summary, plan.latest_request.as_deref()),
     );
+    let after = estimate(history, wire);
+    screen.set_input_estimate(after);
+    let after_tokens = after.unwrap_or_else(|| {
+        history
+            .iter()
+            .map(|m| m.content.len().div_ceil(4) as u32)
+            .fold(0u32, u32::saturating_add)
+    });
+    let after_pct = (u64::from(after_tokens) * 100 / u64::from(input_limit)).min(100);
+    screen.finish_compaction_banner(
+        history,
+        &provider.model,
+        directory,
+        after_tokens,
+        after_pct,
+        trigger == Trigger::Auto,
+    )?;
     let mut notice = match trigger {
         Trigger::Manual => trf!(
-            "Контекст сжат. Заменено сводкой сообщений: {}, сохранено последних: {}.",
-            "Context compacted: {} messages replaced by a summary, {} recent kept.",
+            "Контекст сжат: {} → сводка, сохранено {}.",
+            "Context compacted: {} → summary, {} kept.",
             plan.cut,
             kept
         ),
         Trigger::Auto => trf!(
-            "Контекст сжат автоматически. Заменено сводкой сообщений: {}, сохранено последних: {}.",
-            "Context auto-compacted: {} messages replaced by a summary, {} recent kept.",
+            "Авто-компакт: {} → сводка, сохранено {}.",
+            "Auto-compacted: {} → summary, {} kept.",
             plan.cut,
             kept
         ),
     };
-    if let (Some(before), Some(after)) = (before, estimate(history, wire)) {
+    if let (Some(before), Some(after)) = (before, after) {
+        let saved = before.saturating_sub(after);
         notice.push_str(&trf!(
-            " Токенов: ~{} → ~{}.",
-            " Tokens: ~{} → ~{}.",
-            before,
-            after
+            " {before_pct}% → {after_pct}% (−{} ток).",
+            " {before_pct}% → {after_pct}% (−{} tok).",
+            ui::human_tokens(saved)
         ));
     }
     screen.notice(&notice);
@@ -1046,6 +1124,28 @@ mod tests {
                 .unwrap()
                 .contains("Goal: parser.")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn summarize_with_progress_emits_part_events_and_applying() -> Result<()> {
+        let p = provider("test", "k", 20_000);
+        let entries = vec![
+            format!("User: {}", "a".repeat(8_000)),
+            format!("Assistant: {}", "b".repeat(8_000)),
+        ];
+        let (tx, rx) = mpsc::channel();
+        let summary =
+            summarize_with_progress(&p, entries, Some(&tx), |_| Ok("Merged summary.".into()))?;
+        assert_eq!(summary, "Merged summary.");
+        drop(tx);
+        let events: Vec<_> = rx.into_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, CompactEvent::PartStarted { index: 1, .. }))
+        );
+        assert_eq!(events.last(), Some(&CompactEvent::Applying));
         Ok(())
     }
 }

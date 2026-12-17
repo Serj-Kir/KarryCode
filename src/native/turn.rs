@@ -157,6 +157,7 @@ impl Agent<'_> {
                     match compact::run(
                         &mut self.screen,
                         &provider,
+                        directory,
                         &mut self.history,
                         &mut self.wire,
                         compact::Trigger::Auto,
@@ -636,9 +637,12 @@ impl Agent<'_> {
                     .map(|call| call.arguments.len())
                     .sum::<usize>())
             .div_ceil(4) as u32;
-            self.screen.record_reply(
+            self.screen.set_turn_model(&turn_provider.model);
+            self.screen.record_reply_details(
                 answer.usage.input.unwrap_or(input_tokens),
                 answer.usage.output.unwrap_or(output_tokens),
+                answer.usage.cached,
+                answer.usage.reasoning,
                 answer.usage.input.is_none() || answer.usage.output.is_none(),
                 reply_started.elapsed().as_secs_f32(),
             );

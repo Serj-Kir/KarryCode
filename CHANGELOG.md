@@ -28,6 +28,9 @@
 - Fix Windows AppContainer sandbox execution for Windows PowerShell 5.1 (keep `ALL APPLICATION PACKAGES` for shell runs, mount `Work:` PSDrive inside AppContainer, reuse the profile per workspace, and skip >16 MiB binary artifacts and build cache dirs).
 - Fix turn cancellation on Windows (process `Esc` key release before filtering events, stop the entire turn on `Esc`/`Ctrl+C` or `Stop turn` in 3-option approval cards, and propagate cancellation from probe/lease/command waits).
 - Unify TUI keyboard navigation (`↑`/`↓` on vertical approval buttons, `PgUp`/`PgDn` and `Shift+↑`/`↓` scrolling, fix Russian layout confirmation bug, full cursor editing in forms/prompts, and left-hand `Alt+A/S/D/E/Q/X` shortcuts with F-key aliases).
+- Show per-reply metrics (duration, tok/s, tokens) under every AI reply (default `Compact`, configurable in `/setting` as `Compact` / `Detailed` / `Full` / `Off`), parse cached & reasoning tokens across all protocols, and request `stream_options.include_usage` on Chat Completions with automatic fallback.
+- Add an animated context compaction banner above the composer for manual `/compact` and auto-compaction with live shrinking progress, `Esc`/`×` cancellation, and a post-compaction savings summary.
+- Always show the `Tasks` section in the right `Overview` rail, add collapsible & auto-collapsing `Workspace` file tree when tasks need space, and display a size-capped `Tasks` dock in chat when tasks overflow or `Overview` is hidden.
 
 ## 1.3-beta
 

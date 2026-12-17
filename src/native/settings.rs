@@ -10,6 +10,54 @@ use std::{
     path::Path,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::native) enum ReplyMetricsMode {
+    #[default]
+    Compact,
+    Detailed,
+    Full,
+    Off,
+}
+
+impl ReplyMetricsMode {
+    pub const ALL: [Self; 4] = [Self::Compact, Self::Detailed, Self::Full, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => tr!("Компактно", "Compact"),
+            Self::Detailed => tr!("Подробно", "Detailed"),
+            Self::Full => tr!("Полностью", "Full"),
+            Self::Off => tr!("Скрыть", "Off"),
+        }
+    }
+
+    pub fn menu_item(self) -> String {
+        match self {
+            Self::Compact => tr!(
+                "Компактно · 1.4с · 68 т/с · 1.6k ток",
+                "Compact · 1.4s · 68 tok/s · 1.6k tok"
+            )
+            .into(),
+            Self::Detailed => tr!(
+                "Подробно · 1.4с · 68 т/с · вх 1.2k · вых 420 · ttft 0.3с",
+                "Detailed · 1.4s · 68 tok/s · in 1.2k · out 420 · ttft 0.3s"
+            )
+            .into(),
+            Self::Full => tr!(
+                "Полностью · модель · 1.4с · 68 т/с · 1.2k→420 · 3 шага",
+                "Full · model · 1.4s · 68 tok/s · 1.2k→420 · 3 steps"
+            )
+            .into(),
+            Self::Off => tr!(
+                "Скрыть · не показывать строку под ответом",
+                "Off · hide reply metrics"
+            )
+            .into(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Settings {
@@ -24,6 +72,7 @@ pub(super) struct Settings {
     pub(super) appearance: Option<String>,
     pub(super) custom_locale: bool,
     pub(super) default_permission_mode: super::permissions::Mode,
+    pub(super) reply_metrics: ReplyMetricsMode,
 }
 
 impl Default for Settings {
@@ -40,6 +89,7 @@ impl Default for Settings {
             appearance: None,
             custom_locale: true,
             default_permission_mode: super::permissions::Mode::default(),
+            reply_metrics: ReplyMetricsMode::default(),
         }
     }
 }
@@ -312,9 +362,15 @@ pub(super) fn menu(
         } else {
             tr!("Тема оформления", "Theme").into()
         };
+        let metrics_option = trf!(
+            "Метрики под ответом · {}",
+            "Reply metrics · {}",
+            state.settings.reply_metrics.label()
+        );
         let options = [
             trf!("Язык · {}", "Language · {}", tr!("Русский", "English")),
             theme_option,
+            metrics_option,
             trf!("Рабочий стол · {desktop}", "Desktop control · {desktop}"),
             trf!(
                 "Саб-агенты · {} одновременно",
@@ -364,7 +420,31 @@ pub(super) fn menu(
                     redraw_language(screen, state)?;
                 }
             }
-            Some(2) if cfg!(windows) => {
+            Some(2) => {
+                let choices: Vec<String> = ReplyMetricsMode::ALL
+                    .iter()
+                    .map(|&mode| {
+                        let mark = if mode == state.settings.reply_metrics {
+                            "● "
+                        } else {
+                            "○ "
+                        };
+                        format!("{mark}{}", mode.menu_item())
+                    })
+                    .collect();
+                if let Some(idx) = screen.choose(
+                    tr!("Метрики под ответом ИИ", "Reply metrics footer"),
+                    &choices,
+                )? {
+                    let chosen = ReplyMetricsMode::ALL[idx];
+                    if chosen != state.settings.reply_metrics {
+                        state.settings.reply_metrics = chosen;
+                        screen.set_reply_metrics(chosen);
+                        changed = true;
+                    }
+                }
+            }
+            Some(3) if cfg!(windows) => {
                 if state.settings.desktop && desktop_paused && !resume_desktop {
                     resume_desktop = true;
                 } else {
@@ -373,7 +453,7 @@ pub(super) fn menu(
                     changed = true;
                 }
             }
-            Some(3) => {
+            Some(4) => {
                 if let Some(value) = screen.ask_text(
                     tr!(
                         "Саб-агенты одновременно (0–30)",
@@ -396,7 +476,7 @@ pub(super) fn menu(
                     }
                 }
             }
-            Some(4) => {
+            Some(5) => {
                 let selected = match connection {
                     Some(id) => Some(id),
                     None if state.connections.is_empty() => {
@@ -466,6 +546,31 @@ mod tests {
         assert_eq!(settings.delegate_limit(9), 6);
         settings.subagents = 0;
         assert_eq!(settings.delegate_limit(9), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reply_metrics_setting_and_legacy_receipt_deserialize_cleanly() -> Result<()> {
+        let old_settings: Settings = serde_json::from_str(r#"{"desktop":true}"#)?;
+        assert_eq!(old_settings.reply_metrics, ReplyMetricsMode::Compact);
+
+        let updated = Settings {
+            reply_metrics: ReplyMetricsMode::Full,
+            ..Settings::default()
+        };
+        let rt: Settings = serde_json::from_slice(&serde_json::to_vec(&updated)?)?;
+        assert_eq!(rt.reply_metrics, ReplyMetricsMode::Full);
+
+        // Legacy Receipt JSON without cached/reasoning/rounds/model fields must deserialize cleanly.
+        let legacy_receipt: crate::native::ui::Receipt = serde_json::from_str(
+            r#"{"input":120,"output":45,"estimated":false,"duration":1.2,"speed":37.5,"ttft":0.25}"#,
+        )?;
+        assert_eq!(legacy_receipt.input, 120);
+        assert_eq!(legacy_receipt.output, 45);
+        assert_eq!(legacy_receipt.cached, None);
+        assert_eq!(legacy_receipt.reasoning, None);
+        assert_eq!(legacy_receipt.rounds, 0);
+        assert_eq!(legacy_receipt.model, None);
         Ok(())
     }
 }

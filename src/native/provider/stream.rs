@@ -32,22 +32,39 @@ pub(in crate::native) struct Reply {
 pub(in crate::native) struct Usage {
     pub(in crate::native) input: Option<u32>,
     pub(in crate::native) output: Option<u32>,
+    pub(in crate::native) cached: Option<u32>,
+    pub(in crate::native) reasoning: Option<u32>,
 }
 
 impl Usage {
     fn update(&mut self, value: &Value) {
         let number = |name| value[name].as_u64().and_then(|n| u32::try_from(n).ok());
+        let nested = |group, name| {
+            value[group][name]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+        };
+        let cache_read = number("cache_read_input_tokens");
         self.input = number("input_tokens")
             .or_else(|| number("prompt_tokens"))
             .map(|tokens| {
                 tokens
                     .saturating_add(number("cache_creation_input_tokens").unwrap_or_default())
-                    .saturating_add(number("cache_read_input_tokens").unwrap_or_default())
+                    .saturating_add(cache_read.unwrap_or_default())
             })
             .or(self.input);
         self.output = number("output_tokens")
             .or_else(|| number("completion_tokens"))
             .or(self.output);
+        self.cached = nested("prompt_tokens_details", "cached_tokens")
+            .or_else(|| nested("input_tokens_details", "cached_tokens"))
+            .or(cache_read)
+            .filter(|&n| n > 0)
+            .or(self.cached);
+        self.reasoning = nested("completion_tokens_details", "reasoning_tokens")
+            .or_else(|| nested("output_tokens_details", "reasoning_tokens"))
+            .filter(|&n| n > 0)
+            .or(self.reasoning);
     }
 }
 
@@ -519,5 +536,44 @@ mod tests {
                 .as_deref()
                 .is_some_and(|detail| !detail.is_empty())
         );
+    }
+
+    #[test]
+    fn usage_parses_cached_and_reasoning_tokens_across_protocols() {
+        let mut chat = Usage::default();
+        chat.update(&json!({
+            "prompt_tokens": 1200,
+            "completion_tokens": 420,
+            "prompt_tokens_details": { "cached_tokens": 800 },
+            "completion_tokens_details": { "reasoning_tokens": 150 }
+        }));
+        assert_eq!(chat.input, Some(1200));
+        assert_eq!(chat.output, Some(420));
+        assert_eq!(chat.cached, Some(800));
+        assert_eq!(chat.reasoning, Some(150));
+
+        let mut responses = Usage::default();
+        responses.update(&json!({
+            "input_tokens": 900,
+            "output_tokens": 300,
+            "input_tokens_details": { "cached_tokens": 250 },
+            "output_tokens_details": { "reasoning_tokens": 90 }
+        }));
+        assert_eq!(responses.input, Some(900));
+        assert_eq!(responses.output, Some(300));
+        assert_eq!(responses.cached, Some(250));
+        assert_eq!(responses.reasoning, Some(90));
+
+        let mut anthropic = Usage::default();
+        anthropic.update(&json!({
+            "input_tokens": 500,
+            "cache_creation_input_tokens": 100,
+            "cache_read_input_tokens": 400,
+            "output_tokens": 120
+        }));
+        assert_eq!(anthropic.input, Some(1000));
+        assert_eq!(anthropic.output, Some(120));
+        assert_eq!(anthropic.cached, Some(400));
+        assert_eq!(anthropic.reasoning, None);
     }
 }

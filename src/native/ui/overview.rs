@@ -27,6 +27,22 @@ pub(in crate::native) struct ExplorerEntry {
     pub expanded: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::native) enum WorkspaceFold {
+    #[default]
+    Auto,
+    ManualExpanded,
+    ManualCollapsed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::native) struct RailPlan {
+    pub workspace_collapsed: bool,
+    pub tasks_dense: bool,
+    pub tasks_shown: usize,
+    pub tasks_overflow: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(in crate::native) struct OverviewData {
     pub project: String,
@@ -35,6 +51,69 @@ pub(in crate::native) struct OverviewData {
     pub changes: Vec<(PathBuf, Option<(usize, usize)>)>,
     pub files: Vec<ExplorerEntry>,
     pub files_scroll: usize,
+}
+
+/// Computes whether Workspace should auto-collapse for Tasks and whether Tasks
+/// still overflow into the chat dock on the same frame.
+pub(in crate::native) fn plan_rail(
+    rail_h: u16,
+    data: &OverviewData,
+    fold: WorkspaceFold,
+) -> RailPlan {
+    let footer_top = rail_h.saturating_sub(3);
+    let avail = usize::from(footer_top.saturating_sub(2));
+    let changes_rows = if data.changes.is_empty() {
+        0
+    } else {
+        1 + data.changes.len().min(4) + 1
+    };
+    let ws_expanded_rows = 4 + data.files.len().clamp(1, 6);
+    let ws_collapsed_rows = 2usize;
+
+    let total_steps = data.steps.len();
+    if total_steps == 0 {
+        let workspace_collapsed = fold == WorkspaceFold::ManualCollapsed;
+        return RailPlan {
+            workspace_collapsed,
+            tasks_dense: false,
+            tasks_shown: 0,
+            tasks_overflow: false,
+        };
+    }
+
+    let spaced_rows = 4 + total_steps.saturating_mul(2).saturating_sub(1);
+    let dense_rows = 4 + total_steps;
+    let tasks_dense = total_steps >= 5 || spaced_rows + changes_rows + ws_expanded_rows > avail;
+    let tasks_full_rows = if tasks_dense { dense_rows } else { spaced_rows };
+
+    let workspace_collapsed = match fold {
+        WorkspaceFold::ManualCollapsed => true,
+        WorkspaceFold::ManualExpanded => false,
+        WorkspaceFold::Auto => tasks_full_rows + changes_rows + ws_expanded_rows > avail,
+    };
+
+    let ws_reserved = if workspace_collapsed {
+        ws_collapsed_rows
+    } else {
+        // Guarantee room for Workspace + files when user keeps it expanded.
+        ws_expanded_rows.min(avail.saturating_mul(3) / 5).max(5)
+    };
+    let tasks_budget = avail.saturating_sub(ws_reserved + changes_rows);
+    let step_budget = tasks_budget.saturating_sub(4);
+    let max_steps = if tasks_dense {
+        step_budget
+    } else {
+        step_budget.div_ceil(2)
+    };
+    let tasks_shown = total_steps.min(max_steps);
+    let tasks_overflow = tasks_shown < total_steps;
+
+    RailPlan {
+        workspace_collapsed,
+        tasks_dense,
+        tasks_shown,
+        tasks_overflow,
+    }
 }
 
 const EXPLORER_MAX_DEPTH: u8 = 4;
@@ -136,10 +215,12 @@ pub(in crate::native) fn context_bar_steps(percent: Option<u64>, bar_w: usize) -
 
 /// Renders the right-hand overview rail (`28` columns on wide screens) into `out`
 /// and registers hit targets for toggling, workspace files/folders, tasks, changes, and context.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::native) fn draw_rail(
     out: &mut Vec<u8>,
     rail: Rect,
     data: &OverviewData,
+    plan: RailPlan,
     context_percent: Option<u64>,
     over_limit: bool,
     hovered_id: Option<u64>,
@@ -205,7 +286,8 @@ pub(in crate::native) fn draw_rail(
     let footer_top = rail.bottom().saturating_sub(3);
     let mut cursor_y = rail.y + 2;
 
-    if !data.steps.is_empty() && cursor_y + 2 < footer_top {
+    // Tasks section is ALWAYS shown in Overview (even when empty).
+    if cursor_y + 2 <= footer_top {
         let done = data.steps.iter().filter(|s| s.done).count();
         let total = data.steps.len();
         let tasks_hov = hovered_id.is_some_and(|id| (4010..=4049).contains(&id));
@@ -213,7 +295,11 @@ pub(in crate::native) fn draw_rail(
             tr!("Задачи", "Tasks"),
             if tasks_hov { hover_brand } else { fg.bold() },
         );
-        let count_text = format!("{done} / {total}");
+        let count_text = if total == 0 {
+            "0".to_owned()
+        } else {
+            format!("{done} / {total}")
+        };
         let pad_to = inner_w.saturating_sub(count_text.width());
         head.pad_to(pad_to, if tasks_hov { hover_bg } else { surf });
         head.push(
@@ -238,75 +324,121 @@ pub(in crate::native) fn draw_rail(
         );
         cursor_y += 1;
 
-        // Segmented progress bar under Tasks
-        if cursor_y < footer_top {
-            let mut bar = Line::new();
-            let segs = total.clamp(1, 6);
-            let seg_w = (inner_w.saturating_sub(segs - 1) / segs).max(2);
-            for i in 0..segs {
-                let filled = i * total < done * segs;
-                bar.push("━".repeat(seg_w), if filled { add } else { track });
-                if i + 1 < segs {
-                    bar.push(" ", surf);
-                }
-            }
-            put_line(
-                out,
-                usize::from(inner_x),
-                usize::from(cursor_y),
-                &bar,
-                inner_w,
-            )?;
-            hits.push(
-                Rect::new(rail.x, cursor_y, rail.w, 1),
-                4011,
-                HitTarget::OverviewTasks,
-            );
-            cursor_y += 2;
-        }
-
-        // Individual steps with ✓ / ◉ / ○ and vertical connectors
-        let max_steps = usize::from(footer_top.saturating_sub(cursor_y)) / 2;
-        let shown_steps = data.steps.len().min(max_steps.max(1));
-        for (idx, step) in data.steps.iter().take(shown_steps).enumerate() {
-            if cursor_y >= footer_top {
-                break;
-            }
-            let (glyph, glyph_style, title_style) = if step.done {
-                ("✓", add, dim)
-            } else if step.active {
-                ("◉", focus, fg.bold())
-            } else {
-                ("○", dim, dim)
-            };
-            let mut row = Line::of(glyph, glyph_style);
-            row.push("  ", surf);
-            row.push(clip(&step.title, inner_w.saturating_sub(3)), title_style);
-            put_line(
-                out,
-                usize::from(inner_x),
-                usize::from(cursor_y),
-                &row,
-                inner_w,
-            )?;
-            hits.push(
-                Rect::new(rail.x, cursor_y, rail.w, 1),
-                4020 + idx as u64,
-                HitTarget::OverviewTasks,
-            );
-            cursor_y += 1;
-            if idx + 1 < shown_steps && cursor_y < footer_top {
+        if total == 0 {
+            if cursor_y < footer_top {
+                let empty_line = Line::of(
+                    clip(tr!("Нет активных задач", "No active tasks"), inner_w),
+                    dim,
+                );
                 put_line(
                     out,
                     usize::from(inner_x),
                     usize::from(cursor_y),
-                    &Line::of("│", track),
-                    1,
+                    &empty_line,
+                    inner_w,
                 )?;
+                hits.push(
+                    Rect::new(rail.x, cursor_y, rail.w, 1),
+                    4011,
+                    HitTarget::OverviewTasks,
+                );
+                cursor_y += 2;
+            }
+        } else {
+            // Segmented progress bar under Tasks
+            if cursor_y < footer_top {
+                let mut bar = Line::new();
+                let segs = total.clamp(1, 6);
+                let seg_w = (inner_w.saturating_sub(segs - 1) / segs).max(2);
+                for i in 0..segs {
+                    let filled = i * total < done * segs;
+                    bar.push("━".repeat(seg_w), if filled { add } else { track });
+                    if i + 1 < segs {
+                        bar.push(" ", surf);
+                    }
+                }
+                put_line(
+                    out,
+                    usize::from(inner_x),
+                    usize::from(cursor_y),
+                    &bar,
+                    inner_w,
+                )?;
+                hits.push(
+                    Rect::new(rail.x, cursor_y, rail.w, 1),
+                    4011,
+                    HitTarget::OverviewTasks,
+                );
+                cursor_y += if plan.tasks_shown == 0 && plan.tasks_overflow {
+                    1
+                } else {
+                    2
+                };
+            }
+
+            // Individual steps (respecting RailPlan so Workspace stays visible when expanded)
+            let shown_steps = plan.tasks_shown.min(total);
+            for (idx, step) in data.steps.iter().take(shown_steps).enumerate() {
+                if cursor_y >= footer_top {
+                    break;
+                }
+                let (glyph, glyph_style, title_style) = if step.done {
+                    ("✓", add, dim)
+                } else if step.active {
+                    ("◉", focus, fg.bold())
+                } else {
+                    ("○", dim, dim)
+                };
+                let mut row = Line::of(glyph, glyph_style);
+                row.push("  ", surf);
+                row.push(clip(&step.title, inner_w.saturating_sub(3)), title_style);
+                put_line(
+                    out,
+                    usize::from(inner_x),
+                    usize::from(cursor_y),
+                    &row,
+                    inner_w,
+                )?;
+                hits.push(
+                    Rect::new(rail.x, cursor_y, rail.w, 1),
+                    4020 + idx as u64,
+                    HitTarget::OverviewTasks,
+                );
+                cursor_y += 1;
+                if !plan.tasks_dense && idx + 1 < shown_steps && cursor_y < footer_top {
+                    put_line(
+                        out,
+                        usize::from(inner_x),
+                        usize::from(cursor_y),
+                        &Line::of("│", track),
+                        1,
+                    )?;
+                    cursor_y += 1;
+                }
+            }
+            if plan.tasks_overflow && cursor_y < footer_top {
+                let hidden = total.saturating_sub(shown_steps);
+                let note = if shown_steps == 0 {
+                    tr!("↳ Показано в чате", "↳ Shown in chat").to_owned()
+                } else {
+                    trf!("↳ +{} ещё · в чате", "↳ +{} more · in chat", hidden)
+                };
+                put_line(
+                    out,
+                    usize::from(inner_x),
+                    usize::from(cursor_y),
+                    &Line::of(clip(&note, inner_w), focus),
+                    inner_w,
+                )?;
+                hits.push(
+                    Rect::new(rail.x, cursor_y, rail.w, 1),
+                    4049,
+                    HitTarget::OverviewTasks,
+                );
                 cursor_y += 1;
             }
+            cursor_y += 1;
         }
-        cursor_y += 1;
     }
 
     if !data.changes.is_empty() && cursor_y + 1 < footer_top {
@@ -370,20 +502,58 @@ pub(in crate::native) fn draw_rail(
         cursor_y += 1;
     }
 
-    // Workspace folder switcher + interactive subfolder/file picker to attach into chat
-    if cursor_y + 3 < footer_top {
+    // Workspace section: collapsible when Tasks need vertical room (click ▸/▾ to restore/collapse,
+    // click folder name for /cd, right-click to open in Explorer).
+    if plan.workspace_collapsed {
+        if cursor_y < footer_top {
+            let toggle_hov = hovered_id == Some(4071);
+            let count = format!("({})", data.files.len());
+            let prefix = "▸ ";
+            let title_budget = inner_w.saturating_sub(prefix.width() + count.width() + 1);
+            let label = format!("{}: {}", tr!("Папка", "Workspace"), data.project);
+            let mut row = Line::of(prefix, if toggle_hov { hover_brand } else { focus });
+            row.push(
+                clip(&label, title_budget),
+                if toggle_hov { hover_brand } else { dim },
+            );
+            row.pad_to(
+                inner_w.saturating_sub(count.width()),
+                if toggle_hov { hover_bg } else { surf },
+            );
+            row.push(
+                count,
+                if toggle_hov {
+                    Style::brand().with_bg(render::CHIP_BG)
+                } else {
+                    dim
+                },
+            );
+            put_line(
+                out,
+                usize::from(inner_x),
+                usize::from(cursor_y),
+                &row,
+                inner_w,
+            )?;
+            hits.push(
+                Rect::new(rail.x, cursor_y, rail.w, 1),
+                4071,
+                HitTarget::OverviewToggleWorkspace,
+            );
+        }
+    } else if cursor_y + 3 < footer_top {
+        let toggle_hov = hovered_id == Some(4071);
         let folder_hov = hovered_id == Some(4070);
         let mut ws_label = Line::of(
             tr!("Рабочая папка", "Workspace"),
-            if folder_hov {
-                Style::brand().with_bg(render::SURFACE)
-            } else {
-                dim
-            },
+            if toggle_hov { hover_brand } else { dim },
         );
-        let switch_hint = "▾";
-        ws_label.pad_to(inner_w.saturating_sub(switch_hint.width()), surf);
-        ws_label.push(switch_hint, if folder_hov { focus } else { dim });
+        let fold_hint = "▾";
+        ws_label.pad_to(
+            inner_w.saturating_sub(fold_hint.width()),
+            if toggle_hov { hover_bg } else { surf },
+        );
+        ws_label.push(fold_hint, if toggle_hov { hover_brand } else { dim });
         put_line(
             out,
             usize::from(inner_x),
@@ -391,12 +561,19 @@ pub(in crate::native) fn draw_rail(
             &ws_label,
             inner_w,
         )?;
+        hits.push(
+            Rect::new(rail.x, cursor_y, rail.w, 1),
+            4071,
+            HitTarget::OverviewToggleWorkspace,
+        );
+
         let mut proj = Line::of(
-            clip(&data.project, inner_w),
+            clip(&data.project, inner_w.saturating_sub(2)),
             if folder_hov { hover_brand } else { fg.bold() },
         );
         if folder_hov {
-            proj.pad_to(inner_w, hover_bg);
+            proj.pad_to(inner_w.saturating_sub(1), hover_bg);
+            proj.push("⇄", hover_brand);
         }
         put_line(
             out,
@@ -406,7 +583,7 @@ pub(in crate::native) fn draw_rail(
             inner_w,
         )?;
         hits.push(
-            Rect::new(rail.x, cursor_y, rail.w, 2),
+            Rect::new(rail.x, cursor_y + 1, rail.w, 1),
             4070,
             HitTarget::OverviewFolder,
         );
@@ -648,5 +825,68 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn rail_plan_auto_collapses_workspace_for_tasks_and_overflows_when_reexpanded() {
+        let files: Vec<ExplorerEntry> = (0..12)
+            .map(|i| ExplorerEntry {
+                rel_path: format!("file_{i}.rs"),
+                name: format!("file_{i}.rs"),
+                depth: 0,
+                is_dir: false,
+                expanded: false,
+            })
+            .collect();
+        let make_steps = |n: usize| -> Vec<StepSummary> {
+            (0..n)
+                .map(|i| StepSummary {
+                    title: format!("Task step {i}"),
+                    done: i == 0,
+                    active: i == 1,
+                    recheck: false,
+                })
+                .collect()
+        };
+
+        // 1. No tasks: Workspace stays expanded, no overflow.
+        let empty = OverviewData {
+            project: "release".into(),
+            files: files.clone(),
+            ..Default::default()
+        };
+        let p_empty = plan_rail(30, &empty, WorkspaceFold::Auto);
+        assert!(!p_empty.workspace_collapsed);
+        assert!(!p_empty.tasks_overflow);
+
+        // 2. 12 tasks + large Workspace on 30-row terminal -> Auto collapses Workspace so all 12 fit right!
+        let medium = OverviewData {
+            project: "release".into(),
+            steps: make_steps(12),
+            files: files.clone(),
+            ..Default::default()
+        };
+        let p_auto = plan_rail(30, &medium, WorkspaceFold::Auto);
+        assert!(p_auto.workspace_collapsed);
+        assert!(p_auto.tasks_dense);
+        assert_eq!(p_auto.tasks_shown, 12);
+        assert!(!p_auto.tasks_overflow);
+
+        // 3. User manually restores Workspace -> Workspace gets space and Tasks overflow to chat!
+        let p_manual = plan_rail(30, &medium, WorkspaceFold::ManualExpanded);
+        assert!(!p_manual.workspace_collapsed);
+        assert!(p_manual.tasks_overflow);
+        assert!(p_manual.tasks_shown < 12);
+
+        // 4. Huge task list (24 tasks) on 24-row terminal -> collapses Workspace AND still overflows to chat!
+        let huge = OverviewData {
+            project: "release".into(),
+            steps: make_steps(24),
+            files,
+            ..Default::default()
+        };
+        let p_huge = plan_rail(24, &huge, WorkspaceFold::Auto);
+        assert!(p_huge.workspace_collapsed);
+        assert!(p_huge.tasks_overflow);
     }
 }

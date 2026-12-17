@@ -7,6 +7,7 @@ use crate::native::{
     events::{CommandEvent, OpKey},
 };
 use std::collections::{HashMap, HashSet};
+use unicode_width::UnicodeWidthStr;
 
 const MAX_STREAM_LINES: usize = 2000;
 const MAX_STREAM_BYTES: usize = 256 * 1024;
@@ -292,6 +293,7 @@ struct ToolEntry {
 /// Renders history into lines with per-response grouped collapsible details,
 /// keeping user public summaries isolated from raw reasoning and keeping
 /// errors and pending permissions always visible outside collapsed groups.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::native) fn render_history(
     history: &[Message],
     width: usize,
@@ -299,6 +301,26 @@ pub(in crate::native) fn render_history(
     details: &Details,
     commands: &HashMap<OpKey, CommandStream>,
     focused: Option<&HitTarget>,
+) -> (Vec<HistoryRow>, Option<OpKey>, Option<OpKey>) {
+    render_history_with_metrics(
+        history,
+        width,
+        session_id,
+        details,
+        commands,
+        focused,
+        crate::native::settings::ReplyMetricsMode::Compact,
+    )
+}
+
+pub(in crate::native) fn render_history_with_metrics(
+    history: &[Message],
+    width: usize,
+    session_id: u128,
+    details: &Details,
+    commands: &HashMap<OpKey, CommandStream>,
+    focused: Option<&HitTarget>,
+    reply_metrics: crate::native::settings::ReplyMetricsMode,
 ) -> (Vec<HistoryRow>, Option<OpKey>, Option<OpKey>) {
     let mut rows: Vec<HistoryRow> = Vec::new();
     let mut last_details_key: Option<OpKey> = None;
@@ -451,6 +473,7 @@ pub(in crate::native) fn render_history(
         let mut tools: Vec<ToolEntry> = Vec::new();
         let mut replies: Vec<(usize, bool, String)> = Vec::new();
         let mut duration_secs: Option<f32> = None;
+        let mut group_receipt: Option<(usize, &super::Receipt)> = None;
         let mut op_counter = 0u64;
 
         while idx < history.len() {
@@ -470,8 +493,9 @@ pub(in crate::native) fn render_history(
                     op: 0,
                 };
             }
-            if let Some(receipt) = m.receipt {
+            if let Some(receipt) = m.receipt.as_ref() {
                 duration_secs = Some(receipt.duration);
+                group_receipt = Some((idx, receipt));
             }
             // ONLY explicit provider user summary (`public_summary`), NEVER raw_reasoning!
             if let Some(pub_sum) = m.public_summary.as_deref()
@@ -996,6 +1020,7 @@ pub(in crate::native) fn render_history(
             }
         }
 
+        let mut last_reply_meta: Option<(usize, usize)> = None;
         for (reply_idx, interrupted, content) in replies {
             let mut offset = 0usize;
             if interrupted {
@@ -1018,6 +1043,18 @@ pub(in crate::native) fn render_history(
                     offset += 1;
                 }
             }
+            last_reply_meta = Some((reply_idx, offset));
+        }
+        if let Some((reply_idx, offset)) = last_reply_meta
+            && let Some((_, receipt)) = group_receipt
+            && let Some(meta_line) = format_receipt_line(receipt, reply_metrics, width)
+        {
+            rows.push(HistoryRow {
+                line: meta_line,
+                action: None,
+                message_id: reply_idx,
+                line_offset: offset,
+            });
         }
         rows.push(blank_row(group_start_msg));
     }
@@ -1026,6 +1063,145 @@ pub(in crate::native) fn render_history(
         rows.pop();
     }
     (rows, last_details_key, last_summary_key)
+}
+
+fn format_receipt_duration(seconds: f32) -> String {
+    let s = seconds.max(0.0);
+    if s >= 60.0 {
+        let total = s.round() as u64;
+        let mins = total / 60;
+        let rem = total % 60;
+        trf!("{mins}м {rem:02}с", "{mins}m {rem:02}s")
+    } else {
+        trf!("{:.1}с", "{:.1}s", s.max(0.1))
+    }
+}
+
+fn format_receipt_steps(rounds: u16) -> String {
+    let ru = match (rounds % 10, rounds % 100) {
+        (1, n) if n != 11 => format!("{rounds} шаг"),
+        (2..=4, n) if !(12..=14).contains(&n) => format!("{rounds} шага"),
+        _ => format!("{rounds} шагов"),
+    };
+    let en = if rounds == 1 {
+        format!("{rounds} step")
+    } else {
+        format!("{rounds} steps")
+    };
+    trf!("{ru}", "{en}")
+}
+
+pub(in crate::native) fn format_receipt_line(
+    receipt: &super::Receipt,
+    mode: crate::native::settings::ReplyMetricsMode,
+    width: usize,
+) -> Option<Line> {
+    use crate::native::settings::ReplyMetricsMode;
+    if mode == ReplyMetricsMode::Off || width < 8 {
+        return None;
+    }
+    let fmt_tok = |n: u32| {
+        format!(
+            "{}{}",
+            if receipt.estimated { "~" } else { "" },
+            render::human(n)
+        )
+    };
+    let dur = format_receipt_duration(receipt.duration);
+    let speed = (receipt.output > 0 && receipt.speed >= 0.5)
+        .then(|| trf!("{:.0} т/с", "{:.0} tok/s", receipt.speed));
+    let mut parts: Vec<String> = Vec::new();
+    match mode {
+        ReplyMetricsMode::Off => return None,
+        ReplyMetricsMode::Compact => {
+            parts.push(dur);
+            if let Some(sp) = speed {
+                parts.push(sp);
+            }
+            let total = receipt.input.saturating_add(receipt.output);
+            if total > 0 {
+                parts.push(trf!("{} ток", "{} tok", fmt_tok(total)));
+            }
+        }
+        ReplyMetricsMode::Detailed => {
+            parts.push(dur);
+            if let Some(sp) = speed {
+                parts.push(sp);
+            }
+            if receipt.input > 0 || receipt.output > 0 {
+                parts.push(trf!("вх {}", "in {}", fmt_tok(receipt.input)));
+                parts.push(trf!("вых {}", "out {}", fmt_tok(receipt.output)));
+            }
+            if let Some(cached) = receipt.cached
+                && cached > 0
+            {
+                parts.push(trf!("кэш {}", "cache {}", render::human(cached)));
+            }
+            if let Some(reason) = receipt.reasoning
+                && reason > 0
+            {
+                parts.push(trf!("расс. {}", "reason {}", render::human(reason)));
+            }
+            if let Some(ttft) = receipt.ttft
+                && ttft >= 0.05
+            {
+                parts.push(trf!("ttft {:.1}с", "ttft {:.1}s", ttft));
+            }
+        }
+        ReplyMetricsMode::Full => {
+            if let Some(model) = receipt.model.as_deref()
+                && !model.is_empty()
+            {
+                let short = model.rsplit(" / ").next().unwrap_or(model);
+                parts.push(short.to_owned());
+            }
+            parts.push(dur);
+            if let Some(sp) = speed {
+                parts.push(sp);
+            }
+            if receipt.input > 0 || receipt.output > 0 {
+                parts.push(format!(
+                    "{}→{}",
+                    fmt_tok(receipt.input),
+                    fmt_tok(receipt.output)
+                ));
+            }
+            if receipt.rounds > 1 {
+                parts.push(format_receipt_steps(receipt.rounds));
+            }
+            if let Some(cached) = receipt.cached
+                && cached > 0
+            {
+                parts.push(trf!("кэш {}", "cache {}", render::human(cached)));
+            }
+            if let Some(reason) = receipt.reasoning
+                && reason > 0
+            {
+                parts.push(trf!("расс. {}", "reason {}", render::human(reason)));
+            }
+            if let Some(ttft) = receipt.ttft
+                && ttft >= 0.05
+            {
+                parts.push(trf!("ttft {:.1}с", "ttft {:.1}s", ttft));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let sep = " · ";
+    let mut line = Line::new();
+    for (idx, seg) in parts.iter().enumerate() {
+        let sep_w = if idx == 0 { 0 } else { sep.width() };
+        if idx > 0 && line.width() + sep_w + seg.width() > width {
+            break;
+        }
+        if idx > 0 {
+            line.push(sep, Style::fg(render::LINE));
+        }
+        line.push(seg, Style::dim());
+    }
+    Some(line.truncate(width))
 }
 
 fn blank_row(message_id: usize) -> HistoryRow {
@@ -1241,5 +1417,100 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(col_text.contains("error: broken"));
+    }
+
+    #[test]
+    fn reply_metrics_footer_renders_all_modes_and_respects_off() {
+        use crate::native::settings::ReplyMetricsMode;
+        let receipt = super::super::Receipt {
+            input: 1200,
+            output: 420,
+            cached: Some(800),
+            reasoning: Some(150),
+            estimated: false,
+            duration: 1.4,
+            speed: 68.0,
+            ttft: Some(0.3),
+            rounds: 3,
+            model: Some("Provider / qwen4-35".into()),
+        };
+        let compact = format_receipt_line(&receipt, ReplyMetricsMode::Compact, 80)
+            .expect("compact")
+            .plain_text();
+        assert!(compact.contains("1.4") && compact.contains("68") && compact.contains("1.6k"));
+        assert!(!compact.contains("qwen4-35") && !compact.contains("ttft"));
+
+        let detailed = format_receipt_line(&receipt, ReplyMetricsMode::Detailed, 100)
+            .expect("detailed")
+            .plain_text();
+        assert!(
+            detailed.contains("1.2k")
+                && detailed.contains("420")
+                && detailed.contains("800")
+                && detailed.contains("150")
+                && detailed.contains("ttft 0.3")
+        );
+
+        let full = format_receipt_line(&receipt, ReplyMetricsMode::Full, 120)
+            .expect("full")
+            .plain_text();
+        assert!(
+            full.contains("qwen4-35")
+                && full.contains("1.2k→420")
+                && full.contains("3 ")
+                && full.contains("ttft 0.3")
+        );
+
+        assert!(format_receipt_line(&receipt, ReplyMetricsMode::Off, 80).is_none());
+
+        // Verify render_history_with_metrics appends the metrics row right below the reply.
+        let history = vec![
+            Message {
+                role: "user".into(),
+                content: "hi".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                content: "hello!".into(),
+                receipt: Some(receipt),
+                ..Default::default()
+            },
+        ];
+        let details = Details::default();
+        let cmds = HashMap::new();
+        let (rows, _, _) = render_history_with_metrics(
+            &history,
+            80,
+            1,
+            &details,
+            &cmds,
+            None,
+            ReplyMetricsMode::Compact,
+        );
+        let joined: String = rows
+            .iter()
+            .map(|r| r.line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("hello!"));
+        assert!(joined.contains("1.6k"));
+
+        let (rows_off, _, _) = render_history_with_metrics(
+            &history,
+            80,
+            1,
+            &details,
+            &cmds,
+            None,
+            ReplyMetricsMode::Off,
+        );
+        let joined_off: String = rows_off
+            .iter()
+            .map(|r| r.line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined_off.contains("hello!"));
+        assert!(!joined_off.contains("1.6k"));
     }
 }

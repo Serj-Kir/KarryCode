@@ -4,10 +4,51 @@ use super::stream::{Delta, InterruptedStream, Reply, decode_stream_mode};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     io::{BufReader, Read},
-    sync::{atomic::AtomicBool, mpsc},
+    sync::{Mutex, OnceLock, atomic::AtomicBool, mpsc},
     time::Duration,
 };
+
+static NO_STREAM_OPTIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+pub(in crate::native) fn stream_options_supported(url: &str) -> bool {
+    NO_STREAM_OPTIONS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|set| !set.contains(url))
+        .unwrap_or(true)
+}
+
+fn mark_stream_options_unsupported(url: &str) {
+    if let Ok(mut set) = NO_STREAM_OPTIONS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+    {
+        set.insert(url.to_owned());
+    }
+}
+
+fn should_retry_without_stream_options(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("stream_options")
+        || lower.contains("include_usage")
+        || lower.contains("extra_forbidden")
+        || lower.contains("unrecognized")
+        || lower.contains("unknown field")
+        || lower.contains("unknown parameter")
+        || lower.contains("additional properties")
+}
+
+fn map_request_error(error: ureq::Error, key: &str) -> anyhow::Error {
+    let interrupted = matches!(error, ureq::Error::Status(502..=504, _));
+    let error = provider_transport_error(error, key);
+    if interrupted && !error.is::<subagents::ConcurrencyError>() {
+        InterruptedStream(Some(error.to_string())).into()
+    } else {
+        error
+    }
+}
 
 pub(in crate::native) fn http_error_text(status: u16, body: &str, key: &str) -> String {
     let mut detail = String::new();
@@ -101,22 +142,37 @@ pub(in crate::native) fn request_with_timeout(
         .timeout_read(Duration::from_secs(read_timeout_seconds))
         .timeout_write(Duration::from_secs(15))
         .build();
-    let request = provider.connection.authorize(
-        agent
-            .post(&format!("{}/{}", provider.connection.url, plan.suffix))
-            .set("Content-Type", "application/json"),
-    );
-    let response = request
-        .send_string(&plan.body.to_string())
-        .map_err(|error| {
-            let interrupted = matches!(error, ureq::Error::Status(502..=504, _));
-            let error = provider_transport_error(error, &provider.connection.key);
-            if interrupted && !error.is::<subagents::ConcurrencyError>() {
-                InterruptedStream(Some(error.to_string())).into()
+    let send = |body: &Value| {
+        provider
+            .connection
+            .authorize(
+                agent
+                    .post(&format!("{}/{}", provider.connection.url, plan.suffix))
+                    .set("Content-Type", "application/json"),
+            )
+            .send_string(&body.to_string())
+            .map_err(Box::new)
+    };
+    let response = match send(&plan.body) {
+        Ok(response) => response,
+        Err(error)
+            if matches!(*error, ureq::Error::Status(400 | 422, _))
+                && plan.body.get("stream_options").is_some() =>
+        {
+            let detail = provider_transport_error(*error, &provider.connection.key);
+            if should_retry_without_stream_options(&detail.to_string()) {
+                mark_stream_options_unsupported(&provider.connection.url);
+                let mut fallback = plan.body.clone();
+                if let Some(obj) = fallback.as_object_mut() {
+                    obj.remove("stream_options");
+                }
+                send(&fallback).map_err(|err| map_request_error(*err, &provider.connection.key))?
             } else {
-                error
+                return Err(detail);
             }
-        })?;
+        }
+        Err(error) => return Err(map_request_error(*error, &provider.connection.key)),
+    };
     decode_stream_mode(
         BufReader::new(response.into_reader().take(16 * 1024 * 1024)),
         provider.anthropic(),
@@ -255,4 +311,27 @@ pub(in crate::native) fn probe_provider(provider: &Provider) -> Result<Probe> {
         seconds: started.elapsed().as_secs_f32(),
         reasoning,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_options_rejection_detector_recognizes_provider_errors_and_caches_url() {
+        assert!(should_retry_without_stream_options(
+            "Provider HTTP 400: Extra inputs are not permitted: stream_options"
+        ));
+        assert!(should_retry_without_stream_options(
+            "Provider HTTP 422: unknown parameter 'include_usage'"
+        ));
+        assert!(!should_retry_without_stream_options(
+            "Provider HTTP 400: context_length_exceeded"
+        ));
+
+        let url = "http://127.0.0.1:19999/no-stream-options-test";
+        assert!(stream_options_supported(url));
+        mark_stream_options_unsupported(url);
+        assert!(!stream_options_supported(url));
+    }
 }
