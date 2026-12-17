@@ -26,6 +26,8 @@ pub(super) struct Agent<'a> {
     pub(super) browser: Option<browser::Browser>,
     #[cfg(windows)]
     pub(super) desktop_access: desktop::Access,
+    #[cfg(windows)]
+    pub(super) desktop_owner: Option<u128>,
     pub(super) browser_enabled: bool,
     pub(super) batch_undo: Option<changes::Batch>,
     pub(super) undo_baseline: Option<writes::Baseline>,
@@ -49,6 +51,8 @@ pub(super) struct Agent<'a> {
     pub(super) efforts: effort::Efforts,
     pub(super) keys: events::KeyGen,
     pub(super) runtime: runtime::Runtime,
+    pub(super) pool: runtime::Pool,
+    pub(super) bg_turns: std::collections::HashMap<u128, turn::BackgroundTurn>,
     pub(super) results: project_tools::Results,
     pub(super) creator: extensions::Creator,
     pub(super) authoring: bool,
@@ -345,16 +349,28 @@ impl<'a> Agent<'a> {
             efforts,
             keys: events::KeyGen::for_session(session_id),
             runtime: rt,
+            pool: runtime::Pool::default(),
+            bg_turns: std::collections::HashMap::new(),
             directory: current_directory,
             #[cfg(windows)]
             desktop,
             #[cfg(windows)]
             desktop_access,
+            #[cfg(windows)]
+            desktop_owner: None,
         })
     }
 
     fn main_loop(&mut self) -> Result<()> {
         loop {
+            let _ = self.poll_background_turns()?;
+            if let Some(bg) = self.bg_turns.remove(&self.session_id) {
+                let turn_mode = bg.turn_mode;
+                let turn_provider = bg.resolved.provider.clone();
+                let outcome = self.resume_background_turn(bg)?;
+                self.handle_turn_outcome(turn_mode, &turn_provider, outcome)?;
+                continue;
+            }
             if let Some(error) = self.profile.take_background_error() {
                 self.screen.notice(&error);
             }
@@ -504,6 +520,7 @@ impl<'a> Agent<'a> {
                 }
             };
             self.screen.sync_overview(&self.plan, directory);
+            self.screen.set_background_active(!self.bg_turns.is_empty());
             self.sync_tab_bar();
             let Some(mut input) =
                 self.screen
@@ -512,7 +529,11 @@ impl<'a> Agent<'a> {
                 break;
             };
             if let Some(tab_cmd) = tabs::parse_control(&input) {
-                self.handle_tab_command(tab_cmd)?;
+                if tab_cmd == tabs::TabCommand::PollBg {
+                    let _ = self.poll_background_turns()?;
+                } else {
+                    self.handle_tab_command(tab_cmd)?;
+                }
                 continue;
             }
             if !self.recovery
@@ -790,18 +811,212 @@ impl<'a> Agent<'a> {
             self.sync_tab_bar();
             self.screen.begin_turn(submitted_at);
 
-            let settings_changed = self.run_turn(&turn_resolved, &label)?;
-            self.tabs.set_busy(self.session_id, false);
-            self.finish_turn(turn_mode, &turn_provider, settings_changed)?;
-            if std::mem::take(&mut self.close_after_turn) {
-                self.handle_tab_command(tabs::TabCommand::CloseActive)?;
-            } else if let Some(next_dir) = self.pending_cd.take() {
-                self.apply_directory_change(next_dir)?;
-            } else if let Some(next_dir) = self.pending_new_tab_cd.take() {
-                self.open_new_tab_in(next_dir)?;
+            let outcome = self.run_turn(&turn_resolved, turn_mode, &label)?;
+            self.handle_turn_outcome(turn_mode, &turn_provider, outcome)?;
+        }
+        // Targeted cancellation of any still-running background turns before exiting.
+        for (sid, bg) in self.bg_turns.drain() {
+            bg.canceled.store(true, Ordering::Relaxed);
+            self.runtime.clear_session(sid);
+        }
+        Ok(())
+    }
+
+    fn handle_turn_outcome(
+        &mut self,
+        turn_mode: DialogMode,
+        turn_provider: &Provider,
+        outcome: turn::TurnOutcome,
+    ) -> Result<()> {
+        match outcome {
+            turn::TurnOutcome::Parked(tab_cmd) => {
+                if tab_cmd == tabs::TabCommand::New
+                    && let Some(next_dir) = self.pending_new_tab_cd.take()
+                {
+                    self.open_new_tab_in(next_dir)?;
+                } else {
+                    self.handle_tab_command(tab_cmd)?;
+                }
+            }
+            turn::TurnOutcome::Finished {
+                settings_changed,
+                succeeded,
+            } => {
+                self.tabs.set_busy(self.session_id, false);
+                if succeeded {
+                    self.screen.arm_queued_for_send();
+                } else {
+                    self.screen.return_queued_to_draft();
+                }
+                self.finish_turn(turn_mode, turn_provider, settings_changed)?;
+                if std::mem::take(&mut self.close_after_turn) {
+                    self.handle_tab_command(tabs::TabCommand::CloseActive)?;
+                } else if let Some(next_dir) = self.pending_cd.take() {
+                    self.apply_directory_change(next_dir)?;
+                } else if let Some(next_dir) = self.pending_new_tab_cd.take() {
+                    self.open_new_tab_in(next_dir)?;
+                }
             }
         }
         Ok(())
+    }
+
+    pub(super) fn poll_background_turns(&mut self) -> Result<bool> {
+        if self.bg_turns.is_empty() {
+            return Ok(false);
+        }
+        let ids: Vec<u128> = self.bg_turns.keys().copied().collect();
+        let mut changed = false;
+        let mut finished: Vec<u128> = Vec::new();
+        for sid in ids {
+            let Some(bg) = self.bg_turns.get_mut(&sid) else {
+                continue;
+            };
+            if bg.pending_reply.is_some() {
+                continue;
+            }
+            let report = self.runtime.drain_batch(&bg.rx, runtime::EVENT_BATCH_LIMIT);
+            if report.dirty {
+                changed = true;
+            }
+            if !self.runtime.accepts(bg.op_key) {
+                finished.push(sid);
+            }
+        }
+        let mut save_needed = false;
+        for sid in finished {
+            let Some(mut bg) = self.bg_turns.remove(&sid) else {
+                continue;
+            };
+            changed = true;
+            if let Some(learned) = bg.pool_batch.learned() {
+                let conn = bg.resolved.provider.connection.id;
+                let limits = &mut self.state.settings.provider_limits;
+                if limits.get(&conn).is_none_or(|cur| {
+                    learned.count < cur.count
+                        || (learned.count == cur.count && cur.estimated && !learned.estimated)
+                }) {
+                    limits.insert(conn, learned);
+                    save_needed = true;
+                }
+            }
+            let (output, finished_reply, interrupted, err_msg) =
+                if let Some(st) = self.runtime.state_mut(sid) {
+                    (
+                        std::mem::take(&mut st.output),
+                        st.finished_reply.take(),
+                        st.interrupted,
+                        st.error.take().map(|(m, _, _)| m),
+                    )
+                } else {
+                    (String::new(), None, false, None)
+                };
+            if let Some(reply) = finished_reply {
+                let native = !reply.calls.is_empty() && !bg.chat_only;
+                let fallback = !bg.chat_only && !native && parse_action(&reply.content).is_some();
+                if native || fallback {
+                    // Tool round requires interactive UI/approvals — keep parked and mark `?`
+                    // on the background tab without stealing active focus.
+                    bg.pending_reply = Some(reply);
+                    self.runtime.start(bg.op_key);
+                    self.runtime.dispatch(runtime::Envelope {
+                        key: bg.op_key,
+                        payload: runtime::Payload::NeedDecision(runtime::DecisionKind::Approval {
+                            title: tr!("Требуется действие во вкладке", "Action needed in tab")
+                                .into(),
+                            body: String::new(),
+                        }),
+                    });
+                    self.bg_turns.insert(sid, bg);
+                    continue;
+                }
+                self.runtime.retire(bg.op_key);
+                self.tabs.set_busy(sid, false);
+                if let Some(tab) = self.tab_states.get_mut(&sid) {
+                    let entry = tab.history.len();
+                    tab.history.push(Message {
+                        role: "assistant".into(),
+                        content: reply.content.clone(),
+                        reasoning: reply.reasoning.clone(),
+                        public_summary: reply.public_summary.clone(),
+                        ..Default::default()
+                    });
+                    if tab.planning && (!reply.content.trim().is_empty() || !tab.plan.is_empty()) {
+                        tab.proposed_plan = Some(if tab.plan.is_empty() {
+                            reply.content.clone()
+                        } else {
+                            format!("{}\n\n{}", tab.plan.render(), reply.content.trim())
+                        });
+                    }
+                    if !reply.raw_reasoning.is_empty() {
+                        tab.wire.insert(entry, reply);
+                    }
+                    if tab.ui.queued.is_some() {
+                        tab.ui.submit_queued = true;
+                    }
+                    if !tab.temporary {
+                        let history_clone = tab.history.clone();
+                        let mode_val = tab.ui.dialog_mode;
+                        let plan_clone = tab.plan.clone();
+                        let choice_clone = tab.choice.clone();
+                        let efforts_clone = tab.efforts.clone();
+                        let proposal_clone = tab.proposed_plan.clone();
+                        if let Some(idx) = self.find_session_index(sid) {
+                            self.state.sessions[idx].messages = history_clone;
+                            self.state.sessions[idx].mode = mode_val;
+                            self.state.sessions[idx].plan = plan_clone;
+                            self.state.sessions[idx].model = choice_clone;
+                            self.state.sessions[idx].efforts = efforts_clone;
+                            self.state.sessions[idx].proposal = proposal_clone;
+                            save_needed = true;
+                        }
+                    }
+                }
+                self.runtime.mark_done_unseen(sid);
+            } else {
+                self.runtime.retire(bg.op_key);
+                self.tabs.set_busy(sid, false);
+                if let Some(tab) = self.tab_states.get_mut(&sid) {
+                    if bg.canceled.load(Ordering::Relaxed) {
+                        let partial = output.trim_start();
+                        if !partial.is_empty() {
+                            tab.history.push(Message {
+                                role: "interrupted".into(),
+                                content: output,
+                                reasoning: None,
+                                ..Default::default()
+                            });
+                        }
+                    } else {
+                        let detail = if interrupted {
+                            InterruptedStream.to_string()
+                        } else {
+                            err_msg.unwrap_or_else(|| "Provider worker stopped".into())
+                        };
+                        chat_error(
+                            &mut tab.history,
+                            tr!("Ошибка провайдера", "Provider error"),
+                            detail,
+                        );
+                    }
+                    tab.resume_turn = true;
+                    tab.ui.submit_queued = false;
+                    if let Some(queued) = tab.ui.queued.take() {
+                        if tab.ui.draft.is_empty() {
+                            tab.ui.draft = queued;
+                        } else if tab.ui.saved_draft.is_none() {
+                            let newer = std::mem::replace(&mut tab.ui.draft, queued);
+                            tab.ui.saved_draft = Some(newer);
+                        }
+                    }
+                }
+            }
+        }
+        if save_needed && !self.recovery {
+            save(self.profile.work.path(), &self.state)?;
+            self.profile.save_background()?;
+        }
+        Ok(changed)
     }
 
     pub(super) fn find_session_index(&self, id: u128) -> Option<usize> {
@@ -836,6 +1051,7 @@ impl<'a> Agent<'a> {
             .iter()
             .map(|&id| {
                 let phase = self.runtime.phase(id);
+                let done = self.runtime.is_done_unseen(id);
                 if id == self.session_id {
                     let title = if self.temporary && self.history.is_empty() {
                         tr!("Временный чат", "Temporary").to_owned()
@@ -848,6 +1064,7 @@ impl<'a> Agent<'a> {
                         busy: self.tabs.is_busy(id) || phase.is_busy(),
                         asking: phase.needs_decision(),
                         conflict: phase.is_conflict(),
+                        done: false,
                         temporary: self.temporary,
                     }
                 } else if let Some(st) = self.tab_states.get(&id) {
@@ -862,6 +1079,7 @@ impl<'a> Agent<'a> {
                         busy: self.tabs.is_busy(id) || phase.is_busy(),
                         asking: st.ui.pending_questions.is_some() || phase.needs_decision(),
                         conflict: phase.is_conflict(),
+                        done,
                         temporary: st.temporary,
                     }
                 } else {
@@ -871,6 +1089,7 @@ impl<'a> Agent<'a> {
                         busy: self.tabs.is_busy(id) || phase.is_busy(),
                         asking: phase.needs_decision(),
                         conflict: phase.is_conflict(),
+                        done,
                         temporary: false,
                     }
                 }
@@ -884,6 +1103,9 @@ impl<'a> Agent<'a> {
         {
             self.desktop_access.reset_chat();
             self.desktop = None;
+            if self.desktop_owner == Some(self.session_id) {
+                self.desktop_owner = None;
+            }
             self.screen.desktop_active(false);
         }
         self.preview = None;
@@ -1064,6 +1286,7 @@ impl<'a> Agent<'a> {
                 let target_id = self.session_id;
                 self.close_tab_id(target_id)?;
             }
+            tabs::TabCommand::PollBg => {}
             tabs::TabCommand::Restore => {
                 if let Some(restored_id) = self.tabs.restore() {
                     self.stash_active_tab();
@@ -1084,11 +1307,17 @@ impl<'a> Agent<'a> {
             if !self.screen.confirm_close_busy_tab()? {
                 return Ok(());
             }
+            if let Some(bg) = self.bg_turns.remove(&target_id) {
+                bg.canceled.store(true, Ordering::Relaxed);
+            }
             self.runtime.clear_session(target_id);
             self.tabs.close_stopped(target_id);
         } else if !self.tabs.close_idle(target_id) {
             return Ok(());
         } else {
+            if let Some(bg) = self.bg_turns.remove(&target_id) {
+                bg.canceled.store(true, Ordering::Relaxed);
+            }
             self.runtime.clear_session(target_id);
         }
         if target_id == self.session_id {
@@ -1225,6 +1454,9 @@ impl<'a> Agent<'a> {
         {
             self.desktop_access.end_turn();
             self.desktop = None;
+            if self.desktop_owner == Some(self.session_id) {
+                self.desktop_owner = None;
+            }
             self.screen.desktop_active(false);
         }
         if self

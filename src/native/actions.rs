@@ -159,7 +159,7 @@ impl Agent<'_> {
                                 let connection = provider.connection.id;
                                 let delegate_root = directory.to_path_buf();
                                 let cancel = AtomicBool::new(false);
-                                let batch = subagents::Batch::new(tasks.len() as u8);
+                                let batch = self.pool.for_connection(connection, limit);
                                 let result = std::thread::scope(|scope| {
                                     let worker = scope.spawn(|| {
                                         run_subagent_group(
@@ -167,7 +167,7 @@ impl Agent<'_> {
                                             delegate_root,
                                             tasks,
                                             &cancel,
-                                            &batch,
+                                            batch.as_ref(),
                                         )
                                     });
                                     self.screen.wait_for_tool(
@@ -534,11 +534,20 @@ impl Agent<'_> {
                                 "Input is unavailable in diagnose mode."
                             )
                         );
+                        ensure!(
+                            self.desktop_owner
+                                .is_none_or(|owner| owner == self.session_id),
+                            tr!(
+                                "Управление рабочим столом уже занято другой вкладкой.",
+                                "Desktop control is currently owned by another tab."
+                            )
+                        );
                         let stop = self.desktop_access.authorize(
                             &mut self.screen,
                             permissions,
                             self.state.settings.desktop,
                         )?;
+                        self.desktop_owner = Some(self.session_id);
                         match operation {
                             "computer_list" => {
                                 let list = desktop::list()

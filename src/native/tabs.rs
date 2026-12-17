@@ -80,6 +80,7 @@ pub(in crate::native) struct TabBarItem {
     pub busy: bool,
     pub asking: bool,
     pub conflict: bool,
+    pub done: bool,
     pub temporary: bool,
 }
 
@@ -92,6 +93,7 @@ pub(in crate::native) enum TabCommand {
     Restore,
     Step(isize),
     SelectSlot(usize),
+    PollBg,
 }
 
 const CONTROL_PREFIX: &str = "\0__tab:";
@@ -105,6 +107,7 @@ pub(in crate::native) fn encode_control(cmd: TabCommand) -> String {
         TabCommand::Restore => format!("{CONTROL_PREFIX}restore"),
         TabCommand::Step(d) => format!("{CONTROL_PREFIX}step:{d}"),
         TabCommand::SelectSlot(i) => format!("{CONTROL_PREFIX}slot:{i}"),
+        TabCommand::PollBg => format!("{CONTROL_PREFIX}poll_bg"),
     }
 }
 
@@ -118,6 +121,9 @@ pub(in crate::native) fn parse_control(input: &str) -> Option<TabCommand> {
     }
     if rest == "restore" {
         return Some(TabCommand::Restore);
+    }
+    if rest == "poll_bg" {
+        return Some(TabCommand::PollBg);
     }
     if let Some(n) = rest.strip_prefix("switch:") {
         return n.parse::<usize>().ok().map(TabCommand::Switch);

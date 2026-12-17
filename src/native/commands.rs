@@ -23,6 +23,7 @@ impl Agent<'_> {
         if command == desktop::STOP_COMMAND {
             self.desktop = None;
             self.desktop_access.stop();
+            self.desktop_owner = None;
             self.images.clear();
             self.screen.desktop_active(false);
             self.screen

@@ -1,9 +1,13 @@
+pub(in crate::native) use super::subagents::Pool;
 use super::{
     Provider,
+    draft::Draft,
     events::{CommandEvent, OpKey},
     provider::{Delta, InterruptedStream, Reply, RequestPlan, request},
     questions::Questions,
+    subagents::Batch as PoolBatch,
 };
+use anyhow::{Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -154,9 +158,49 @@ pub(in crate::native) struct Runtime {
     active_session: Option<u128>,
     notifications: HashMap<u128, String>,
     completed_tools: HashMap<(u128, u64), HashSet<String>>,
+    queued: HashMap<u128, Draft>,
+    done_unseen: HashSet<u128>,
 }
 
 impl Runtime {
+    /// Begins a turn for `key.session` ONLY if that session does not already have a live operation.
+    /// Different sessions may run concurrently while each session allows at most one active turn.
+    pub(in crate::native) fn try_begin(&mut self, key: OpKey) -> bool {
+        if self
+            .sessions
+            .get(&key.session)
+            .is_some_and(|st| st.phase.is_live())
+        {
+            return false;
+        }
+        self.start(key);
+        true
+    }
+
+    /// Stores a confirmed next message for a busy session.
+    #[allow(dead_code)]
+    pub(in crate::native) fn queue(&mut self, session: u128, draft: Draft) -> Result<()> {
+        ensure!(!draft.is_empty(), "Cannot queue an empty draft");
+        self.queued.insert(session, draft);
+        Ok(())
+    }
+
+    /// Retracts and returns the queued draft for `session`, if one is stored.
+    #[allow(dead_code)]
+    pub(in crate::native) fn retract(&mut self, session: u128) -> Option<Draft> {
+        self.queued.remove(&session)
+    }
+
+    pub(in crate::native) fn mark_done_unseen(&mut self, session: u128) {
+        if self.active_session != Some(session) {
+            self.done_unseen.insert(session);
+        }
+    }
+
+    pub(in crate::native) fn is_done_unseen(&self, session: u128) -> bool {
+        self.done_unseen.contains(&session)
+    }
+
     pub(in crate::native) fn start(&mut self, key: OpKey) {
         if let Some(prev) = self.sessions.get(&key.session)
             && prev.key != key
@@ -165,6 +209,7 @@ impl Runtime {
             self.retired.insert(prev.key);
         }
         self.retired.remove(&key);
+        self.done_unseen.remove(&key.session);
         self.sessions.insert(key.session, OpState::new(key));
     }
 
@@ -326,6 +371,7 @@ impl Runtime {
 
     pub(in crate::native) fn set_active_session(&mut self, session: u128) {
         self.active_session = Some(session);
+        self.done_unseen.remove(&session);
     }
 
     #[allow(dead_code)]
@@ -374,19 +420,25 @@ impl Runtime {
             self.retired.insert(state.key);
         }
         self.notifications.remove(&session);
+        self.queued.remove(&session);
+        self.done_unseen.remove(&session);
         self.completed_tools.retain(|&(s, _), _| s != session);
     }
 
-    /// Spawns a provider HTTP streaming request on a worker thread, publishing scoped `Envelope`s
-    /// into `tx` and observing the operation's cancel token.
-    pub(in crate::native) fn spawn_provider_request(
+    /// Spawns a provider HTTP streaming request on a worker thread, acquiring the per-connection
+    /// `pool_batch` concurrency slot ONLY around the live HTTP call (releasing it before approvals,
+    /// questions, write waits, or child subagent execution).
+    pub(in crate::native) fn spawn_provider_request_pooled(
         &mut self,
         key: OpKey,
         provider: Provider,
         plan: RequestPlan,
+        pool_batch: Arc<PoolBatch>,
         tx: mpsc::Sender<Envelope>,
     ) -> Arc<AtomicBool> {
-        self.start(key);
+        if !self.try_begin(key) {
+            self.start(key);
+        }
         let cancel = self
             .cancel_token(key)
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
@@ -407,7 +459,9 @@ impl Runtime {
                     }
                 }
             });
-            let result = request(&provider, &plan, &worker_cancel, delta_tx);
+            let result = pool_batch.request(&worker_cancel, || {
+                request(&provider, &plan, &worker_cancel, delta_tx)
+            });
             let _ = forwarder.join();
             let payload = if worker_cancel.load(Ordering::Relaxed) {
                 Payload::Cancelled
@@ -645,5 +699,270 @@ mod tests {
         r.record_completed_tool(9, 3, "call_1:write".into());
         assert!(r.is_tool_completed(9, 3, "call_1:write"));
         assert!(!r.is_tool_completed(9, 4, "call_1:write"));
+    }
+
+    #[test]
+    fn tui12_19_parallel() -> anyhow::Result<()> {
+        let mut r = Runtime::default();
+        let a = OpKey {
+            session: 8,
+            turn: 1,
+            op: 1,
+        };
+        assert!(r.try_begin(a));
+        assert!(r.try_begin(OpKey { session: 9, ..a }));
+        assert!(!r.try_begin(OpKey { turn: 2, ..a }));
+        let mut d = Draft::default();
+        d.insert("ещё");
+        r.queue(8, d)?;
+        assert!(r.retract(9).is_none());
+        assert_eq!(r.retract(8).unwrap().plain(), "ещё");
+        Ok(())
+    }
+
+    #[test]
+    fn tui12_19_stalled_approval_in_tab_a_does_not_block_tab_b() {
+        let mut r = Runtime::default();
+        let a = OpKey {
+            session: 101,
+            turn: 1,
+            op: 1,
+        };
+        let b = OpKey {
+            session: 202,
+            turn: 1,
+            op: 1,
+        };
+        r.set_active_session(101);
+        assert!(r.try_begin(a));
+        assert!(r.dispatch(Envelope {
+            key: a,
+            payload: Payload::NeedDecision(DecisionKind::Approval {
+                title: "Approve A".into(),
+                body: "Write file".into(),
+            }),
+        }));
+        assert_eq!(r.phase(101), Phase::AwaitingDecision);
+
+        // User switches to tab B while A stays stalled on approval; B runs to completion.
+        r.set_active_session(202);
+        assert!(r.try_begin(b));
+        assert!(r.dispatch(Envelope {
+            key: b,
+            payload: Payload::Delta(Delta::Content("Done in B".into())),
+        }));
+        assert!(r.dispatch(Envelope {
+            key: b,
+            payload: Payload::ToolDone,
+        }));
+        assert_eq!(r.phase(202), Phase::Done);
+        // Tab A is still waiting for its own approval without stealing focus from B.
+        assert_eq!(r.phase(101), Phase::AwaitingDecision);
+        assert_eq!(r.active_session(), Some(202));
+
+        // Background completion indicator on an inactive tab clears once switched to.
+        r.set_active_session(101);
+        r.mark_done_unseen(202);
+        assert!(r.is_done_unseen(202));
+        r.set_active_session(202);
+        assert!(!r.is_done_unseen(202));
+    }
+
+    #[test]
+    fn tui12_19_barrier_two_turns_disjoint_same_file_group_refresh_and_restart()
+    -> anyhow::Result<()> {
+        use crate::native::{
+            Message, Session, State,
+            changes::{Batch, Change},
+            models::load_state,
+            save, state_path,
+            writes::{Baseline, Conflict, Writes},
+        };
+        use std::{path::Path, sync::Barrier};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_path_buf();
+        std::fs::write(root.join("alpha.txt"), "a0")?;
+        std::fs::write(root.join("beta.txt"), "b0")?;
+        std::fs::write(root.join("shared.txt"), "s0")?;
+        let writes = Writes::default();
+
+        // 1. Barrier-synchronized disjoint writes: both succeed.
+        let read_bar = Arc::new(Barrier::new(2));
+        let apply_bar = Arc::new(Barrier::new(2));
+        let (r1, r2) = std::thread::scope(|s| {
+            let w1 = writes.clone();
+            let rb1 = Arc::clone(&read_bar);
+            let ab1 = Arc::clone(&apply_bar);
+            let p1 = root.clone();
+            let t1 = s.spawn(move || -> anyhow::Result<Batch> {
+                let mut base = Baseline::default();
+                base.remember(&p1, Path::new("alpha.txt"))?;
+                rb1.wait();
+                let batch = Batch::prepare(
+                    &p1,
+                    vec![Change::Edit {
+                        path: "alpha.txt".into(),
+                        before: "a0".into(),
+                        after: "a1".into(),
+                    }],
+                )?;
+                ab1.wait();
+                w1.apply(&base, &batch)
+            });
+
+            let w2 = writes.clone();
+            let rb2 = Arc::clone(&read_bar);
+            let ab2 = Arc::clone(&apply_bar);
+            let p2 = root.clone();
+            let t2 = s.spawn(move || -> anyhow::Result<Batch> {
+                let mut base = Baseline::default();
+                base.remember(&p2, Path::new("beta.txt"))?;
+                rb2.wait();
+                let batch = Batch::prepare(
+                    &p2,
+                    vec![Change::Edit {
+                        path: "beta.txt".into(),
+                        before: "b0".into(),
+                        after: "b1".into(),
+                    }],
+                )?;
+                ab2.wait();
+                w2.apply(&base, &batch)
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert!(r1.is_ok() && r2.is_ok());
+        assert_eq!(std::fs::read_to_string(root.join("alpha.txt"))?, "a1");
+        assert_eq!(std::fs::read_to_string(root.join("beta.txt"))?, "b1");
+
+        // 2. Barrier-synchronized same-file writes: exactly ONE succeeds, the second gets Conflict.
+        let read_bar = Arc::new(Barrier::new(2));
+        let apply_bar = Arc::new(Barrier::new(2));
+        let (s1, s2) = std::thread::scope(|s| {
+            let w1 = writes.clone();
+            let rb1 = Arc::clone(&read_bar);
+            let ab1 = Arc::clone(&apply_bar);
+            let p1 = root.clone();
+            let t1 = s.spawn(move || -> anyhow::Result<Batch> {
+                let mut base = Baseline::default();
+                base.remember(&p1, Path::new("shared.txt"))?;
+                rb1.wait();
+                let batch = Batch::prepare(
+                    &p1,
+                    vec![Change::Edit {
+                        path: "shared.txt".into(),
+                        before: "s0".into(),
+                        after: "turn1".into(),
+                    }],
+                )?;
+                ab1.wait();
+                w1.apply(&base, &batch)
+            });
+
+            let w2 = writes.clone();
+            let rb2 = Arc::clone(&read_bar);
+            let ab2 = Arc::clone(&apply_bar);
+            let p2 = root.clone();
+            let t2 = s.spawn(move || -> anyhow::Result<Batch> {
+                let mut base = Baseline::default();
+                base.remember(&p2, Path::new("shared.txt"))?;
+                rb2.wait();
+                let batch = Batch::prepare(
+                    &p2,
+                    vec![Change::Edit {
+                        path: "shared.txt".into(),
+                        before: "s0".into(),
+                        after: "turn2".into(),
+                    }],
+                )?;
+                ab2.wait();
+                w2.apply(&base, &batch)
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        let successes = [s1.is_ok(), s2.is_ok()].into_iter().filter(|&x| x).count();
+        assert_eq!(successes, 1, "exactly one competing turn may win");
+        let conflict_err = if s1.is_err() {
+            s1.err().unwrap()
+        } else {
+            s2.err().unwrap()
+        };
+        assert!(conflict_err.is::<Conflict>());
+        let winner = std::fs::read_to_string(root.join("shared.txt"))?;
+        assert!(winner == "turn1" || winner == "turn2");
+
+        // 3. Multi-file group conflict -> stops before creating first file; refresh then second conflict stops again.
+        let mut group_base = Baseline::default();
+        group_base.remember(&root, Path::new("new_in_group.txt"))?;
+        group_base.remember(&root, Path::new("shared.txt"))?;
+        std::fs::write(root.join("shared.txt"), "external_between_read_and_apply")?;
+        let group_batch = Batch::prepare(
+            &root,
+            vec![
+                Change::Create {
+                    path: "new_in_group.txt".into(),
+                    content: "should_not_exist".into(),
+                },
+                Change::Edit {
+                    path: "shared.txt".into(),
+                    before: "external_between_read_and_apply".into(),
+                    after: "refreshed_v1".into(),
+                },
+            ],
+        )?;
+        assert!(writes.apply(&group_base, &group_batch).is_err());
+        assert!(!root.join("new_in_group.txt").exists());
+
+        // Refresh baseline, then external edit arrives again before re-confirmed apply -> conflicts again!
+        group_base.remember(&root, Path::new("shared.txt"))?;
+        let refreshed_batch = Batch::prepare(
+            &root,
+            vec![Change::Edit {
+                path: "shared.txt".into(),
+                before: "external_between_read_and_apply".into(),
+                after: "refreshed_v2".into(),
+            }],
+        )?;
+        std::fs::write(root.join("shared.txt"), "second_external_edit")?;
+        assert!(writes.apply(&group_base, &refreshed_batch).is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("shared.txt"))?,
+            "second_external_edit"
+        );
+
+        // 4. Persisted session snapshot integrity after simulated restart.
+        let work = tempfile::tempdir()?;
+        let state = State {
+            sessions: vec![
+                Session {
+                    id: Some("00000000000000000000000000000008".into()),
+                    project: "p".into(),
+                    messages: vec![Message {
+                        role: "user".into(),
+                        content: "tab A".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                Session {
+                    id: Some("00000000000000000000000000000009".into()),
+                    project: "p".into(),
+                    messages: vec![Message {
+                        role: "user".into(),
+                        content: "tab B".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..State::default()
+        };
+        save(work.path(), &state)?;
+        let reloaded = load_state(std::fs::File::open(state_path(work.path()))?)?;
+        assert_eq!(reloaded.sessions.len(), 2);
+        assert_eq!(reloaded.sessions[0].messages[0].content, "tab A");
+        assert_eq!(reloaded.sessions[1].messages[0].content, "tab B");
+        Ok(())
     }
 }

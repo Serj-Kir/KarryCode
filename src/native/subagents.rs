@@ -128,14 +128,29 @@ struct Active {
 
 impl Batch {
     pub fn new(count: u8) -> Self {
+        let cap = count.max(1);
         Self {
-            initial: count,
+            initial: cap,
             state: Mutex::new(Active {
                 running: 0,
-                ceiling: count,
+                ceiling: cap,
                 learned: None,
             }),
             available: Condvar::new(),
+        }
+    }
+
+    /// Updates the configured ceiling for this connection without exceeding any learned provider cap.
+    pub fn set_limit(&self, limit: u8) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = limit.max(1);
+        let next = match state.learned {
+            Some(learned) => cap.min(learned.count.max(1)),
+            None => cap,
+        };
+        if state.ceiling != next {
+            state.ceiling = next;
+            self.available.notify_all();
         }
     }
 
@@ -186,6 +201,26 @@ impl Drop for Slot<'_> {
     fn drop(&mut self) {
         self.0.state.lock().unwrap().running -= 1;
         self.0.available.notify_all();
+    }
+}
+
+/// Shared per-connection concurrency pool used by both interactive session tabs and subagents.
+/// Slots are acquired strictly around live HTTP requests and released before approvals, questions,
+/// write waits, or child subagent calls.
+#[derive(Clone, Default)]
+pub(in crate::native) struct Pool {
+    batches: std::sync::Arc<Mutex<std::collections::HashMap<u32, std::sync::Arc<Batch>>>>,
+}
+
+impl Pool {
+    pub(in crate::native) fn for_connection(&self, id: u32, limit: u8) -> std::sync::Arc<Batch> {
+        let cap = limit.max(1);
+        let mut map = self.batches.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry(id)
+            .or_insert_with(|| std::sync::Arc::new(Batch::new(cap)));
+        entry.set_limit(cap);
+        std::sync::Arc::clone(entry)
     }
 }
 
@@ -512,5 +547,90 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn tui12_19_connection_pool_limits_cancel_and_provider_cap() {
+        use std::sync::{Arc, Barrier};
+
+        let pool = Pool::default();
+        // Limit 1: second request waits until first finishes OR is cancelled while waiting.
+        let b1 = pool.for_connection(7, 1);
+        let b1_same = pool.for_connection(7, 1);
+        assert!(Arc::ptr_eq(&b1, &b1_same));
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(AtomicBool::new(false));
+        let cancel_first = Arc::new(AtomicBool::new(false));
+        let cancel_waiter = Arc::new(AtomicBool::new(false));
+
+        let b_hold = Arc::clone(&b1);
+        let bar_hold = Arc::clone(&entered);
+        let rel_hold = Arc::clone(&release);
+        let cf = Arc::clone(&cancel_first);
+        let t1 = thread::spawn(move || {
+            b_hold
+                .request(&cf, || {
+                    bar_hold.wait();
+                    while !rel_hold.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(())
+                })
+                .unwrap()
+        });
+        entered.wait();
+
+        // Waiting request cancels cleanly while slot 1/1 is occupied
+        let b_wait = Arc::clone(&b1);
+        let cw = Arc::clone(&cancel_waiter);
+        let t_wait = thread::spawn(move || {
+            b_wait.request(&cw, || -> Result<()> {
+                panic!("canceled waiter must not execute");
+            })
+        });
+        thread::sleep(Duration::from_millis(40));
+        cancel_waiter.store(true, Ordering::Relaxed);
+        assert!(t_wait.join().unwrap().is_err());
+
+        release.store(true, Ordering::Release);
+        t1.join().unwrap();
+
+        // Limit 2: two concurrent requests execute in parallel; learning cap 1 narrows ceiling.
+        let b2 = pool.for_connection(8, 2);
+        let bar2 = Arc::new(Barrier::new(2));
+        let ok = AtomicBool::new(false);
+        let ok_ref = &ok;
+        thread::scope(|s| {
+            let b_a = Arc::clone(&b2);
+            let ba = Arc::clone(&bar2);
+            s.spawn(move || {
+                b_a.request(ok_ref, || {
+                    ba.wait();
+                    Ok(())
+                })
+                .unwrap();
+            });
+            let b_b = Arc::clone(&b2);
+            let bb = Arc::clone(&bar2);
+            s.spawn(move || {
+                b_b.request(ok_ref, || {
+                    bb.wait();
+                    Ok(())
+                })
+                .unwrap();
+            });
+        });
+
+        let cap_err = ConcurrencyError::parse(
+            r#"{"error":{"code":"concurrency_limit_exceeded","limit":1}}"#,
+            "HTTP 429".into(),
+        )
+        .unwrap();
+        let _ = b2.request::<()>(&ok, || Err(cap_err.into()));
+        assert_eq!(b2.learned().unwrap().count, 1);
+        // Requesting a higher limit from settings must still respect the learned provider cap
+        let b2_again = pool.for_connection(8, 4);
+        assert_eq!(b2_again.state.lock().unwrap().ceiling, 1);
     }
 }

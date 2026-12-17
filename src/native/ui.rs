@@ -605,6 +605,7 @@ pub struct Screen {
     tab_bar_scroll: usize,
     tab_bar_last_active: usize,
     tab_bar_manual_scroll: bool,
+    has_background_turns: bool,
     hovered_id: Option<u64>,
     panel_hover: Option<PanelTarget>,
     headless: Option<super::headless::Headless>,
@@ -614,9 +615,9 @@ pub struct Screen {
 pub(in crate::native) struct TabUiState {
     pub draft: Draft,
     submitted_draft: Option<Draft>,
-    saved_draft: Option<Draft>,
-    queued: Option<Draft>,
-    submit_queued: bool,
+    pub saved_draft: Option<Draft>,
+    pub queued: Option<Draft>,
+    pub submit_queued: bool,
     submitted: Vec<Draft>,
     nav: Option<usize>,
     selected: usize,
@@ -795,6 +796,7 @@ impl Screen {
             tab_bar_scroll: 0,
             tab_bar_last_active: 0,
             tab_bar_manual_scroll: false,
+            has_background_turns: false,
             hovered_id: None,
             panel_hover: None,
             headless,
@@ -1107,6 +1109,37 @@ impl Screen {
                 }
                 _ => {}
             }
+        }
+    }
+
+    pub(in crate::native) fn set_background_active(&mut self, active: bool) {
+        self.has_background_turns = active;
+    }
+
+    pub(in crate::native) fn confirm_queue_message(&mut self, preview: &str) -> Result<bool> {
+        if self.headless.is_some() {
+            return Ok(false);
+        }
+        let was_approval = std::mem::replace(&mut self.approval_card, true);
+        let clipped = clip(&sanitize_text(preview), 48);
+        let title = trf!(
+            "Поставить в очередь? · {clipped}",
+            "Queue next message? · {clipped}"
+        );
+        let options = [
+            tr!("Поставить в очередь", "Queue message").into(),
+            tr!("Оставить в черновике", "Keep in draft").into(),
+        ];
+        let picked = self.choose(&title, &options);
+        self.approval_card = was_approval;
+        Ok(picked? == Some(0))
+    }
+
+    /// Arms a previously confirmed queued draft to submit on the next idle `input()` call.
+    /// Unconfirmed draft text in the editor is never auto-submitted.
+    pub(in crate::native) fn arm_queued_for_send(&mut self) {
+        if self.queued.is_some() {
+            self.submit_queued = true;
         }
     }
 
@@ -1699,6 +1732,11 @@ impl Screen {
                 self.draw(history, None, model, directory)?;
                 redraw = false;
             }
+            if self.has_background_turns && !event::poll(Duration::from_millis(50))? {
+                return Ok(Some(super::tabs::encode_control(
+                    super::tabs::TabCommand::PollBg,
+                )));
+            }
             let event = event::read()?;
             if ignored_event(&event) {
                 continue;
@@ -2199,15 +2237,25 @@ impl Screen {
                         }
                         return Ok(StreamControl::Continue);
                     }
-                    input::UiAction::TabNew
-                    | input::UiAction::TabRestore
-                    | input::UiAction::TabStep(_)
-                    | input::UiAction::TabSelect(_) => {
-                        self.notice(tr!(
-                            "Дождись завершения запроса или останови его (Esc ×2).",
-                            "Wait for the running request to finish or stop it (Esc twice)."
-                        ));
-                        return Ok(StreamControl::Continue);
+                    input::UiAction::TabNew => {
+                        return Ok(StreamControl::Command(super::tabs::encode_control(
+                            super::tabs::TabCommand::New,
+                        )));
+                    }
+                    input::UiAction::TabRestore => {
+                        return Ok(StreamControl::Command(super::tabs::encode_control(
+                            super::tabs::TabCommand::Restore,
+                        )));
+                    }
+                    input::UiAction::TabStep(delta) => {
+                        return Ok(StreamControl::Command(super::tabs::encode_control(
+                            super::tabs::TabCommand::Step(delta),
+                        )));
+                    }
+                    input::UiAction::TabSelect(idx) => {
+                        return Ok(StreamControl::Command(super::tabs::encode_control(
+                            super::tabs::TabCommand::SelectSlot(idx),
+                        )));
                     }
                     input::UiAction::ScrollTabs(delta) => {
                         self.scroll_tab_bar(if delta < 0 { -1 } else { 1 });
@@ -2297,6 +2345,20 @@ impl Screen {
                             let command = self.draft.slash_command().unwrap_or_default();
                             self.draft.clear();
                             return Ok(StreamControl::Command(command));
+                        }
+                        KeyCode::Enter
+                            if !self.draft.is_empty() && key.modifiers == KeyModifiers::NONE =>
+                        {
+                            let preview = self.draft.plain();
+                            if self.confirm_queue_message(&preview)? {
+                                let queued = std::mem::take(&mut self.draft);
+                                self.queued = Some(queued);
+                                self.submit_queued = false;
+                                self.notice(tr!(
+                                    "Сообщение поставлено в очередь. Кликни по строке очереди, чтобы вернуть.",
+                                    "Message queued. Click the queue banner to retract it."
+                                ));
+                            }
                         }
                         KeyCode::Up if !items.is_empty() && key.modifiers == KeyModifiers::NONE => {
                             self.selected = (self.selected + items.len() - 1) % items.len()
@@ -3050,18 +3112,9 @@ impl Screen {
                 self.scroll_tab_bar(isize::from(delta));
                 Ok(None)
             }
-            input::HitTarget::Tab(index) => {
-                if self.last_streaming {
-                    self.notice(tr!(
-                        "Дождись завершения запроса или останови его (Esc ×2).",
-                        "Wait for the running request to finish or stop it (Esc twice)."
-                    ));
-                    return Ok(None);
-                }
-                Ok(Some(super::tabs::encode_control(
-                    super::tabs::TabCommand::Switch(index),
-                )))
-            }
+            input::HitTarget::Tab(index) => Ok(Some(super::tabs::encode_control(
+                super::tabs::TabCommand::Switch(index),
+            ))),
             input::HitTarget::CloseTab(index) => {
                 if self.last_streaming {
                     let is_active = self.tab_bar.get(index).is_some_and(|item| item.active);
@@ -3073,40 +3126,17 @@ impl Screen {
                         }
                         return Ok(None);
                     }
-                    self.notice(tr!(
-                        "Дождись завершения запроса или останови его (Esc ×2).",
-                        "Wait for the running request to finish or stop it (Esc twice)."
-                    ));
-                    return Ok(None);
                 }
                 Ok(Some(super::tabs::encode_control(
                     super::tabs::TabCommand::Close(index),
                 )))
             }
-            input::HitTarget::NewTab => {
-                if self.last_streaming {
-                    self.notice(tr!(
-                        "Дождись завершения запроса или останови его (Esc ×2).",
-                        "Wait for the running request to finish or stop it (Esc twice)."
-                    ));
-                    return Ok(None);
-                }
-                Ok(Some(super::tabs::encode_control(
-                    super::tabs::TabCommand::New,
-                )))
-            }
-            input::HitTarget::RestoreTab => {
-                if self.last_streaming {
-                    self.notice(tr!(
-                        "Дождись завершения запроса или останови его (Esc ×2).",
-                        "Wait for the running request to finish or stop it (Esc twice)."
-                    ));
-                    return Ok(None);
-                }
-                Ok(Some(super::tabs::encode_control(
-                    super::tabs::TabCommand::Restore,
-                )))
-            }
+            input::HitTarget::NewTab => Ok(Some(super::tabs::encode_control(
+                super::tabs::TabCommand::New,
+            ))),
+            input::HitTarget::RestoreTab => Ok(Some(super::tabs::encode_control(
+                super::tabs::TabCommand::Restore,
+            ))),
             input::HitTarget::ComposerAdd => {
                 self.attach_menu(directory)?;
                 Ok(None)
@@ -3115,6 +3145,19 @@ impl Screen {
                 if self.draft.is_empty()
                     || (self.draft.chips() == 0 && self.draft.plain().trim().is_empty())
                 {
+                    return Ok(None);
+                }
+                if self.last_streaming && self.draft.slash_command().is_none() {
+                    let preview = self.draft.plain();
+                    if self.confirm_queue_message(&preview)? {
+                        let queued = std::mem::take(&mut self.draft);
+                        self.queued = Some(queued);
+                        self.submit_queued = false;
+                        self.notice(tr!(
+                            "Сообщение поставлено в очередь. Кликни по строке очереди, чтобы вернуть.",
+                            "Message queued. Click the queue banner to retract it."
+                        ));
+                    }
                     return Ok(None);
                 }
                 if let Some(command) = self.draft.slash_command()
@@ -3190,6 +3233,15 @@ impl Screen {
             }
             input::HitTarget::DismissNotice => {
                 self.notice.clear();
+                Ok(None)
+            }
+            input::HitTarget::RetractQueued => {
+                if self.return_queued_to_draft() {
+                    self.notice(tr!(
+                        "Сообщение возвращено из очереди в черновик.",
+                        "Queued message returned to draft."
+                    ));
+                }
                 Ok(None)
             }
             input::HitTarget::CommandsButton => {
@@ -4877,6 +4929,7 @@ impl Screen {
                     busy: streaming,
                     asking: self.pending_questions.is_some(),
                     conflict: false,
+                    done: false,
                     temporary: self.temporary,
                 }];
                 &fallback_items
@@ -4933,6 +4986,8 @@ impl Screen {
                     "? "
                 } else if item.busy {
                     "◉ "
+                } else if item.done {
+                    "✓ "
                 } else if item.temporary {
                     "◌ "
                 } else {
@@ -5147,6 +5202,12 @@ impl Screen {
         } else {
             None
         };
+        let queued_y = if self.queued.is_some() && hist_h >= 2 {
+            hist_h -= 1;
+            Some(hist_y + hist_h)
+        } else {
+            None
+        };
 
         if hist_h > 0 && hist_w > 0 {
             let key = CacheKey {
@@ -5327,6 +5388,39 @@ impl Screen {
                     layout::Rect::new(pill_x as u16, pill_y as u16, used as u16, 1),
                     0x50_0000_0000,
                     input::HitTarget::ScrollLatest,
+                );
+            }
+        }
+
+        if let Some(y) = queued_y
+            && let Some(queued) = &self.queued
+        {
+            let q_hov = self.is_hovered(1029);
+            let preview = clip(
+                &sanitize_text(&queued.plain()),
+                hist_w.saturating_sub(24).max(10),
+            );
+            let label = trf!(
+                " ↳ В очереди: «{preview}»  × вернуть ",
+                " ↳ Queued: \"{preview}\"  × retract "
+            );
+            let style = if q_hov {
+                Style::fg(render::BG).with_bg(render::BRAND).bold()
+            } else {
+                Style::brand().with_bg(render::CHIP_BG)
+            };
+            let mut line = Line::of(label, style);
+            if line.width() > hist_w {
+                line = line.truncate(hist_w.saturating_sub(1));
+                line.push("…", style);
+            }
+            let qw = line.width();
+            put_line(&mut self.frame_out, hist_x, y, &line, hist_w)?;
+            if qw > 0 {
+                self.hits.push(
+                    layout::Rect::new(hist_x as u16, y as u16, qw as u16, 1),
+                    1029,
+                    input::HitTarget::RetractQueued,
                 );
             }
         }
@@ -9419,6 +9513,7 @@ mod tests {
             tab_bar_scroll: 0,
             tab_bar_last_active: 0,
             tab_bar_manual_scroll: false,
+            has_background_turns: false,
             hovered_id: None,
             panel_hover: None,
             headless: None,

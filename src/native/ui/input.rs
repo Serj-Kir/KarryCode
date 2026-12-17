@@ -62,6 +62,7 @@ pub(in crate::native) enum HitTarget {
     DetailsHint,
     ContextHint,
     DismissNotice,
+    RetractQueued,
     QuestionsBadge,
     QuestionTab(usize),
     QuestionPrev,
