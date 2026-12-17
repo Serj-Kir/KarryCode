@@ -104,7 +104,7 @@ impl Selection {
         } else {
             self.width
         };
-        Some(start..end)
+        (start < end).then_some(start..end)
     }
 
     pub fn highlight(&self, row: usize, line: &Line) -> Option<Line> {
@@ -493,6 +493,25 @@ mod tests {
             Some("界e\u{301}\nте")
         );
         assert!(selection.highlight(5, &view.rows[0]).is_some());
+    }
+
+    #[test]
+    fn a_release_at_the_start_of_the_next_row_adds_no_empty_line() {
+        let rows = [
+            Line::of("first paragraph", Style::plain()),
+            Line::of("second", Style::plain()),
+        ];
+        let selection = Selection {
+            anchor: Point { row: 0, column: 0 },
+            end: Point { row: 1, column: 0 },
+            width: 40,
+            dragging: false,
+            pressed_url: None,
+        };
+        assert_eq!(
+            selection.text(rows.iter().enumerate()).as_deref(),
+            Some("first paragraph")
+        );
     }
 
     #[test]

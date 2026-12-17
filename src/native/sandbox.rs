@@ -1,7 +1,7 @@
 use super::{changes::Change, permissions, tasks};
 #[cfg(unix)]
 use anyhow::Context;
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use std::{
     collections::BTreeMap,
     fs,
@@ -195,8 +195,32 @@ impl Workspace {
         let mut changes = Vec::new();
         for (path, before) in &self.before {
             let updated = after.get(path);
-            if updated == Some(before) || updated.is_none() && work.join(path).exists() {
+            if updated == Some(before) {
                 continue;
+            }
+            // An unsupported replacement can also be absent from the snapshot.
+            // Only a confirmed absence becomes a deletion.
+            if updated.is_none() {
+                match path_is_missing(&work, path) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        bail!(
+                            "{}",
+                            trf!(
+                                "Команда оставила {} в виде, который нельзя применить к проекту",
+                                "The command left {} in a form that cannot be applied to the project",
+                                path.display()
+                            )
+                        );
+                    }
+                    Err(error) => {
+                        return Err(anyhow::Error::from(error).context(trf!(
+                            "Не удалось проверить {} в изолированной копии",
+                            "Could not inspect {} in the isolated copy",
+                            path.display()
+                        )));
+                    }
+                }
             }
             changes.push(Change::Replace {
                 path: path.clone(),
@@ -211,6 +235,21 @@ impl Workspace {
         }
         Ok(changes)
     }
+}
+
+fn path_is_missing(root: &Path, path: &Path) -> std::io::Result<bool> {
+    let mut entry = root.to_path_buf();
+    // Check parent directories before asking for metadata on a child.
+    for component in path.components() {
+        entry.push(component);
+        match fs::symlink_metadata(&entry) {
+            Ok(metadata) if metadata.is_dir() && !crate::safe_files::is_link(&metadata) => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 fn snapshot(root: &Path, copy_to: Option<&Path>, cancel: Option<&AtomicBool>) -> Result<Snapshot> {
@@ -349,6 +388,57 @@ mod tests {
         };
         fs::write(root.path().join("notes.txt"), "parallel change")?;
         assert!(super::super::changes::Batch::prepare(root.path(), workspace.changes()?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_binary_rewrite_is_reported_instead_of_dropped() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let temp = tempfile::tempdir()?;
+        let stage = temp.path().join("work");
+        fs::create_dir(&stage)?;
+        fs::write(root.path().join("notes.txt"), "before")?;
+        let before = snapshot(root.path(), Some(&stage), None)?;
+        fs::write(stage.join("notes.txt"), b"bin\0ary")?;
+        let workspace = Workspace {
+            temp,
+            before,
+            baseline: super::super::writes::Baseline::default(),
+        };
+        assert!(workspace.changes().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unsupported_parent_does_not_confirm_a_deletion() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = Path::new("notes/todo.txt");
+
+        assert!(path_is_missing(root.path(), path)?);
+        fs::write(root.path().join("notes"), "a regular file")?;
+        assert!(!path_is_missing(root.path(), path)?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_link_replacement_is_not_a_deletion() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let temp = tempfile::tempdir()?;
+        let stage = temp.path().join("work");
+        fs::create_dir(&stage)?;
+        fs::write(root.path().join("notes.txt"), "before")?;
+        let before = snapshot(root.path(), Some(&stage), None)?;
+        fs::remove_file(stage.join("notes.txt"))?;
+        std::os::unix::fs::symlink("missing-target", stage.join("notes.txt"))?;
+        let workspace = Workspace {
+            temp,
+            before,
+            baseline: super::super::writes::Baseline::default(),
+        };
+        // `exists()` would call this missing and delete the project file.
+        assert!(workspace.changes().is_err());
+        assert_eq!(fs::read_to_string(root.path().join("notes.txt"))?, "before");
         Ok(())
     }
 

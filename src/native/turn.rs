@@ -601,7 +601,7 @@ impl Agent<'_> {
                     }
                     self.images.clear();
                     let detail = if interrupted {
-                        InterruptedStream.to_string()
+                        err_msg.unwrap_or_else(|| InterruptedStream(None).to_string())
                     } else {
                         err_msg.unwrap_or_else(|| "Provider worker stopped".into())
                     };

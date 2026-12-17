@@ -20,9 +20,68 @@ use std::{
 };
 
 const MAX_RESULT: usize = 64 * 1024;
+/// One JSON-RPC line may carry a result that is only trimmed after parsing.
+const MAX_LINE: u64 = 16 * 1024 * 1024;
 const MAX_STDERR: usize = 16 * 1024;
 const DEFAULT_STARTUP: u64 = 20;
 const DEFAULT_TOOL_TIMEOUT: u64 = 120;
+
+/// Keeps the tail of a server's stderr without cutting a UTF-8 character in half.
+fn trim_stderr(stored: &mut String) {
+    if stored.len() <= MAX_STDERR {
+        return;
+    }
+    let mut keep = stored.len() - MAX_STDERR;
+    while !stored.is_char_boundary(keep) {
+        keep += 1;
+    }
+    stored.drain(..keep);
+}
+
+/// Reads the next complete JSON-RPC message from a server's stdout.
+///
+/// A frame longer than `limit` is rejected as a whole: its remainder is
+/// discarded up to the next newline, so parsing resumes at the following
+/// message instead of trying to parse pieces of the oversized one. Empty and
+/// unparseable lines are skipped, as before.
+fn read_message(reader: &mut impl BufRead, limit: usize) -> Option<Value> {
+    loop {
+        let mut bytes = Vec::new();
+        match reader
+            .by_ref()
+            .take(limit as u64)
+            .read_until(b'\n', &mut bytes)
+        {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        if bytes.len() >= limit && !bytes.ends_with(b"\n") {
+            // Oversized frame: drop everything up to its newline, in bounded
+            // chunks, then carry on with the next message.
+            let mut scratch = Vec::new();
+            loop {
+                scratch.clear();
+                match reader.by_ref().take(8192).read_until(b'\n', &mut scratch) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(_) => {
+                        if scratch.ends_with(b"\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let line = text.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            return Some(value);
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -233,11 +292,14 @@ impl Hub {
             .filter(|status| status.error.is_some())
             .count();
         let tools: usize = self.statuses.iter().map(|status| status.tools).sum();
-        let mut summary = format!(
-            "MCP: {running}/{} · {}",
-            self.statuses.len(),
-            tools_phrase(tools)
-        );
+        // A pending project entry and the user entry it shadows are two rows for one server.
+        let servers = self
+            .statuses
+            .iter()
+            .map(|status| status.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let mut summary = format!("MCP: {running}/{servers} · {}", tools_phrase(tools));
         if self.statuses.iter().any(|status| status.pending.is_some()) {
             summary.push_str(tr!(" · согласие в /mcp", " · approve in /mcp"));
         }
@@ -624,7 +686,19 @@ fn import_candidates() -> Vec<Candidate> {
 fn claude_candidates() -> Option<Vec<Candidate>> {
     let home = crate::platform::home();
     let path = home.join(".claude.json");
-    let document = read_json_document(&path).ok()??;
+    // Claude Code keeps per-project history in this file, so it is routinely
+    // larger than the 1 MiB limit that applies to our own mcp.json. Stop the
+    // read one byte past the limit instead of allocating the whole file first.
+    let mut file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(64 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let document: Value = serde_json::from_slice(&bytes).ok()?;
     let map = document.get("mcpServers")?.as_object()?;
     Some(
         map.iter()
@@ -1007,18 +1081,13 @@ impl Client {
             "Поток ошибок MCP недоступен",
             "MCP stderr is unavailable"
         ))?;
-        let (sender, messages) = mpsc::channel();
+        // Bounded so a server that floods notifications between calls is slowed
+        // by backpressure instead of growing this queue without limit.
+        let (sender, messages) = mpsc::sync_channel(64);
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(value) = serde_json::from_str::<Value>(line)
-                    && sender.send(value).is_err()
-                {
+            let mut reader = BufReader::new(stdout);
+            while let Some(value) = read_message(&mut reader, MAX_LINE as usize) {
+                if sender.send(value).is_err() {
                     break;
                 }
             }
@@ -1035,10 +1104,7 @@ impl Client {
                 let text = String::from_utf8_lossy(&buffer[..read]);
                 if let Ok(mut stored) = sink.lock() {
                     stored.push_str(&text);
-                    if stored.len() > MAX_STDERR {
-                        let keep = stored.len() - MAX_STDERR;
-                        stored.drain(..keep);
-                    }
+                    trim_stderr(&mut stored);
                 }
             }
         });
@@ -1318,6 +1384,45 @@ impl Drop for ProcessTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stderr_trim_keeps_characters_whole() {
+        let mut stored = String::from("a");
+        stored.push_str(&"я".repeat(MAX_STDERR / 2));
+        stored.push('ж');
+        assert!(stored.len() > MAX_STDERR);
+        trim_stderr(&mut stored);
+        assert!(stored.len() <= MAX_STDERR + 3);
+        assert!(stored.ends_with('ж'));
+    }
+
+    #[test]
+    fn a_shadowed_server_is_counted_once_in_the_summary() {
+        let status = |pending: Option<usize>, running: bool| ServerStatus {
+            name: "demo".into(),
+            source: "test".into(),
+            running,
+            tools: 0,
+            error: None,
+            pending,
+        };
+        let hub = Hub {
+            configs: Vec::new(),
+            approved: Vec::new(),
+            running: BTreeMap::new(),
+            statuses: vec![status(Some(0), false), status(None, true)],
+            errors: Vec::new(),
+        };
+        assert!(hub.summary().starts_with("MCP: 1/1"));
+    }
+
+    #[test]
+    fn an_oversized_frame_is_rejected_whole_and_the_next_message_parses() {
+        let input = b"{\"id\":1,\"pad\":\"0123456789abcdef\"}\n{\"id\":2}\n";
+        let mut reader = std::io::Cursor::new(&input[..]);
+        assert_eq!(read_message(&mut reader, 16), Some(json!({"id": 2})));
+        assert_eq!(read_message(&mut reader, 16), None);
+    }
 
     #[test]
     fn project_servers_only_override_after_exact_session_approval() {

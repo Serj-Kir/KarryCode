@@ -926,19 +926,24 @@ pub fn dur(seconds: u64) -> String {
 }
 
 pub fn tail(text: &str, width: usize) -> String {
-    let characters: Vec<char> = text.chars().collect();
-    if characters.len() <= width {
-        text.to_owned()
-    } else if width <= 1 {
-        "…".to_owned()
-    } else {
-        format!(
-            "…{}",
-            characters[characters.len() - width + 1..]
-                .iter()
-                .collect::<String>()
-        )
+    if text.width() <= width {
+        return text.to_owned();
     }
+    if width <= 1 {
+        return "…".to_owned();
+    }
+    // The budget is in terminal cells, so a wide character takes two of them.
+    let mut budget = width - 1;
+    let mut start = text.len();
+    for (index, character) in text.char_indices().rev() {
+        let cell = character.width().unwrap_or(0);
+        if cell > budget {
+            break;
+        }
+        budget -= cell;
+        start = index;
+    }
+    format!("…{}", &text[start..])
 }
 
 /// Drops terminal control characters from text that came from a model or a file.
@@ -1104,5 +1109,9 @@ mod tests {
         assert_eq!(dur(59), "59s");
         assert_eq!(dur(3_725), "1h 02m");
         assert_eq!(tail("C:/very/long/path", 8), "…ng/path");
+        let wide = "プロジェクトのフォルダ";
+        assert_eq!(tail(wide, 10), "…フォルダ");
+        assert!(tail(wide, 10).width() <= 10);
+        assert!(tail(wide, 2).width() <= 2);
     }
 }

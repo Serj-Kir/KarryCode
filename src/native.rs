@@ -1321,6 +1321,30 @@ mod provider_tests {
     }
 
     #[test]
+    fn a_wire_turn_without_its_results_is_an_error_not_a_panic() {
+        let provider = native_provider(Protocol::ChatCompletions);
+        let history = vec![message("hi")];
+        let mut wire = std::collections::BTreeMap::new();
+        wire.insert(
+            0,
+            Reply {
+                content: String::new(),
+                reasoning: None,
+                public_summary: None,
+                raw_reasoning: String::new(),
+                calls: vec![ToolCall {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                }],
+                wire_blocks: Vec::new(),
+                usage: Usage::default(),
+            },
+        );
+        assert!(prepare_request(&provider, &history, false, "", &wire).is_err());
+    }
+
+    #[test]
     fn anthropic_reasoning_rejects_small_output() {
         let mut provider = provider("m", "k", 128_000);
         provider.connection.protocol = Protocol::AnthropicMessages;

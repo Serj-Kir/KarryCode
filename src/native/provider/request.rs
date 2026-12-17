@@ -65,14 +65,19 @@ impl State {
 
 pub(in crate::native) type WireCalls = std::collections::BTreeMap<usize, Reply>;
 
-fn replay_tools(provider: &Provider, body: &mut Value, history: &[Message], wire: &WireCalls) {
+fn replay_tools(
+    provider: &Provider,
+    body: &mut Value,
+    history: &[Message],
+    wire: &WireCalls,
+) -> Result<()> {
     if provider.chat_only {
-        return;
+        return Ok(());
     }
     let keep_reasoning =
         !provider.responses() && !provider.anthropic() && provider.uses_deepseek_reasoning();
     if wire.is_empty() && !keep_reasoning {
-        return;
+        return Ok(());
     }
     let field = if provider.responses() {
         "input"
@@ -90,7 +95,11 @@ fn replay_tools(provider: &Provider, body: &mut Value, history: &[Message], wire
     while let Some(message) = history.get(index) {
         let turn = wire.get(&index);
         if let Some(turn) = turn.filter(|turn| !turn.calls.is_empty()) {
-            let results = (0..turn.calls.len()).map(|call| &history[index + call * 2 + 1]);
+            // Per call the turn recorded two history messages: the call, then its result.
+            let results = (0..turn.calls.len())
+                .map(|call| history.get(index + call * 2 + 1))
+                .collect::<Option<Vec<_>>>()
+                .context("Recorded tool turn does not match the chat history")?;
             if provider.responses() {
                 out.extend(turn.wire_blocks.iter().cloned());
                 if !turn.content.is_empty() {
@@ -164,6 +173,7 @@ fn replay_tools(provider: &Provider, body: &mut Value, history: &[Message], wire
         }
     }
     body[field] = json!(out);
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -423,7 +433,7 @@ pub(in crate::native) fn prepare_work_request_with_extensions(
         }
         body["tools"] = tools::request_tools(provider, mode, extensions);
     }
-    replay_tools(provider, &mut body, history, wire);
+    replay_tools(provider, &mut body, history, wire)?;
     let input_tokens = constrain_request(provider, &mut body)?;
     Ok(RequestPlan {
         suffix,
