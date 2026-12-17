@@ -34,6 +34,7 @@ jobs:
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --bin karrycode tui12_
       - run: cargo test --locked
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Check and package Windows executable
@@ -50,6 +51,7 @@ jobs:
           $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$tokens, [ref]$errors)
           if ($errors) { throw ($errors | Out-String) }
           ./tests/install.ps1 -Executable ./dist/karrycode-windows-x64.exe -Version $version
+          python -m py_compile benchmarks/tui_scenarios.py benchmarks/windows_cli.py
       - name: Check and package Linux executable
         if: runner.os == 'Linux'
         run: |
@@ -57,6 +59,7 @@ jobs:
           target/x86_64-unknown-linux-musl/release/karrycode --version
           target/x86_64-unknown-linux-musl/release/karrycode --help
           sh -n install.sh
+          python3 -m py_compile benchmarks/tui_scenarios.py benchmarks/windows_cli.py
           tar -C target/x86_64-unknown-linux-musl/release -czf dist/karrycode-linux-x64.tar.gz karrycode
       - uses: actions/upload-artifact@v6
         with:

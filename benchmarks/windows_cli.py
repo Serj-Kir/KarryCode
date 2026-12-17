@@ -145,15 +145,24 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 class Terminal:
-    def __init__(self, command, cwd, env):
+    def __init__(self, command, cwd, env, dimensions=(34, 120)):
+        rows, cols = dimensions
+        self.rows = rows
+        self.cols = cols
         self.started = time.perf_counter()
-        self.child = PtyProcess.spawn(command, cwd=str(cwd), env=env, dimensions=(34, 120))
+        self.child = PtyProcess.spawn(command, cwd=str(cwd), env=env, dimensions=(rows, cols))
         self.proc = psutil.Process(self.child.pid)
-        self.screen = pyte.Screen(120, 34)
+        self.screen = pyte.Screen(cols, rows)
         self.parser = pyte.Stream(self.screen)
         self.output = Queue()
         self.cpu = {}
         threading.Thread(target=self.collect, daemon=True).start()
+
+    def resize(self, rows, cols):
+        self.rows = rows
+        self.cols = cols
+        self.child.setwinsize(rows, cols)
+        self.screen.resize(rows, cols)
 
     def collect(self):
         while self.child.isalive():
@@ -233,7 +242,7 @@ def prepare(name, directory, endpoint, project):
     workspace = directory / project
     workspace.mkdir(exist_ok=True)
     if name == "KarryCode":
-        return workspace, env, [], r"Ready\. /help"
+        return workspace, env, [], r"Ready\. /help|Готов\. /help"
     if name == "Claude Code":
         config = directory / "claude"
         config.mkdir(exist_ok=True)
@@ -270,10 +279,10 @@ def prepare(name, directory, endpoint, project):
     return workspace, env, ["--standalone"], r"Ask anything|tab agents|/models"
 
 
-def seed_karrycode(exe, workspace, env, endpoint):
-    terminal = Terminal([exe], workspace, env)
+def seed_karrycode(exe, workspace, env, endpoint, dimensions=(34, 120)):
+    terminal = Terminal([exe], workspace, env, dimensions=dimensions)
     try:
-        terminal.wait("First launch")
+        terminal.wait(r"First launch|Первый запуск")
         terminal.type("\x1b[B")
         terminal.type("\x1b[B")
         terminal.type("\r")
@@ -281,13 +290,13 @@ def seed_karrycode(exe, workspace, env, endpoint):
         terminal.type(f"{endpoint}/v1\tfixture-key\r")
         terminal.wait("3/3")
         terminal.type("\r")
-        terminal.wait("Model catalog")
+        terminal.wait(r"fixture")
         terminal.type("\r")
-        terminal.wait("New model")
+        terminal.wait(r"New model|Новая модель")
         terminal.type("\r")
-        terminal.wait("Save your setup")
+        terminal.wait(r"Save your setup|Сохранить настройку")
         terminal.type("\r")
-        terminal.wait(r"Ready\. /help")
+        terminal.wait(r"Ready\. /help|Готов\. /help")
         terminal.type("/exit\r")
         deadline = time.monotonic() + 5
         while terminal.child.isalive() and time.monotonic() < deadline:

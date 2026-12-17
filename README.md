@@ -63,10 +63,23 @@ From a checkout of `main`, build with `cargo build --locked`. The executable is 
 | `/compact` | Summarize older messages to free context |
 | `/config` | Review profile and project model configuration |
 | `/creator`, `/extensions` | Build, test, review and manage local extensions |
-| `/theme`, `/panels` | Preview appearance packs and open their custom panels |
+| `/theme`, `/panels` | Switch theme, language, appearance packs and custom panels |
 | `/setting` | Change language, theme, desktop access, subagent limit and parallel requests per connection |
 | `/skills` and `/mcp` | Discover skills and manage MCP servers |
+| `/temporary`, `/overview`, `/header` | Toggle temporary chat, Overview rail, or compact header |
+| `/undo`, `/cd`, `/sessions` | Revert the latest change batch, switch project folders, or switch chats |
 | `/help` | List chat commands and key bindings |
+
+### Interactive workspace, tabs, and shortcuts
+
+The interactive TUI uses a unified two-column workspace: conversation feed and composer on the left, live **Overview** rail (Workspace file explorer, active tasks, changed files, and Context bar) on the right when the terminal is at least 100 columns wide.
+
+- **Commands and mentions:** Press `Ctrl+P` (or `/` on an empty prompt) to search commands without erasing your current draft. Type `@` to attach project files, folders, skills (`✦`), built-in tools (`⚙`), or MCP tools as inline chips; click a chip to remove it.
+- **Workspace explorer:** Expand folders in the right Overview rail, click `+` or a file to attach it to the chat (text, folders, images, or binary file references), and right-click any entry to open it in the system file explorer.
+- **Sessions and parallel tabs:** Open tabs with `Ctrl+T` (or `+`), switch with `Alt+Left`/`Alt+Right` or `Alt+1`–`Alt+9`, close with `Ctrl+W`, and restore closed tabs with `Ctrl+Shift+T`. Background turns show status badges (`◉` running, `?` needs answer, `!` version conflict, `✓` finished) without stealing focus. While a tab is busy, `Enter` offers an explicit confirmation to queue the next message (click the queue banner to retract it).
+- **Views and controls:** `F2` toggles tool/reasoning details, `F3` expands tool calls, `Alt+R` toggles the reasoning summary, `F4` toggles Overview/Feed, `F6` opens Access mode (`Ask` / `Auto` / `Full Access`), `Esc` twice stops a running turn, and `Ctrl+V` / `Shift+Insert` pastes text in dialogs and text/images in the chat composer on Windows.
+- **Conflict safety and process boundaries:** Edits check read-time file identity and SHA-256 versions before writing and present a three-way conflict review (`Compare`, `Refresh edit`, `Cancel`) rather than silently overwriting — even in `Full Access`. Write coordination and direct-process leases apply within a single KarryCode instance; external editors and separate KarryCode processes are not locked by the coordinator.
+- **Legacy command aliases:** Previous slash names (such as `/providers`, `/models`, `/settings`, `/mode`, `/browser`, `/tools`) continue to work alongside the unified command catalog.
 
 ### Context and model tools
 
