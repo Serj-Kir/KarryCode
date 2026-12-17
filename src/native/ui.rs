@@ -2111,10 +2111,16 @@ impl Screen {
                 }
                 Event::Paste(text) => {
                     self.selection = None;
-                    self.paste_prompt(&text);
-                    self.selected = 0;
-                    self.menu_closed = false;
-                    self.nav = None;
+                    if self.picker.open {
+                        for ch in text.chars() {
+                            self.picker.push_char(ch);
+                        }
+                    } else {
+                        self.paste_prompt(&text);
+                        self.selected = 0;
+                        self.menu_closed = false;
+                        self.nav = None;
+                    }
                     self.armed = false;
                 }
                 _ => {}
@@ -2457,9 +2463,15 @@ impl Screen {
                     self.selection = None;
                 }
                 Event::Paste(text) => {
-                    self.paste_prompt(&text);
-                    self.selected = 0;
-                    self.menu_closed = false;
+                    if self.picker.open {
+                        for ch in text.chars() {
+                            self.picker.push_char(ch);
+                        }
+                    } else {
+                        self.paste_prompt(&text);
+                        self.selected = 0;
+                        self.menu_closed = false;
+                    }
                 }
                 _ => {}
             }
@@ -2718,6 +2730,15 @@ impl Screen {
                 let typed = format!("/{}/", self.picker.query);
                 self.picker.close();
                 self.draft.insert(&typed);
+                Ok(None)
+            }
+            #[cfg(windows)]
+            _ if is_paste_key_event(key) => {
+                if let Ok(Some(text)) = selection::paste() {
+                    for ch in text.chars() {
+                        self.picker.push_char(ch);
+                    }
+                }
                 Ok(None)
             }
             KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
@@ -4713,6 +4734,16 @@ impl Screen {
                                         self.notice.clear();
                                     } else if opt == custom_idx {
                                         q.set_selected_row(q_idx, custom_idx);
+                                    }
+                                }
+                                #[cfg(windows)]
+                                _ if sel == custom_idx && is_paste_key_event(key) => {
+                                    if let Ok(Some(text)) = selection::paste() {
+                                        for ch in text.chars() {
+                                            if !ch.is_control() {
+                                                q.push_custom_char(q_idx, ch);
+                                            }
+                                        }
                                     }
                                 }
                                 KeyCode::Char(ch)

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Paste into dialog fields (provider connection, model settings, text prompts) with Ctrl+V or Shift+Insert, not only into the chat prompt.
+- Paste into dialog fields (provider connection, model settings, catalog search, command picker, questions custom answer, and text prompts) with Ctrl+V or Shift+Insert, not only into the chat prompt.
 
 ## 1.3-beta
 
