@@ -12,6 +12,7 @@ pub(in crate::native) enum Kind {
     Directory,
     Text,
     Large(u64),
+    Binary(u64),
     Image,
 }
 
@@ -310,32 +311,19 @@ pub(in crate::native) fn inspect(root: &Path, relative: &str) -> Result<Kind> {
     if is_png_or_jpeg(&sample) {
         return Ok(Kind::Image);
     }
-    ensure!(
-        !sample.contains(&0),
-        tr!(
-            "Файл содержит двоичные данные (NUL) и не может быть приложен как текст",
-            "File contains binary data (NUL) and cannot be attached as text"
-        )
-    );
-    ensure!(
-        !is_known_binary_magic(&sample),
-        tr!(
-            "Неподдерживаемый двоичный формат файла",
-            "Unsupported binary file format"
-        )
-    );
+    if sample.contains(&0) || is_known_binary_magic(&sample) {
+        return Ok(Kind::Binary(len));
+    }
     if len <= TEXT_ATTACHMENT_LIMIT && (sample.len() as u64) <= TEXT_ATTACHMENT_LIMIT {
-        ensure!(
-            std::str::from_utf8(&sample).is_ok(),
-            tr!("Файл не в кодировке UTF-8", "File is not valid UTF-8")
-        );
+        if std::str::from_utf8(&sample).is_err() {
+            return Ok(Kind::Binary(len));
+        }
         Ok(Kind::Text)
     } else {
-        if let Err(err) = std::str::from_utf8(&sample) {
-            ensure!(
-                err.error_len().is_none(),
-                tr!("Файл не в кодировке UTF-8", "File is not valid UTF-8")
-            );
+        if let Err(err) = std::str::from_utf8(&sample)
+            && err.error_len().is_some()
+        {
+            return Ok(Kind::Binary(len));
         }
         Ok(Kind::Large(len))
     }
@@ -397,6 +385,10 @@ pub(super) fn read_file(root: &Path, relative: &str) -> Result<String> {
             "Это изображение, а не текстовый файл.",
             "This file is an image, not a text file."
         )),
+        Kind::Binary(_) => anyhow::bail!(tr!(
+            "Файл содержит двоичные данные (NUL) и не может быть приложен как текст",
+            "File contains binary data (NUL) and cannot be attached as text"
+        )),
         Kind::Text => {}
     }
     let path = safe_path(root, relative)?;
@@ -414,6 +406,87 @@ pub(super) fn read_file(root: &Path, relative: &str) -> Result<String> {
     );
     Ok(content)
 }
+pub(in crate::native) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Opens a project folder or reveals a file in the OS file manager without blocking the TUI.
+pub(in crate::native) fn reveal_in_explorer(
+    root: &Path,
+    relative: Option<&str>,
+    select_file: bool,
+) -> Result<()> {
+    let resolved = match relative {
+        Some(rel) if !rel.is_empty() => safe_path(root, rel)?,
+        _ => root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+    };
+    let clean = strip_verbatim_prefix(&resolved);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("explorer.exe");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if select_file && clean.is_file() {
+            let escaped = clean.display().to_string().replace('"', "");
+            cmd.raw_arg(format!("/select,\"{escaped}\""));
+        } else {
+            let target = if clean.is_dir() {
+                clean.as_path()
+            } else {
+                clean.parent().unwrap_or(clean.as_path())
+            };
+            cmd.arg(target);
+        }
+        cmd.spawn().context(tr!(
+            "Не удалось открыть Проводник",
+            "Could not open File Explorer"
+        ))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new("open");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if select_file && clean.is_file() {
+            cmd.arg("-R").arg(&clean);
+        } else {
+            cmd.arg(&clean);
+        }
+        cmd.spawn().context("Could not open Finder")?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::process::{Command, Stdio};
+        let target = if clean.is_dir() {
+            clean.as_path()
+        } else {
+            clean.parent().unwrap_or(clean.as_path())
+        };
+        Command::new("xdg-open")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Could not open file manager")?;
+        Ok(())
+    }
+}
+
 pub(super) fn list_files(root: &Path, relative: &str) -> Result<String> {
     let path = if relative.is_empty() {
         root.to_owned()
@@ -608,6 +681,24 @@ mod tests {
         assert_eq!(inspect(root, "a")?, Kind::Large(72000));
         let args = serde_json::json!({"path":"a","offset":23999,"limit":1});
         assert_eq!(crate::native::project_tools::read(root, &args)?, "24000: я");
+        Ok(())
+    }
+
+    #[test]
+    fn binary_inspect_and_verbatim_prefix_strip() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        std::fs::write(tmp.path().join("bin.exe"), b"MZ\x90\x00\x03\x00")?;
+        assert_eq!(inspect(tmp.path(), "bin.exe")?, Kind::Binary(6));
+        assert!(read_file(tmp.path(), "bin.exe").is_err());
+
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\D:\Проекты\test.exe")),
+            PathBuf::from(r"D:\Проекты\test.exe")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\file.txt")),
+            PathBuf::from(r"\\server\share\file.txt")
+        );
         Ok(())
     }
 }

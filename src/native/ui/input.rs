@@ -49,6 +49,7 @@ pub(in crate::native) enum HitTarget {
     OverviewToggleDir(String),
     OverviewAttachDir(String),
     OverviewAttachFile(String),
+    OverviewContextMenu { rel: Option<String>, is_dir: bool },
     OverviewContext,
     ComposerAdd,
     ComposerSubmit,
@@ -171,13 +172,16 @@ impl HitMap {
     }
 
     pub(in crate::native) fn mouse_drag(&mut self, col: u16, row: u16) {
+        let same_control = self.active.as_ref().is_some_and(|active| {
+            active.rect.contains(col, row)
+                || self
+                    .hit(col, row)
+                    .is_some_and(|(id, _, _)| id == active.press.id)
+        });
         if let Some(active) = &mut self.active {
             // Tolerate 0–1 cell horizontal jitter inside the pressed control in Windows Terminal;
             // mark dragged if pointer leaves the control, changes row, or moves >1 cell.
-            if !active.rect.contains(col, row)
-                || row != active.origin.1
-                || col.abs_diff(active.origin.0) > 1
-            {
+            if !same_control || row != active.origin.1 || col.abs_diff(active.origin.0) > 1 {
                 active.dragged = true;
             }
         }

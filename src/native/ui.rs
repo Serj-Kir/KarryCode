@@ -468,6 +468,36 @@ impl Notice {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum MentionKind {
+    Skill,
+    Tool,
+    McpTool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) struct MentionSource {
+    pub kind: MentionKind,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuKind {
+    Skill(String),
+    Tool(String),
+    McpTool(String),
+    File,
+}
+
+#[derive(Clone, Debug)]
+struct MenuItem {
+    key: String,
+    badge: String,
+    detail: String,
+    kind: MenuKind,
+}
+
 pub struct Screen {
     draft: Draft,
     submitted_draft: Option<Draft>,
@@ -523,6 +553,7 @@ pub struct Screen {
     overview: overview::OverviewData,
     explorer_root: std::path::PathBuf,
     explorer_expanded: std::collections::BTreeSet<String>,
+    mentions: Vec<MentionSource>,
     change_log: super::changes::ChangeLog,
     draft_layout: Option<(u16, u16, super::draft::InlineLayout)>,
     caret_pos: (u16, u16),
@@ -711,6 +742,7 @@ impl Screen {
             overview: overview::OverviewData::default(),
             explorer_root: std::path::PathBuf::new(),
             explorer_expanded: std::collections::BTreeSet::new(),
+            mentions: Vec::new(),
             change_log: crate::native::changes::ChangeLog::default(),
             draft_layout: None,
             caret_pos: (0, 0),
@@ -797,6 +829,10 @@ impl Screen {
 
     pub(in crate::native) fn set_temporary(&mut self, temporary: bool) {
         self.temporary = temporary;
+    }
+
+    pub(in crate::native) fn sync_mentions(&mut self, mentions: Vec<MentionSource>) {
+        self.mentions = mentions;
     }
 
     pub(in crate::native) fn set_session_key(&mut self, key: u128) {
@@ -1607,16 +1643,18 @@ impl Screen {
                             continue;
                         }
                         KeyCode::Enter | KeyCode::Tab if count > 0 => {
-                            let name = &items[self.selected.min(count - 1)].0;
-                            if key.code == KeyCode::Tab && name.starts_with('/') {
+                            let picked = items[self.selected.min(count - 1)].clone();
+                            if key.code == KeyCode::Tab && picked.key.starts_with('/') {
                                 let prefix = self.draft.completion_prefix();
                                 let token = prefix.split_whitespace().last().unwrap_or("");
                                 self.draft.replace_tail_text(
                                     token.graphemes(true).count(),
-                                    &format!("{name} "),
+                                    &format!("{} ", picked.key),
                                 );
                                 self.menu_closed = true;
-                            } else if let Some(command) = self.complete(directory, name) {
+                            } else if let Some(command) =
+                                self.complete_menu_item(directory, &picked)
+                            {
                                 if super::catalog::parse(&command)
                                     .is_some_and(|(key, _)| key == "/status")
                                 {
@@ -2011,9 +2049,8 @@ impl Screen {
                             }
                         }
                         KeyCode::Enter | KeyCode::Tab if !items.is_empty() => {
-                            if let Some(command) = self
-                                .complete(directory, &items[self.selected.min(items.len() - 1)].0)
-                            {
+                            let picked = items[self.selected.min(items.len() - 1)].clone();
+                            if let Some(command) = self.complete_menu_item(directory, &picked) {
                                 return Ok(StreamControl::Command(command));
                             }
                             self.selected = 0;
@@ -2365,7 +2402,7 @@ impl Screen {
         }
     }
 
-    fn menu(&self, directory: &Path) -> Vec<(String, &'static str)> {
+    fn menu(&self, directory: &Path) -> Vec<MenuItem> {
         if self.picker.open || self.menu_closed || self.nav.is_some() {
             return Vec::new();
         }
@@ -2373,9 +2410,110 @@ impl Screen {
         if !self.recovery
             && let Some(query) = super::attachment_prefix(prefix.rsplit('\n').next().unwrap_or(""))
         {
-            return super::attachment_choices(directory, query);
+            return self.at_mentions(directory, query);
         }
         Vec::new()
+    }
+
+    fn at_mentions(&self, directory: &Path, query: &str) -> Vec<MenuItem> {
+        let mut out = Vec::new();
+        let raw_q = query.trim_start_matches('"');
+        let path_mode = query.starts_with('"') || raw_q.contains('/');
+        let needle = raw_q.to_lowercase();
+
+        if !path_mode {
+            let mut matched_mentions: Vec<(u8, u8, MenuItem)> = Vec::new();
+            for src in &self.mentions {
+                let name_lower = src.name.to_lowercase();
+                let desc_lower = src.description.to_lowercase();
+                let rank = if needle.is_empty() || name_lower == needle {
+                    0
+                } else if name_lower.starts_with(&needle) {
+                    1
+                } else if name_lower.contains(&needle) {
+                    2
+                } else if desc_lower.contains(&needle) {
+                    3
+                } else {
+                    continue;
+                };
+                let (kind_order, glyph, badge, kind) = match src.kind {
+                    MentionKind::Skill => (
+                        0u8,
+                        "✦",
+                        tr!("Скилл", "Skill").to_owned(),
+                        MenuKind::Skill(src.name.clone()),
+                    ),
+                    MentionKind::Tool => (
+                        1u8,
+                        "⚙",
+                        tr!("Инструмент", "Tool").to_owned(),
+                        MenuKind::Tool(src.name.clone()),
+                    ),
+                    MentionKind::McpTool => (
+                        2u8,
+                        "⚙",
+                        "MCP".to_owned(),
+                        MenuKind::McpTool(src.name.clone()),
+                    ),
+                };
+                matched_mentions.push((
+                    rank,
+                    kind_order,
+                    MenuItem {
+                        key: format!("{glyph} @{}", src.name),
+                        badge,
+                        detail: src.description.clone(),
+                        kind,
+                    },
+                ));
+            }
+            matched_mentions.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.key.to_lowercase().cmp(&b.2.key.to_lowercase()))
+            });
+            out.extend(matched_mentions.into_iter().map(|(_, _, item)| item));
+        }
+
+        for (path, label) in super::attachment_choices(directory, query) {
+            out.push(MenuItem {
+                key: path,
+                badge: label.to_owned(),
+                detail: String::new(),
+                kind: MenuKind::File,
+            });
+        }
+        out
+    }
+
+    fn complete_menu_item(&mut self, directory: &Path, item: &MenuItem) -> Option<String> {
+        let prefix = self.draft.completion_prefix();
+        match &item.kind {
+            MenuKind::Skill(name) => {
+                if let Some(query) =
+                    super::attachment_prefix(prefix.rsplit('\n').next().unwrap_or(""))
+                {
+                    let remove = query.graphemes(true).count() + 1;
+                    self.draft
+                        .replace_tail_part(remove, Part::Skill { name: name.clone() });
+                    self.menu_closed = true;
+                }
+                None
+            }
+            MenuKind::Tool(name) | MenuKind::McpTool(name) => {
+                if let Some(query) =
+                    super::attachment_prefix(prefix.rsplit('\n').next().unwrap_or(""))
+                {
+                    let remove = query.graphemes(true).count() + 1;
+                    self.draft
+                        .replace_tail_part(remove, Part::Tool { name: name.clone() });
+                    self.menu_closed = true;
+                }
+                None
+            }
+            MenuKind::File => self.complete(directory, &item.key),
+        }
     }
 
     fn complete(&mut self, directory: &Path, item: &str) -> Option<String> {
@@ -2406,6 +2544,11 @@ impl Screen {
                                 Part::File(clean)
                             };
                             self.draft.replace_tail_part(remove, part);
+                            self.menu_closed = true;
+                        }
+                        Ok(super::files::Kind::Binary(size)) => {
+                            self.draft
+                                .replace_tail_part(remove, Part::Reference { path: clean, size });
                             self.menu_closed = true;
                         }
                         Ok(super::files::Kind::Text) => {
@@ -2488,6 +2631,33 @@ impl Screen {
                         }
                     }
                     _ => {}
+                }
+                None
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Some((_, _, target)) = self.hits.hit(mouse.column, mouse.row) {
+                    match target.clone() {
+                        input::HitTarget::OverviewFolder => {
+                            return Some(input::HitTarget::OverviewContextMenu {
+                                rel: None,
+                                is_dir: true,
+                            });
+                        }
+                        input::HitTarget::OverviewToggleDir(rel)
+                        | input::HitTarget::OverviewAttachDir(rel) => {
+                            return Some(input::HitTarget::OverviewContextMenu {
+                                rel: Some(rel),
+                                is_dir: true,
+                            });
+                        }
+                        input::HitTarget::OverviewAttachFile(rel) => {
+                            return Some(input::HitTarget::OverviewContextMenu {
+                                rel: Some(rel),
+                                is_dir: false,
+                            });
+                        }
+                        _ => {}
+                    }
                 }
                 None
             }
@@ -2600,6 +2770,8 @@ impl Screen {
                 tr!("Папка", "Folder").to_owned(),
                 format!("{}/", path.trim_end_matches('/')),
             ),
+            Part::Skill { name } => (tr!("Скилл", "Skill").to_owned(), name),
+            Part::Tool { name } => (tr!("Инструмент", "Tool").to_owned(), name),
             Part::Reference { path, size } => (
                 tr!("Ссылка на файл", "File reference").to_owned(),
                 format!("{path}\n{}", super::draft::human_bytes(size)),
@@ -2765,6 +2937,9 @@ impl Screen {
                 self.attach_explorer_entry(directory, &rel);
                 Ok(None)
             }
+            input::HitTarget::OverviewContextMenu { rel, is_dir } => {
+                self.overview_context_menu(directory, rel.as_deref(), is_dir)
+            }
             input::HitTarget::OverviewContext | input::HitTarget::ContextHint => {
                 self.status_panel(model, directory)?;
                 Ok(None)
@@ -2804,8 +2979,8 @@ impl Screen {
                     return Ok(None);
                 }
                 let items = self.menu(directory);
-                if let Some((name, _)) = items.get(index)
-                    && let Some(command) = self.complete(directory, name)
+                if let Some(picked) = items.get(index).cloned()
+                    && let Some(command) = self.complete_menu_item(directory, &picked)
                 {
                     if super::catalog::parse(&command).is_some_and(|(key, _)| key == "/status") {
                         self.status_panel(model, directory)?;
@@ -2867,6 +3042,14 @@ impl Screen {
                 self.menu_closed = true;
                 self.armed = false;
             }
+            Ok(super::files::Kind::Binary(size)) => {
+                self.draft
+                    .insert_part(Part::Reference { path: clean, size });
+                self.focus = input::Focus::Editor;
+                self.selection = None;
+                self.menu_closed = true;
+                self.armed = false;
+            }
             Ok(super::files::Kind::Image) => {
                 let label = Path::new(&clean)
                     .file_name()
@@ -2888,6 +3071,79 @@ impl Screen {
         }
     }
 
+    fn overview_context_menu(
+        &mut self,
+        directory: &Path,
+        rel: Option<&str>,
+        is_dir: bool,
+    ) -> Result<Option<String>> {
+        let title = match rel {
+            Some(path) if is_dir => format!("{}/", path.trim_end_matches('/')),
+            Some(path) => path.to_owned(),
+            None => self.overview.project.clone(),
+        };
+        let options: Vec<String> = match (rel, is_dir) {
+            (None, _) => vec![
+                tr!("Открыть в проводнике", "Open in Explorer").into(),
+                tr!(
+                    "Сменить рабочую папку (/cd)",
+                    "Change workspace folder (/cd)"
+                )
+                .into(),
+            ],
+            (Some(_), true) => vec![
+                tr!("Открыть в проводнике", "Open in Explorer").into(),
+                tr!("Вставить папку в чат", "Attach folder to chat").into(),
+                tr!("Раскрыть / свернуть", "Expand / collapse").into(),
+            ],
+            (Some(_), false) => vec![
+                tr!("Показать в проводнике", "Reveal in Explorer").into(),
+                tr!("Вставить файл в чат", "Attach file to chat").into(),
+            ],
+        };
+        let Some(pick) = self.choose(&title, &options)? else {
+            return Ok(None);
+        };
+        match (rel, is_dir, pick) {
+            (None, _, 0) => match super::files::reveal_in_explorer(directory, None, false) {
+                Ok(()) => self.notice(tr!("Открыто в проводнике.", "Opened in Explorer.")),
+                Err(error) => self.notice(&error.to_string()),
+            },
+            (None, _, 1) => return Ok(Some("/cd".into())),
+            (Some(path), true, 0) => {
+                match super::files::reveal_in_explorer(directory, Some(path), false) {
+                    Ok(()) => self.notice(tr!("Открыто в проводнике.", "Opened in Explorer.")),
+                    Err(error) => self.notice(&error.to_string()),
+                }
+            }
+            (Some(path), true, 1) => {
+                self.attach_explorer_entry(directory, path);
+            }
+            (Some(path), true, 2) => {
+                if !self.explorer_expanded.remove(path) {
+                    self.explorer_expanded.insert(path.to_owned());
+                }
+                self.overview.files = overview::scan_explorer(directory, &self.explorer_expanded);
+                self.overview.files_scroll = self
+                    .overview
+                    .files_scroll
+                    .min(self.overview.files.len().saturating_sub(1));
+                self.hits.invalidate();
+            }
+            (Some(path), false, 0) => {
+                match super::files::reveal_in_explorer(directory, Some(path), true) {
+                    Ok(()) => self.notice(tr!("Открыто в проводнике.", "Opened in Explorer.")),
+                    Err(error) => self.notice(&error.to_string()),
+                }
+            }
+            (Some(path), false, 1) => {
+                self.attach_explorer_entry(directory, path);
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
     fn attach_menu(&mut self, directory: &Path) -> Result<()> {
         let mut options: Vec<String> = Vec::new();
         let mut actions: Vec<Option<String>> = Vec::new();
@@ -2904,8 +3160,8 @@ impl Screen {
         }
         options.push(
             tr!(
-                "Выбрать файл проекта через @…",
-                "Pick a project file with @…"
+                "Выбрать скилл, инструмент или файл через @…",
+                "Pick a skill, tool, or file with @…"
             )
             .into(),
         );
@@ -3161,8 +3417,11 @@ impl Screen {
                             }
                         }
                         super::draft::InlineKind::ChipBody { part, stop } => {
-                            let body_id = 2000 + part as u64 * 2;
-                            let style = if stop == inline.caret_stop || self.is_hovered(body_id) {
+                            let chip_id = 2000 + part as u64;
+                            let hovered = self.is_hovered(chip_id);
+                            let style = if hovered {
+                                Style::fg(render::BG).with_bg(render::WARN).bold()
+                            } else if stop == inline.caret_stop {
                                 Style::fg(render::BG).with_bg(render::BRAND)
                             } else {
                                 Style::brand().with_bg(render::CHIP_BG)
@@ -3175,13 +3434,13 @@ impl Screen {
                                     span.width as u16,
                                     1,
                                 ),
-                                body_id,
-                                input::HitTarget::ChipInspect(part),
+                                chip_id,
+                                input::HitTarget::ChipRemove(part),
                             );
                         }
                         super::draft::InlineKind::ChipClose { part, .. } => {
-                            let close_id = 2000 + part as u64 * 2 + 1;
-                            let style = if self.is_hovered(close_id) {
+                            let chip_id = 2000 + part as u64;
+                            let style = if self.is_hovered(chip_id) {
                                 Style::fg(render::BG).with_bg(render::WARN).bold()
                             } else {
                                 Style::dim().with_bg(render::CHIP_BG)
@@ -3194,7 +3453,7 @@ impl Screen {
                                     span.width as u16,
                                     1,
                                 ),
-                                close_id,
+                                chip_id,
                                 input::HitTarget::ChipRemove(part),
                             );
                         }
@@ -4973,7 +5232,19 @@ impl Screen {
                 }
             } else {
                 let window = self.selected.saturating_sub(visible.saturating_sub(1));
-                for (row_idx, (index, (name, description))) in menu
+                let has_bar = menu.len() > visible && visible > 0;
+                let text_w = if has_bar { pw.saturating_sub(2) } else { pw };
+                let thumb = has_bar.then(|| {
+                    let max_scroll = menu.len().saturating_sub(visible).max(1);
+                    let denom = visible.saturating_sub(1);
+                    if denom == 0 {
+                        0
+                    } else {
+                        (window * denom + max_scroll / 2) / max_scroll
+                    }
+                });
+                let key_col = text_w.min(28).max(text_w.min(16));
+                for (row_idx, (index, item)) in menu
                     .iter()
                     .enumerate()
                     .skip(window)
@@ -4998,23 +5269,44 @@ impl Screen {
                             bg
                         },
                     );
-                    line.push(
-                        format!("{name:<15}"),
-                        if selected {
-                            Style::brand().with_bg(row_bg).bold()
+                    let key_style = if selected {
+                        Style::brand().with_bg(row_bg).bold()
+                    } else if hovered || matches!(item.kind, MenuKind::Skill(_)) {
+                        Style::brand().with_bg(row_bg)
+                    } else {
+                        Style::fg(render::FG).with_bg(row_bg)
+                    };
+                    line.push(clip(&item.key, key_col.saturating_sub(2)), key_style);
+                    if line.width() < 3 + key_col {
+                        line.pad_to(3 + key_col, bg);
+                    } else {
+                        line.push("  ", bg);
+                    }
+                    let info = if item.detail.is_empty() {
+                        item.badge.clone()
+                    } else {
+                        format!("{} · {}", item.badge, item.detail)
+                    };
+                    let info_budget = text_w.saturating_sub(line.width() + 1);
+                    if info_budget > 0 {
+                        line.push(
+                            clip(&info, info_budget),
+                            if selected || hovered {
+                                Style::fg(render::FG).with_bg(row_bg)
+                            } else {
+                                Style::dim().with_bg(row_bg)
+                            },
+                        );
+                    }
+                    line.pad_to(text_w, bg);
+                    if let Some(thumb_row) = thumb {
+                        line.push(" ", bg);
+                        if row_idx == thumb_row {
+                            line.push("┃", Style::brand().with_bg(row_bg));
                         } else {
-                            Style::fg(render::FG).with_bg(row_bg)
-                        },
-                    );
-                    line.push(
-                        *description,
-                        if selected {
-                            Style::fg(render::FG).with_bg(row_bg)
-                        } else {
-                            Style::dim().with_bg(row_bg)
-                        },
-                    );
-                    line.pad_to(pw, bg);
+                            line.push("│", Style::fg(render::LINE).with_bg(row_bg));
+                        }
+                    }
                     let y = picker_rect.y + row_idx as u16;
                     put_line(
                         &mut self.frame_out,
@@ -5025,7 +5317,7 @@ impl Screen {
                     )?;
                     self.hits.push(
                         layout::Rect::new(picker_rect.x, y, picker_rect.w, 1),
-                        3000 + index as u64,
+                        hit_id,
                         input::HitTarget::PickerItem(index),
                     );
                 }
@@ -8816,6 +9108,7 @@ mod tests {
             overview: overview::OverviewData::default(),
             explorer_root: std::path::PathBuf::new(),
             explorer_expanded: std::collections::BTreeSet::new(),
+            mentions: Vec::new(),
             change_log: crate::native::changes::ChangeLog::default(),
             draft_layout: None,
             caret_pos: (0, 0),

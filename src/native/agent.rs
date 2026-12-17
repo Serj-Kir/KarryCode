@@ -395,6 +395,45 @@ impl<'a> Agent<'a> {
                     &preferences,
                 );
                 let tools = self.registry.tools(mode);
+                let mut mention_sources: Vec<ui::MentionSource> = self
+                    .skills
+                    .skills
+                    .iter()
+                    .map(|skill| ui::MentionSource {
+                        kind: ui::MentionKind::Skill,
+                        name: skill.name.clone(),
+                        description: skill.description.clone(),
+                    })
+                    .collect();
+                if !provider.chat_only {
+                    for tool_name in tools::names(mode) {
+                        mention_sources.push(ui::MentionSource {
+                            kind: ui::MentionKind::Tool,
+                            name: tool_name.to_owned(),
+                            description: String::new(),
+                        });
+                    }
+                    for ext in &tools {
+                        mention_sources.push(ui::MentionSource {
+                            kind: ui::MentionKind::Tool,
+                            name: ext.name.clone(),
+                            description: ext.description.clone(),
+                        });
+                    }
+                    for mcp_tool in self.hub.tools() {
+                        let desc = if mcp_tool.description.is_empty() {
+                            mcp_tool.server
+                        } else {
+                            format!("{} · {}", mcp_tool.server, mcp_tool.description)
+                        };
+                        mention_sources.push(ui::MentionSource {
+                            kind: ui::MentionKind::McpTool,
+                            name: mcp_tool.name,
+                            description: desc,
+                        });
+                    }
+                }
+                self.screen.sync_mentions(mention_sources);
                 let request = prepare_work_request_with_extensions(
                     &provider,
                     &self.history,
@@ -412,6 +451,35 @@ impl<'a> Agent<'a> {
             } else {
                 self.screen.set_limits(0, 0, 0, Reasoning::ProviderDefault);
                 self.screen.set_input_estimate(None);
+                let mut mention_sources: Vec<ui::MentionSource> = self
+                    .skills
+                    .skills
+                    .iter()
+                    .map(|skill| ui::MentionSource {
+                        kind: ui::MentionKind::Skill,
+                        name: skill.name.clone(),
+                        description: skill.description.clone(),
+                    })
+                    .collect();
+                if self.screen.dialog_mode() == DialogMode::Agent {
+                    let fallback_mode = RequestMode {
+                        diagnose: self.diagnose,
+                        planning: self.planning,
+                        browser: self.browser_enabled,
+                        search: self.state.web.enabled(),
+                        mcp: !self.hub.tools().is_empty(),
+                        desktop: cfg!(windows) && self.state.settings.desktop,
+                        ..RequestMode::default()
+                    };
+                    for tool_name in tools::names(fallback_mode) {
+                        mention_sources.push(ui::MentionSource {
+                            kind: ui::MentionKind::Tool,
+                            name: tool_name.to_owned(),
+                            description: String::new(),
+                        });
+                    }
+                }
+                self.screen.sync_mentions(mention_sources);
                 if self.recovery {
                     tr!("Сохранённая модель не найдена", "No saved model was found").into()
                 } else {
@@ -1034,7 +1102,7 @@ impl<'a> Agent<'a> {
                 }
             }
         } else if let Some(draft) = draft {
-            match draft::prepare(&self.directory, &draft, tools) {
+            match draft::prepare_with_skills(&self.directory, &draft, tools, Some(&self.skills)) {
                 Ok(prepared) => {
                     let parts = if prepared.has_images() {
                         prepared.parts

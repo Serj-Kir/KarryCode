@@ -23,6 +23,8 @@ pub(in crate::native) enum Part {
     Paste(String),
     File(String),
     Directory(String),
+    Skill { name: String },
+    Tool { name: String },
     Reference { path: String, size: u64 },
     Image(ImagePart),
 }
@@ -45,6 +47,8 @@ impl Part {
             }
             Self::File(path) => Some(path.clone()),
             Self::Directory(path) => Some(format!("{}/", path.trim_end_matches('/'))),
+            Self::Skill { name } => Some(format!("✦ {name}")),
+            Self::Tool { name } => Some(format!("⚙ {name}")),
             Self::Reference { path, size } => Some(format!("{path} · {}", human_bytes(*size))),
             Self::Image(image) => Some(image.label.clone()),
         }
@@ -56,6 +60,8 @@ impl Part {
             Self::Paste(text) => Some(files::paste_label(text.lines().count().max(1))),
             Self::File(path) => Some(format!("[{path}]")),
             Self::Directory(path) => Some(format!("[{}/]", path.trim_end_matches('/'))),
+            Self::Skill { name } => Some(format!("[✦ {name}]")),
+            Self::Tool { name } => Some(format!("[⚙ {name}]")),
             Self::Reference { path, size } => Some(format!("[{path} · {}]", human_bytes(*size))),
             Self::Image(image) => Some(format!("[{}]", image.label)),
         }
@@ -682,6 +688,8 @@ impl Draft {
                     }
                 }
                 Part::Directory(_) => bytes = bytes.saturating_add(1024),
+                Part::Skill { .. } => bytes = bytes.saturating_add(2048),
+                Part::Tool { .. } => bytes = bytes.saturating_add(128),
                 Part::Reference { .. } => bytes = bytes.saturating_add(160),
                 Part::Image(_) => bytes = bytes.saturating_add(4096),
             }
@@ -805,7 +813,17 @@ pub(in crate::native) fn serialized_text_bytes(text: &str) -> usize {
     serde_json::to_string(text).map_or(usize::MAX, |encoded| encoded.len().saturating_sub(2))
 }
 
+#[cfg(test)]
 pub(in crate::native) fn prepare(root: &Path, draft: &Draft, tools: bool) -> Result<Prepared> {
+    prepare_with_skills(root, draft, tools, None)
+}
+
+pub(in crate::native) fn prepare_with_skills(
+    root: &Path,
+    draft: &Draft,
+    tools: bool,
+    skills: Option<&super::skills::Catalog>,
+) -> Result<Prepared> {
     let mut output = String::new();
     let mut display = String::new();
     let mut parts: Vec<PreparedPart> = Vec::new();
@@ -840,6 +858,10 @@ pub(in crate::native) fn prepare(root: &Path, draft: &Draft, tools: bool) -> Res
                 files::Kind::Directory => anyhow::bail!(tr!(
                     "Это папка, а не файл. Открой её в списке @, чтобы выбрать файл внутри.",
                     "This path is a directory, not a file. Open it in the @ list to choose a file inside."
+                )),
+                files::Kind::Binary(_) => anyhow::bail!(tr!(
+                    "Файл содержит двоичные данные (NUL) и не может быть приложен как текст",
+                    "File contains binary data (NUL) and cannot be attached as text"
                 )),
                 files::Kind::Text => {
                     let content = files::read_file(root, path)?;
@@ -920,6 +942,31 @@ pub(in crate::native) fn prepare(root: &Path, draft: &Draft, tools: bool) -> Res
                     )),
                 }
             }
+            Part::Skill { name } => {
+                let note = if let Some(skill) = skills.and_then(|c| c.find(name)) {
+                    match super::skills::body(skill) {
+                        Ok(body) if !body.trim().is_empty() => {
+                            format!("\n\nRequested skill ({name}):\n{}\n", body.trim())
+                        }
+                        _ => format!(
+                            "\n\nUser explicitly requested skill: {name} (load it with skill tool)\n"
+                        ),
+                    }
+                } else {
+                    format!(
+                        "\n\nUser explicitly requested skill: {name} (load it with skill tool)\n"
+                    )
+                };
+                push_text(&mut output, &mut parts, &note);
+                display.push_str(&format!("[✦ {name}]"));
+                has_compact_display = true;
+            }
+            Part::Tool { name } => {
+                let note = format!("\n\nUser explicitly referenced tool: {name}\n");
+                push_text(&mut output, &mut parts, &note);
+                display.push_str(&format!("[⚙ {name}]"));
+                has_compact_display = true;
+            }
             Part::Reference { path, .. } => match files::inspect(root, path)? {
                 files::Kind::Directory => anyhow::bail!(tr!(
                     "Ссылка указывает на папку, а не на файл.",
@@ -929,6 +976,20 @@ pub(in crate::native) fn prepare(root: &Path, draft: &Draft, tools: bool) -> Res
                     "Ссылка указывает на изображение, а не на текстовый файл.",
                     "Reference points to an image, not a text file."
                 )),
+                files::Kind::Binary(size) => {
+                    let note = if tools {
+                        format!(
+                            "\n\nReferenced binary project file: {path} ({size} bytes; binary file — inspect with tools if needed)\n"
+                        )
+                    } else {
+                        format!(
+                            "\n\nReferenced binary project file: {path} ({size} bytes; binary content omitted)\n"
+                        )
+                    };
+                    push_text(&mut output, &mut parts, &note);
+                    display.push_str(&format!("[{path} · {}]", human_bytes(size)));
+                    has_compact_display = true;
+                }
                 files::Kind::Text | files::Kind::Large(_) => {
                     let resolved = files::safe_path(root, path)?;
                     let size = std::fs::metadata(&resolved)?.len();
@@ -1030,6 +1091,18 @@ impl Draft {
                     let token = format!("@{}/", path.trim_end_matches('/'));
                     output.push_str(&token);
                     display.push_str(&token);
+                }
+                Part::Skill { name } => {
+                    let token = format!("@{name}");
+                    output.push_str(&token);
+                    display.push_str(&format!("[✦ {name}]"));
+                    has_compact_display = true;
+                }
+                Part::Tool { name } => {
+                    let token = format!("@{name}");
+                    output.push_str(&token);
+                    display.push_str(&format!("[⚙ {name}]"));
+                    has_compact_display = true;
                 }
                 Part::Image(image) => {
                     display.push_str(&format!("[{}]", image.label));
@@ -1287,6 +1360,52 @@ mod tests {
         let mut bad = Draft::default();
         bad.insert_part(Part::Directory("notes.txt".into()));
         assert!(prepare(root, &bad, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn binary_reference_and_skill_tool_chips_prepare_cleanly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::write(root.join("app.exe"), b"MZ\x90\x00\x03\x00binary")?;
+        std::fs::create_dir_all(root.join(".karrycode/skills/demo-skill"))?;
+        std::fs::write(
+            root.join(".karrycode/skills/demo-skill/SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo skill\n---\nFollow these exact demo steps.",
+        )?;
+        let catalog = super::super::skills::discover(root, root);
+
+        let mut d = Draft::default();
+        d.insert("Analyze ");
+        d.insert_part(Part::Reference {
+            path: "app.exe".into(),
+            size: 12,
+        });
+        d.insert(" using ");
+        d.insert_part(Part::Skill {
+            name: "demo-skill".into(),
+        });
+        d.insert(" and ");
+        d.insert_part(Part::Tool {
+            name: "shell".into(),
+        });
+
+        let prepared = prepare_with_skills(root, &d, true, Some(&catalog))?;
+        assert!(
+            prepared
+                .content
+                .contains("Referenced binary project file: app.exe")
+        );
+        assert!(prepared.content.contains("Follow these exact demo steps."));
+        assert!(
+            prepared
+                .content
+                .contains("User explicitly referenced tool: shell")
+        );
+        assert_eq!(
+            prepared.display.as_deref(),
+            Some("Analyze [app.exe · 12 B] using [✦ demo-skill] and [⚙ shell]")
+        );
         Ok(())
     }
 }
