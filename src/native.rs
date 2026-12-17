@@ -39,6 +39,7 @@ mod project_tools;
 mod prompts;
 mod provider;
 mod questions;
+mod runtime;
 mod sandbox;
 mod settings;
 mod skills;
@@ -382,11 +383,13 @@ pub use agent::run;
 #[cfg(test)]
 use commands::slash_command;
 use files::{attachment_choices, attachment_prefix, read_file, safe_path};
+#[cfg(test)]
+use provider::Delta;
 use provider::{
-    Delta, InputLimitExceeded, InterruptedStream, OutputSpaceExceeded, Reply, RequestMode,
-    RequestPlan, Visual, WireCalls, apply_reasoning, attach_image, available_output,
-    constrain_request, input_estimate, prepare_work_request, prepare_work_request_with_extensions,
-    probe_provider, provider_transport_error, request,
+    InputLimitExceeded, InterruptedStream, OutputSpaceExceeded, Reply, RequestMode, RequestPlan,
+    Visual, WireCalls, apply_reasoning, attach_image, available_output, constrain_request,
+    input_estimate, prepare_work_request, prepare_work_request_with_extensions, probe_provider,
+    provider_transport_error, request,
 };
 use subagents::{parse_subagent_tasks, run_subagent_group};
 

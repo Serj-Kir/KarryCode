@@ -112,41 +112,67 @@ impl Agent<'_> {
                 attach_image(&provider, &mut request_plan.body, screenshot);
             }
             let input_tokens = request_plan.input_tokens;
-            let canceled = Arc::new(AtomicBool::new(false));
-            let cancel = canceled.clone();
-            let (sender, receiver) = mpsc::channel::<Delta>();
+            let op_key = self.keys.next_op();
             let chat_only = provider.chat_only;
             let reply_started = std::time::Instant::now();
-            let task =
-                std::thread::spawn(move || request(&provider, &request_plan, &cancel, sender));
+            let (env_tx, env_rx) = mpsc::channel::<runtime::Envelope>();
+            let canceled =
+                self.runtime
+                    .spawn_provider_request(op_key, provider, request_plan, env_tx);
             self.screen.reset_stream_escape();
             self.screen.track("", "");
-            let mut output = String::new();
-            let mut reasoning = String::new();
-            while !task.is_finished() {
-                for delta in receiver.try_iter() {
-                    match delta {
-                        Delta::Content(text) => output.push_str(&text),
-                        Delta::Reasoning(text) => reasoning.push_str(&text),
-                    }
+            let mut last_draw = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(100))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut needs_draw = true;
+            loop {
+                let report = self
+                    .runtime
+                    .drain_batch(&env_rx, runtime::EVENT_BATCH_LIMIT);
+                if report.dirty {
+                    needs_draw = true;
                 }
-                match self.screen.streaming(
+                let done = !self.runtime.accepts(op_key);
+                if done {
+                    break;
+                }
+                let frame_due = needs_draw
+                    && (!report.hit_limit
+                        || last_draw.elapsed() >= std::time::Duration::from_millis(33));
+                let poll_timeout = if report.hit_limit {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_millis(16)
+                };
+                let (output_snapshot, reasoning_snapshot) = self
+                    .runtime
+                    .state(self.session_id)
+                    .map(|st| (st.output.as_str(), st.reasoning.as_str()))
+                    .unwrap_or(("", ""));
+                let control = self.screen.streaming_step(
                     &self.history,
-                    &output,
-                    &reasoning,
+                    output_snapshot,
+                    reasoning_snapshot,
                     &turn_provider.model,
                     directory,
-                )? {
+                    poll_timeout,
+                    frame_due,
+                )?;
+                if frame_due {
+                    last_draw = std::time::Instant::now();
+                    needs_draw = false;
+                }
+                match control {
                     ui::StreamControl::Continue => {}
                     ui::StreamControl::Stop => {
-                        canceled.store(true, Ordering::Relaxed);
+                        self.runtime.retire(op_key);
                         break;
                     }
                     ui::StreamControl::Command(command)
                         if tabs::parse_control(&command) == Some(tabs::TabCommand::CloseActive) =>
                     {
                         self.close_after_turn = true;
-                        canceled.store(true, Ordering::Relaxed);
+                        self.runtime.retire(op_key);
                         break;
                     }
                     #[cfg(windows)]
@@ -157,6 +183,7 @@ impl Agent<'_> {
                         self.images.clear();
                         self.screen
                             .notice(tr!("Управление остановлено.", "Window control stopped."));
+                        needs_draw = true;
                     }
                     ui::StreamControl::Command(command)
                         if self.recovery && !recovery_allows(&command) =>
@@ -165,6 +192,7 @@ impl Agent<'_> {
                             "Команда выключена в безопасном запуске.",
                             "Command disabled in recovery mode."
                         ));
+                        needs_draw = true;
                     }
                     ui::StreamControl::Command(command)
                         if self.planning && !permissions::plan_allows_command(&command) =>
@@ -173,43 +201,79 @@ impl Agent<'_> {
                             "Команда недоступна в /plan.",
                             "Command unavailable in /plan."
                         ));
+                        needs_draw = true;
                     }
-                    ui::StreamControl::Command(command) => match catalog::route(
-                        &command,
-                        catalog::Scope::for_screen(
-                            self.recovery,
-                            self.planning,
-                            catalog::Source::Streaming,
-                        ),
-                    ) {
-                        Some(("/permissions", "")) => self.screen.permissions_menu()?,
-                        Some(("/help", "")) => self.screen.help()?,
-                        Some((key @ ("/model" | "/provider"), "")) => {
-                            let old_choice = self.choice.clone();
-                            if edit_agent_settings(
-                                &mut self.screen,
-                                &mut self.state,
-                                &mut self.history,
-                                key,
-                                &mut self.model_files,
-                                &mut self.choice,
-                            )? || old_choice != self.choice
-                            {
-                                settings_changed = true;
-                                self.screen.notice(tr!(
-                                    "Настройки подключения и модели применятся со следующего сообщения.",
-                                    "Connection and model settings apply to the next message."
-                                ));
+                    ui::StreamControl::Command(command) => {
+                        needs_draw = true;
+                        match catalog::route(
+                            &command,
+                            catalog::Scope::for_screen(
+                                self.recovery,
+                                self.planning,
+                                catalog::Source::Streaming,
+                            ),
+                        ) {
+                            Some(("/permissions", "")) => self.screen.permissions_menu()?,
+                            Some(("/help", "")) => self.screen.help()?,
+                            Some((key @ ("/model" | "/provider"), "")) => {
+                                let old_choice = self.choice.clone();
+                                if edit_agent_settings(
+                                    &mut self.screen,
+                                    &mut self.state,
+                                    &mut self.history,
+                                    key,
+                                    &mut self.model_files,
+                                    &mut self.choice,
+                                )? || old_choice != self.choice
+                                {
+                                    settings_changed = true;
+                                    self.screen.notice(tr!(
+                                        "Настройки подключения и модели применятся со следующего сообщения.",
+                                        "Connection and model settings apply to the next message."
+                                    ));
+                                }
                             }
-                        }
-                        Some(("/reasoning", "")) => {
-                            if let Ok(Some(resolved)) =
-                                self.resolve_effective(directory, self.screen.dialog_mode())
-                                && let Some(pick) =
-                                    choose_reasoning(&mut self.screen, &resolved, !self.recovery)?
-                            {
-                                match pick {
-                                    ui::ReasoningPick::Level(level) => {
+                            Some(("/reasoning", "")) => {
+                                if let Ok(Some(resolved)) =
+                                    self.resolve_effective(directory, self.screen.dialog_mode())
+                                    && let Some(pick) = choose_reasoning(
+                                        &mut self.screen,
+                                        &resolved,
+                                        !self.recovery,
+                                    )?
+                                {
+                                    match pick {
+                                        ui::ReasoningPick::Level(level) => {
+                                            settings_changed |= live_reasoning(
+                                                &mut self.screen,
+                                                &resolved,
+                                                &mut self.efforts,
+                                                level,
+                                            );
+                                        }
+                                        ui::ReasoningPick::EditLevels => {
+                                            if edit_available_reasoning(
+                                                &mut self.screen,
+                                                &mut self.state,
+                                                &mut self.model_files,
+                                                &mut self.history,
+                                                &resolved,
+                                            )? {
+                                                settings_changed = true;
+                                                self.screen.notice(tr!(
+                                                    "Доступные уровни сохранены и применятся со следующего сообщения.",
+                                                    "Available levels saved and apply to the next message."
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Some(("/reasoning", value)) => {
+                                if let Some(level) = Reasoning::parse(value) {
+                                    if let Ok(Some(resolved)) =
+                                        self.resolve_effective(directory, self.screen.dialog_mode())
+                                    {
                                         settings_changed |= live_reasoning(
                                             &mut self.screen,
                                             &resolved,
@@ -217,77 +281,55 @@ impl Agent<'_> {
                                             level,
                                         );
                                     }
-                                    ui::ReasoningPick::EditLevels => {
-                                        if edit_available_reasoning(
-                                            &mut self.screen,
-                                            &mut self.state,
-                                            &mut self.model_files,
-                                            &mut self.history,
-                                            &resolved,
-                                        )? {
-                                            settings_changed = true;
-                                            self.screen.notice(tr!(
-                                                "Доступные уровни сохранены и применятся со следующего сообщения.",
-                                                "Available levels saved and apply to the next message."
-                                            ));
-                                        }
-                                    }
+                                } else {
+                                    self.screen.notice(tr!(
+                                        "Неизвестный уровень рассуждения.",
+                                        "Unknown reasoning level."
+                                    ));
                                 }
                             }
-                        }
-                        Some(("/reasoning", value)) => {
-                            if let Some(level) = Reasoning::parse(value) {
-                                if let Ok(Some(resolved)) =
-                                    self.resolve_effective(directory, self.screen.dialog_mode())
-                                {
-                                    settings_changed |= live_reasoning(
-                                        &mut self.screen,
-                                        &resolved,
-                                        &mut self.efforts,
-                                        level,
-                                    );
+                            Some(("/search", "")) => {
+                                if search_menu(
+                                    &mut self.screen,
+                                    &mut self.state.web,
+                                    &mut self.history,
+                                )? {
+                                    save(self.profile.work.path(), &self.state)?;
+                                    self.profile.save_background()?;
                                 }
-                            } else {
+                            }
+                            Some(("/search", query)) => {
+                                show_web_search(
+                                    &mut self.screen,
+                                    &self.state.web,
+                                    &mut self.history,
+                                    query,
+                                )?;
+                            }
+                            _ => {
+                                self.screen.stage_input(command);
                                 self.screen.notice(tr!(
-                                    "Неизвестный уровень рассуждения.",
-                                    "Unknown reasoning level."
+                                    "Команда откроется после ответа.",
+                                    "The command will open after the reply."
                                 ));
                             }
                         }
-                        Some(("/search", "")) => {
-                            if search_menu(
-                                &mut self.screen,
-                                &mut self.state.web,
-                                &mut self.history,
-                            )? {
-                                save(self.profile.work.path(), &self.state)?;
-                                self.profile.save_background()?;
-                            }
-                        }
-                        Some(("/search", query)) => {
-                            show_web_search(
-                                &mut self.screen,
-                                &self.state.web,
-                                &mut self.history,
-                                query,
-                            )?;
-                        }
-                        _ => {
-                            self.screen.stage_input(command);
-                            self.screen.notice(tr!(
-                                "Команда откроется после ответа.",
-                                "The command will open after the reply."
-                            ));
-                        }
-                    },
+                    }
                 }
             }
-            for delta in receiver.try_iter() {
-                match delta {
-                    Delta::Content(text) => output.push_str(&text),
-                    Delta::Reasoning(text) => reasoning.push_str(&text),
-                }
-            }
+            self.runtime.retire(op_key);
+            let (output, reasoning, finished_reply, interrupted, err_msg) =
+                if let Some(st) = self.runtime.state_mut(self.session_id) {
+                    (
+                        std::mem::take(&mut st.output),
+                        std::mem::take(&mut st.reasoning),
+                        st.finished_reply.take(),
+                        st.interrupted,
+                        st.error.take().map(|(m, _, _)| m),
+                    )
+                } else {
+                    (String::new(), String::new(), None, false, None)
+                };
             self.screen.reset_stream_escape();
             self.screen.track(&output, &reasoning);
             if canceled.load(Ordering::Relaxed) {
@@ -310,12 +352,9 @@ impl Agent<'_> {
                 ));
                 break;
             }
-            let response = task
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Provider worker stopped")));
-            let answer = match response {
-                Ok(value) => value,
-                Err(error) => {
+            let answer = match finished_reply {
+                Some(value) => value,
+                None => {
                     let estimated = (output.len() + reasoning.len()).div_ceil(4) as u32;
                     self.screen.record_reply(
                         input_tokens,
@@ -323,7 +362,6 @@ impl Agent<'_> {
                         true,
                         reply_started.elapsed().as_secs_f32(),
                     );
-                    let interrupted = error.is::<InterruptedStream>();
                     if interrupted && stream_retries == 0 {
                         stream_retries += 1;
                         self.screen.notice(tr!(
@@ -333,10 +371,15 @@ impl Agent<'_> {
                         continue;
                     }
                     self.images.clear();
+                    let detail = if interrupted {
+                        InterruptedStream.to_string()
+                    } else {
+                        err_msg.unwrap_or_else(|| "Provider worker stopped".into())
+                    };
                     chat_error(
                         &mut self.history,
                         tr!("Ошибка провайдера", "Provider error"),
-                        error,
+                        detail,
                     );
                     self.resume_turn = true;
                     self.screen.notice(tr!(

@@ -800,14 +800,21 @@ fn load_catalog(
     connection: &Connection,
     history: &mut Vec<Message>,
 ) -> Result<Vec<CatalogModel>> {
-    screen.busy(tr!(
-        "Загружаю каталог моделей…",
-        "Loading the model catalog…"
-    ))?;
-    match catalog(connection) {
-        Ok(models) => Ok(models),
-        Err(error) => {
+    let conn = connection.clone();
+    match screen.wait_for_web(
+        tr!("Загружаю каталог моделей…", "Loading the model catalog…"),
+        move |_| catalog(&conn),
+    )? {
+        Some(Ok(models)) => Ok(models),
+        Some(Err(error)) => {
             chat_error(history, tr!("Каталог моделей", "Model catalog"), error);
+            Ok(Vec::new())
+        }
+        None => {
+            screen.notice(tr!(
+                "Загрузка каталога отменена.",
+                "Catalog loading canceled."
+            ));
             Ok(Vec::new())
         }
     }
@@ -918,11 +925,15 @@ fn edit_settings(
             {
                 auto_fill(&mut settings, connection, models);
                 if settings.missing_limits() {
-                    screen.busy(tr!("Загружаю параметры модели…", "Loading model details…"))?;
-                    match model_details(connection, &settings.model) {
-                        Ok(Some(details)) => auto_fill(&mut settings, connection, &[details]),
-                        Ok(None) => {}
-                        Err(error) => {
+                    let conn = connection.clone();
+                    let model_id = settings.model.clone();
+                    match screen.wait_for_web(
+                        tr!("Загружаю параметры модели…", "Loading model details…"),
+                        move |_| model_details(&conn, &model_id),
+                    )? {
+                        Some(Ok(Some(details))) => auto_fill(&mut settings, connection, &[details]),
+                        Some(Ok(None)) | None => {}
+                        Some(Err(error)) => {
                             chat_error(history, tr!("Параметры модели", "Model details"), error)
                         }
                     }
@@ -1016,18 +1027,18 @@ pub(super) fn setup_model(
         )? {
             Some(0) => {
                 let title = tr!("Каталог моделей", "Model catalog");
-                screen.busy(tr!(
-                    "Загружаю каталог моделей…",
-                    "Loading the model catalog…"
-                ))?;
-                match catalog(connection) {
-                    Ok(models) if !models.is_empty() => {
+                let conn = connection.clone();
+                match screen.wait_for_web(
+                    tr!("Загружаю каталог моделей…", "Loading the model catalog…"),
+                    move |_| catalog(&conn),
+                )? {
+                    Some(Ok(models)) if !models.is_empty() => {
                         let available: Vec<_> = models.iter().collect();
                         if let Some(indices) = screen.catalog_picker(&available, false)? {
                             break (models[indices[0]].settings(connection), models);
                         }
                     }
-                    Ok(_) => {
+                    Some(Ok(_)) => {
                         screen.report(
                             title,
                             tr!(
@@ -1037,7 +1048,7 @@ pub(super) fn setup_model(
                         )?;
                         break (ModelSettings::default(), Vec::new());
                     }
-                    Err(error) => {
+                    Some(Err(error)) => {
                         screen.report(
                             title,
                             &trf!(
@@ -1046,6 +1057,12 @@ pub(super) fn setup_model(
                             ),
                         )?;
                         break (ModelSettings::default(), Vec::new());
+                    }
+                    None => {
+                        screen.notice(tr!(
+                            "Загрузка каталога отменена.",
+                            "Catalog loading canceled."
+                        ));
                     }
                 }
             }
@@ -1286,9 +1303,11 @@ pub(super) fn model_menu(
                 .connection(saved.connection)
                 .context(tr!("Провайдер не найден", "Missing provider"))?;
             let provider = saved.settings.resolve(connection, DialogMode::Chat);
-            screen.busy(tr!("Проверяю модель…", "Testing the model…"))?;
-            match probe_provider(&provider) {
-                Ok(probe) => {
+            match screen.wait_for_web(
+                tr!("Проверяю модель…", "Testing the model…"),
+                move |_| probe_provider(&provider),
+            )? {
+                Some(Ok(probe)) => {
                     let result = if probe.reasoning {
                         tr!(
                             "В ответе есть признаки reasoning.",
@@ -1310,7 +1329,10 @@ pub(super) fn model_menu(
                         ),
                     )?;
                 }
-                Err(error) => chat_error(history, tr!("Проверка модели", "Model test"), error),
+                Some(Err(error)) => {
+                    chat_error(history, tr!("Проверка модели", "Model test"), error)
+                }
+                None => screen.notice(tr!("Проверка модели отменена.", "Model test canceled.")),
             }
             Ok(false)
         }

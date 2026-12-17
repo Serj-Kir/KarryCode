@@ -43,6 +43,7 @@ pub(super) struct Agent<'a> {
     pub(super) choice: Option<model_config::Choice>,
     pub(super) efforts: effort::Efforts,
     pub(super) keys: events::KeyGen,
+    pub(super) runtime: runtime::Runtime,
     pub(super) results: project_tools::Results,
     pub(super) creator: extensions::Creator,
     pub(super) authoring: bool,
@@ -284,6 +285,8 @@ impl<'a> Agent<'a> {
         }
         let last_config_error = None;
         let last_project_warning = None;
+        let mut rt = runtime::Runtime::default();
+        rt.set_active_session(session_id);
 
         Ok(Self {
             recovery,
@@ -328,6 +331,7 @@ impl<'a> Agent<'a> {
             workspace,
             efforts,
             keys: events::KeyGen::for_session(session_id),
+            runtime: rt,
             directory: current_directory,
             #[cfg(windows)]
             desktop,
@@ -807,6 +811,7 @@ impl<'a> Agent<'a> {
             .order()
             .iter()
             .map(|&id| {
+                let phase = self.runtime.phase(id);
                 if id == self.session_id {
                     let title = if self.temporary && self.history.is_empty() {
                         tr!("Временный чат", "Temporary").to_owned()
@@ -816,9 +821,9 @@ impl<'a> Agent<'a> {
                     tabs::TabBarItem {
                         title,
                         active: true,
-                        busy: self.tabs.is_busy(id),
-                        asking: false,
-                        conflict: false,
+                        busy: self.tabs.is_busy(id) || phase.is_busy(),
+                        asking: phase.needs_decision(),
+                        conflict: phase.is_conflict(),
                         temporary: self.temporary,
                     }
                 } else if let Some(st) = self.tab_states.get(&id) {
@@ -830,18 +835,18 @@ impl<'a> Agent<'a> {
                     tabs::TabBarItem {
                         title,
                         active: false,
-                        busy: self.tabs.is_busy(id),
-                        asking: st.ui.pending_questions.is_some(),
-                        conflict: false,
+                        busy: self.tabs.is_busy(id) || phase.is_busy(),
+                        asking: st.ui.pending_questions.is_some() || phase.needs_decision(),
+                        conflict: phase.is_conflict(),
                         temporary: st.temporary,
                     }
                 } else {
                     tabs::TabBarItem {
                         title: tr!("Новая сессия", "New session").to_owned(),
                         active: false,
-                        busy: self.tabs.is_busy(id),
-                        asking: false,
-                        conflict: false,
+                        busy: self.tabs.is_busy(id) || phase.is_busy(),
+                        asking: phase.needs_decision(),
+                        conflict: phase.is_conflict(),
                         temporary: false,
                     }
                 }
@@ -914,6 +919,7 @@ impl<'a> Agent<'a> {
         self.keys = next.keys;
         self.browser_enabled = next.browser_enabled;
         self.screen.load_tab_ui(next.ui);
+        self.runtime.set_active_session(self.session_id);
         self.screen.set_planning(self.planning);
         self.screen.set_temporary(self.temporary);
         if let Some(idx) = self.find_session_index(self.session_id) {
@@ -1019,9 +1025,12 @@ impl<'a> Agent<'a> {
             if !self.screen.confirm_close_busy_tab()? {
                 return Ok(());
             }
+            self.runtime.clear_session(target_id);
             self.tabs.close_stopped(target_id);
         } else if !self.tabs.close_idle(target_id) {
             return Ok(());
+        } else {
+            self.runtime.clear_session(target_id);
         }
         if target_id == self.session_id {
             self.stash_active_tab();

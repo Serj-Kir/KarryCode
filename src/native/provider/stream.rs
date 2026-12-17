@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::native) enum Delta {
     Content(String),
     Reasoning(String),

@@ -97,6 +97,10 @@ impl KeyGen {
         }
     }
 
+    pub(in crate::native) fn turn(&self) -> u64 {
+        self.turn
+    }
+
     pub(in crate::native) fn next_turn(&mut self) -> u64 {
         self.turn = self.turn.saturating_add(1);
         self.op = 0;

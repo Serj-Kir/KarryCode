@@ -41,19 +41,21 @@ impl Agent<'_> {
                 .calls
                 .iter()
                 .filter_map(|call| {
-                    parse_action(&call.arguments).map(|action| (Some(&call.arguments), action))
+                    parse_action(&call.arguments)
+                        .map(|action| (Some(&call.id), Some(&call.arguments), action))
                 })
                 .collect()
         } else {
             parse_action(&answer.content)
                 .into_iter()
-                .map(|action| (None, action))
+                .map(|action| (None, None, action))
                 .collect()
         };
         let mut events = Vec::new();
         let mut errors = Vec::new();
         let mut canceled_tool = false;
-        for (arguments, action) in actions {
+        let current_turn = self.keys.turn();
+        for (call_id, arguments, action) in actions {
             if let Some(arguments) = arguments {
                 self.history.push(Message {
                     role: "assistant".into(),
@@ -62,6 +64,24 @@ impl Agent<'_> {
                     public_summary: public_summary.take(),
                     ..Default::default()
                 });
+            }
+            let tool_sig = call_id
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("{id}:{}", field(&action, "action")));
+            if let Some(sig) = &tool_sig
+                && self
+                    .runtime
+                    .is_tool_completed(self.session_id, current_turn, sig)
+            {
+                self.history.push(Message {
+                    role: "user".into(),
+                    content:
+                        "Tool result\nAlready completed in this turn; skipped duplicate replay."
+                            .into(),
+                    reasoning: None,
+                    ..Default::default()
+                });
+                continue;
             }
             if canceled_tool {
                 self.history.push(Message {
@@ -719,6 +739,10 @@ impl Agent<'_> {
             let content = match result {
                 Ok(text) => {
                     *repeated_failure = None;
+                    if let Some(sig) = tool_sig {
+                        self.runtime
+                            .record_completed_tool(self.session_id, current_turn, sig);
+                    }
                     text
                 }
                 Err(error) => {

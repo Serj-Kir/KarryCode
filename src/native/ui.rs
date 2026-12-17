@@ -387,6 +387,24 @@ struct Cache {
     last_summary: Option<super::events::OpKey>,
 }
 
+struct PendingCache {
+    width: usize,
+    len: usize,
+    tail_hash: u64,
+    lines: Vec<Line>,
+}
+
+fn hash_tail(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let start = bytes.len().saturating_sub(128);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in &bytes[start..] {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 pub(super) enum StreamControl {
     Continue,
     Stop,
@@ -534,6 +552,7 @@ pub struct Screen {
     turn: Option<Turn>,
     stats: Stats,
     cache: Option<Cache>,
+    pending_cache: Option<PendingCache>,
     context_limit: u32,
     input_limit: u32,
     output_limit: u32,
@@ -723,6 +742,7 @@ impl Screen {
             turn: None,
             stats: Stats::default(),
             cache: None,
+            pending_cache: None,
             context_limit: CTX_TOKENS,
             input_limit: CTX_TOKENS.saturating_sub(4096),
             output_limit: 4096,
@@ -912,6 +932,7 @@ impl Screen {
         self.last_summary_key = None;
         self.armed = false;
         self.cache = None;
+        self.pending_cache = None;
         self.selection = None;
         self.viewport = None;
         self.panel_frame = None;
@@ -1297,6 +1318,7 @@ impl Screen {
         self.pending_questions = None;
         self.armed = false;
         self.cache = None;
+        self.pending_cache = None;
         self.selection = None;
         self.viewport = None;
         self.panel_frame = None;
@@ -1884,6 +1906,7 @@ impl Screen {
         }
     }
 
+    #[allow(dead_code)]
     pub fn streaming(
         &mut self,
         history: &[Message],
@@ -1892,15 +1915,41 @@ impl Screen {
         model: &str,
         directory: &Path,
     ) -> Result<StreamControl> {
+        self.streaming_step(
+            history,
+            output,
+            reasoning,
+            model,
+            directory,
+            Duration::from_millis(40),
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn streaming_step(
+        &mut self,
+        history: &[Message],
+        output: &str,
+        reasoning: &str,
+        model: &str,
+        directory: &Path,
+        poll_timeout: Duration,
+        redraw: bool,
+    ) -> Result<StreamControl> {
         self.track(output, reasoning);
         if let Some(headless) = &mut self.headless {
             headless.progress(history);
-            std::thread::sleep(Duration::from_millis(40));
+            if !poll_timeout.is_zero() {
+                std::thread::sleep(poll_timeout.min(Duration::from_millis(40)));
+            }
             return Ok(StreamControl::Continue);
         }
         self.tick = self.tick.wrapping_add(1);
-        self.draw(history, Some((output, reasoning)), model, directory)?;
-        if event::poll(Duration::from_millis(40))? {
+        if redraw {
+            self.draw(history, Some((output, reasoning)), model, directory)?;
+        }
+        if event::poll(poll_timeout)? {
             let ev = event::read()?;
             if let Event::Mouse(MouseEvent {
                 kind: MouseEventKind::Moved,
@@ -1909,7 +1958,9 @@ impl Screen {
                 ..
             }) = ev
             {
-                let _ = self.update_hover(column, row);
+                if self.update_hover(column, row) {
+                    self.draw(history, Some((output, reasoning)), model, directory)?;
+                }
                 return Ok(StreamControl::Continue);
             }
             let items = self.menu(directory);
@@ -2152,6 +2203,7 @@ impl Screen {
                 }
                 _ => {}
             }
+            self.draw(history, Some((output, reasoning)), model, directory)?;
         }
         Ok(StreamControl::Continue)
     }
@@ -4964,12 +5016,28 @@ impl Screen {
                 }
             }
             // During live streaming, NEVER render raw internal reasoning; only stream assistant text.
-            let mut pending_lines = Vec::new();
             if let Some((text, _reasoning)) = pending
                 && !text.is_empty()
             {
-                pending_lines.extend(render::assistant(text, hist_w));
+                let tail_hash = hash_tail(text);
+                let cache_hit = self.pending_cache.as_ref().is_some_and(|pc| {
+                    pc.width == hist_w && pc.len == text.len() && pc.tail_hash == tail_hash
+                });
+                if !cache_hit {
+                    self.pending_cache = Some(PendingCache {
+                        width: hist_w,
+                        len: text.len(),
+                        tail_hash,
+                        lines: render::assistant(text, hist_w),
+                    });
+                }
+            } else {
+                self.pending_cache = None;
             }
+            let pending_lines: &[Line] = self
+                .pending_cache
+                .as_ref()
+                .map_or(&[], |pc| pc.lines.as_slice());
             let cached_len = self.cache.as_ref().map_or(0, |cache| cache.rows.len());
             let total = cached_len + pending_lines.len();
             let max_scroll = total.saturating_sub(hist_h);
@@ -6825,21 +6893,39 @@ impl Screen {
         }
 
         let mut redraw = true;
+        let mut last_draw = Instant::now()
+            .checked_sub(Duration::from_millis(100))
+            .unwrap_or_else(Instant::now);
         loop {
-            while let Ok((key, ev)) = rx.try_recv() {
-                if key == op_key {
-                    self.apply_command_event(key, ev);
-                    redraw = true;
+            let mut drained = 0usize;
+            while drained < super::runtime::EVENT_BATCH_LIMIT {
+                match rx.try_recv() {
+                    Ok((key, ev)) => {
+                        drained += 1;
+                        if key == op_key {
+                            self.apply_command_event(key, ev);
+                            redraw = true;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                 }
             }
-            if worker.is_finished() {
+            let hit_limit = drained == super::runtime::EVENT_BATCH_LIMIT;
+            if worker.is_finished() && !hit_limit {
                 break;
             }
-            if redraw {
+            if redraw && (!hit_limit || last_draw.elapsed() >= Duration::from_millis(33)) {
                 self.draw(history, None, model, directory)?;
+                last_draw = Instant::now();
                 redraw = false;
             }
-            if !event::poll(Duration::from_millis(30))? {
+            let wait = if hit_limit {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(16)
+            };
+            if !event::poll(wait)? {
                 continue;
             }
             let ev = event::read()?;
@@ -9117,6 +9203,7 @@ mod tests {
             turn: None,
             stats: Stats::default(),
             cache: None,
+            pending_cache: None,
             context_limit: CTX_TOKENS,
             input_limit: CTX_TOKENS.saturating_sub(4096),
             output_limit: 4096,
