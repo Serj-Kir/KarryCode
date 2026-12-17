@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Paste into dialog fields (provider connection, model settings, text prompts) with Ctrl+V or Shift+Insert, not only into the chat prompt.
+
 ## 1.3-beta
 
 - Retry failed interactive startup in a temporary recovery chat. Use `--safe` manually to skip project config, extensions, MCP and tools.

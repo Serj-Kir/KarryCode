@@ -799,6 +799,15 @@ impl Screen {
                 }
                 continue;
             }
+            // Windows terminals often report Ctrl+V / Shift+Insert as key events
+            // rather than bracketed paste. Convert them into Event::Paste inside
+            // dialogs (keeping image-first clipboard paste in the chat composer).
+            #[cfg(windows)]
+            if is_paste_key(&ev)
+                && let Ok(Some(text)) = selection::paste()
+            {
+                return Ok(Event::Paste(text));
+            }
             return Ok(ev);
         }
     }
@@ -1693,7 +1702,7 @@ impl Screen {
                         #[cfg(windows)]
                         KeyCode::F(7) => self.paste_clipboard(),
                         #[cfg(windows)]
-                        KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
+                        _ if is_paste_key_event(key) => {
                             self.paste_clipboard();
                         }
                         KeyCode::Esc => {
@@ -2017,7 +2026,7 @@ impl Screen {
                         #[cfg(windows)]
                         KeyCode::F(7) => self.paste_clipboard(),
                         #[cfg(windows)]
-                        KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
+                        _ if is_paste_key_event(key) => {
                             self.paste_clipboard();
                         }
                         KeyCode::F(6) => {
@@ -4267,7 +4276,7 @@ impl Screen {
                             #[cfg(windows)]
                             KeyCode::F(7) => self.paste_clipboard(),
                             #[cfg(windows)]
-                            KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
+                            _ if is_paste_key_event(key) => {
                                 self.paste_clipboard();
                             }
                             KeyCode::Left => self.draft.left(),
@@ -6666,7 +6675,7 @@ impl Screen {
                             redraw = true;
                         }
                         #[cfg(windows)]
-                        KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
+                        _ if is_paste_key_event(key) => {
                             self.paste_clipboard();
                             redraw = true;
                         }
@@ -6930,7 +6939,7 @@ impl Screen {
                             redraw = true;
                         }
                         #[cfg(windows)]
-                        KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => {
+                        _ if is_paste_key_event(key) => {
                             self.paste_clipboard();
                             redraw = true;
                         }
@@ -8670,6 +8679,25 @@ fn ignored_event(event: &Event) -> bool {
     )
 }
 
+/// Recognizes Ctrl+V (or Ctrl+Shift+V) and Shift+Insert after layout normalization,
+/// excluding AltGr / Alt chords so European layouts never trigger accidental pastes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_paste_key_event(key: KeyEvent) -> bool {
+    let key = normalize_key(key);
+    (key.code == KeyCode::Char('v')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT))
+        || (key.code == KeyCode::Insert && key.modifiers == KeyModifiers::SHIFT)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_paste_key(event: &Event) -> bool {
+    let Event::Key(key) = event else {
+        return false;
+    };
+    is_paste_key_event(*key)
+}
+
 fn read_ui_event() -> io::Result<Event> {
     loop {
         let event = event::read()?;
@@ -9357,6 +9385,34 @@ mod tests {
     #[test]
     fn pasted_newlines_stay_in_the_draft() {
         assert_eq!(paste_text("a\r\nb\tc\x07"), "a\nb c");
+    }
+
+    #[test]
+    fn ctrl_v_is_a_paste_key_including_the_cyrillic_layout() {
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::CONTROL));
+        assert!(is_paste_key(&key(KeyCode::Char('v'))));
+        assert!(is_paste_key(&key(KeyCode::Char('м'))));
+        assert!(is_paste_key(&Event::Key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        ))));
+        assert!(!is_paste_key(&Event::Key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        ))));
+        assert!(!is_paste_key(&key(KeyCode::Char('c'))));
+        assert!(!is_paste_key(&Event::Key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::NONE
+        ))));
+        assert!(is_paste_key(&Event::Key(KeyEvent::new(
+            KeyCode::Insert,
+            KeyModifiers::SHIFT
+        ))));
+        assert!(!is_paste_key(&Event::Key(KeyEvent::new(
+            KeyCode::Insert,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        ))));
     }
 
     #[test]
