@@ -18,6 +18,7 @@ pub(in crate::native) enum ModelAction {
     Add,
     Catalog,
     Activate(usize),
+    SetDefault(usize),
     Edit(usize),
     Delete(usize),
     Auto(usize),
@@ -142,6 +143,10 @@ fn edit(editor: &mut Editor, key: KeyEvent, number: bool) {
         KeyCode::End => editor.end(),
         KeyCode::Backspace => editor.backspace(),
         KeyCode::Delete => editor.delete(),
+        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => editor.home(),
+        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => editor.end(),
+        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => editor.kill_to_end(),
+        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => editor.kill_word(),
         KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => editor.clear(),
         KeyCode::Char(c) if text_key(key) && !c.is_control() && (!number || c.is_ascii_digit()) => {
             editor.insert([c]);
@@ -305,7 +310,10 @@ impl Screen {
             } else if without_key || previous_key == Some("") {
                 tr!("без ключа", "no key")
             } else {
-                tr!("введи ключ или F4 без ключа", "enter key or F4 for no key")
+                tr!(
+                    "введи ключ или выбери «Без ключа» ниже",
+                    "enter key or choose No key below"
+                )
             };
             let fields = [
                 (
@@ -321,6 +329,17 @@ impl Screen {
                     Field::Text(&url, "https://example.org/v1"),
                 ),
                 ("API key", Field::Secret(&key, hint)),
+                (
+                    tr!("Авторизация", "Auth"),
+                    Field::Choice(
+                        if without_key {
+                            tr!("‹ Без ключа ›", "‹ No key ›")
+                        } else {
+                            tr!("‹ С ключом ›", "‹ Use key ›")
+                        }
+                        .into(),
+                    ),
+                ),
             ];
             let (mut lines, cursor) = form_lines(&fields, focus, self.panel_inner_width()?);
             if let Some(message) = &error {
@@ -336,13 +355,13 @@ impl Screen {
                 },
                 if onboarding {
                     tr!(
-                        "Tab · ←→ протокол · F4 без ключа · Enter далее · Esc",
-                        "Tab · ←→ protocol · F4 no key · Enter next · Esc"
+                        "↑↓/Tab поле · ←→ выбор · Enter далее · Esc",
+                        "↑↓/Tab field · ←→ choice · Enter next · Esc"
                     )
                 } else {
                     tr!(
-                        "Tab · ←→ протокол · F4 без ключа · Enter сохранить · Esc",
-                        "Tab · ←→ protocol · F4 no key · Enter save · Esc"
+                        "↑↓/Tab поле · ←→ выбор · Enter сохранить · Esc",
+                        "↑↓/Tab field · ←→ choice · Enter save · Esc"
                     )
                 },
                 &lines,
@@ -370,6 +389,13 @@ impl Screen {
                                     protocol = protocol.next(false);
                                     key.clear();
                                     without_key = false;
+                                } else if row == 4 {
+                                    focus = 4;
+                                    without_key = !without_key;
+                                    if without_key {
+                                        key.clear();
+                                    }
+                                    error = None;
                                 } else {
                                     focus = row;
                                 }
@@ -384,6 +410,9 @@ impl Screen {
                     let event = normalize_key(event);
                     match event.code {
                         KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if event.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(None);
+                        }
                         KeyCode::Tab | KeyCode::Down => focus = (focus + 1) % fields.len(),
                         KeyCode::BackTab | KeyCode::Up => {
                             focus = (focus + fields.len() - 1) % fields.len()
@@ -392,6 +421,13 @@ impl Screen {
                             protocol = protocol.next(event.code == KeyCode::Left);
                             key.clear();
                             without_key = false;
+                        }
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if focus == 4 => {
+                            without_key = !without_key;
+                            if without_key {
+                                key.clear();
+                            }
+                            error = None;
                         }
                         KeyCode::F(4) => {
                             key.clear();
@@ -479,6 +515,7 @@ impl Screen {
         connections: &[Connection],
         models: &[SavedModel],
         active: Option<usize>,
+        default_model: Option<usize>,
     ) -> Result<ModelAction> {
         let entries: Vec<_> = connections
             .iter()
@@ -514,12 +551,18 @@ impl Screen {
                     focus = lines.len();
                 }
                 let mark = if Some(*index) == active { "●" } else { " " };
+                let is_default = Some(*index) == default_model;
                 let model = if settings.name == settings.model {
                     settings.name.clone()
                 } else {
                     format!("{} · {}", settings.name, settings.model)
                 };
-                lines.push(marked(&format!("{mark} {model}"), row == selected));
+                let label = if is_default {
+                    format!("{mark} {model}  ★ {}", tr!("по умолч.", "default"))
+                } else {
+                    format!("{mark} {model}")
+                };
+                lines.push(marked(&label, row == selected));
                 row_entries.push(Some(row));
             }
             if lines.is_empty() {
@@ -531,8 +574,8 @@ impl Screen {
                         )
                     } else {
                         tr!(
-                            "A — добавить модель · F4 — загрузить каталог",
-                            "A adds a model · F4 loads a catalog"
+                            "A — добавить модель · C — загрузить каталог",
+                            "A adds a model · C loads a catalog"
                         )
                     },
                     Style::dim(),
@@ -542,8 +585,8 @@ impl Screen {
             let panel = self.draw_panel(
                 tr!("Модели", "Models"),
                 tr!(
-                    "A добавить · F4 каталог · F5 авто · E правка · D удалить · T тест · Enter выбрать",
-                    "A add · F4 catalog · F5 auto · E edit · D delete · T test · Enter select"
+                    "Enter чат · Пробел по умолч. · A + · C каталог · E правка · Del удалить · T тест · Esc",
+                    "Enter chat · Space default · A add · C catalog · E edit · Del delete · T test · Esc"
                 ),
                 &lines,
                 scroll,
@@ -551,30 +594,50 @@ impl Screen {
             )?;
             match self.read_panel_event(&panel)? {
                 Event::Key(event) if event.kind != KeyEventKind::Release => {
-                    match normalize_key(event).code {
-                        KeyCode::Up => selected = selected.saturating_sub(1),
-                        KeyCode::Down => {
-                            selected = (selected + 1).min(entries.len().saturating_sub(1));
+                    let event = normalize_key(event);
+                    match event.code {
+                        KeyCode::Up if !entries.is_empty() => {
+                            selected = (selected + entries.len() - 1) % entries.len();
+                        }
+                        KeyCode::Down if !entries.is_empty() => {
+                            selected = (selected + 1) % entries.len();
+                        }
+                        KeyCode::PageUp => {
+                            selected = selected.saturating_sub(panel.visible.max(1));
+                        }
+                        KeyCode::PageDown => {
+                            selected = (selected + panel.visible.max(1))
+                                .min(entries.len().saturating_sub(1));
                         }
                         KeyCode::Home => selected = 0,
                         KeyCode::End => selected = entries.len().saturating_sub(1),
+                        KeyCode::Char('c') if event.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(ModelAction::Close);
+                        }
                         KeyCode::Char('a' | 'A' | 'ф' | 'Ф') => return Ok(ModelAction::Add),
-                        KeyCode::F(4) => return Ok(ModelAction::Catalog),
+                        KeyCode::Char('c' | 'C' | 'с' | 'С') | KeyCode::F(4) => {
+                            return Ok(ModelAction::Catalog);
+                        }
                         KeyCode::Esc => return Ok(ModelAction::Close),
                         code => {
                             if let Some((_, index, _)) = entries.get(selected) {
                                 match code {
                                     KeyCode::Enter => return Ok(ModelAction::Activate(*index)),
+                                    KeyCode::Char(' ') => {
+                                        return Ok(ModelAction::SetDefault(*index));
+                                    }
                                     KeyCode::Char('e' | 'E' | 'у' | 'У') => {
                                         return Ok(ModelAction::Edit(*index));
                                     }
-                                    KeyCode::Char('d' | 'D' | 'в' | 'В') => {
+                                    KeyCode::Delete | KeyCode::Char('d' | 'D' | 'в' | 'В') => {
                                         return Ok(ModelAction::Delete(*index));
                                     }
                                     KeyCode::Char('t' | 'T' | 'е' | 'Е') => {
                                         return Ok(ModelAction::Test(*index));
                                     }
-                                    KeyCode::F(5) => return Ok(ModelAction::Auto(*index)),
+                                    KeyCode::F(5) | KeyCode::Char('r' | 'R' | 'к' | 'К') => {
+                                        return Ok(ModelAction::Auto(*index));
+                                    }
                                     _ => {}
                                 }
                             }
@@ -635,7 +698,7 @@ impl Screen {
         let mut click = PanelClick::default();
         loop {
             let levels = form.settings.available_reasoning(connection);
-            let fields = [
+            let mut fields = vec![
                 (
                     tr!("Название", "Name"),
                     Field::Text(&form.name, tr!("по ID модели", "use model ID")),
@@ -678,7 +741,32 @@ impl Screen {
                         .into(),
                     ),
                 ),
+                (
+                    tr!("Уровни", "Levels"),
+                    Field::Choice(
+                        tr!(
+                            "› Настроить рассуждения (Enter)",
+                            "› Configure reasoning (Enter)"
+                        )
+                        .into(),
+                    ),
+                ),
+                (
+                    tr!("Лимиты", "Limits"),
+                    Field::Choice(
+                        tr!("› Автозаполнить (Enter)", "› Auto-fill limits (Enter)").into(),
+                    ),
+                ),
             ];
+            if allow_catalog {
+                fields.push((
+                    tr!("Каталог", "Catalog"),
+                    Field::Choice(
+                        tr!("› Выбрать из каталога (Enter)", "› Browse catalog (Enter)").into(),
+                    ),
+                ));
+            }
+            let total_rows = fields.len();
             let (form_rows, cursor) = form_lines(&fields, form.focus, self.panel_inner_width()?);
             let mut lines = vec![Line::of(
                 format!(" {} · {}", connection.name, connection.protocol.label()),
@@ -700,17 +788,10 @@ impl Screen {
                 } else {
                     tr!("Новая модель", "New model")
                 },
-                if allow_catalog {
-                    tr!(
-                        "F3 рассуждения · F4 каталог · F5 авто · Enter сохранить · Esc",
-                        "F3 reasoning · F4 catalog · F5 auto · Enter save · Esc"
-                    )
-                } else {
-                    tr!(
-                        "Tab/↑↓ поле · F3 рассуждения · F5 авто · Enter сохранить · Esc",
-                        "Tab/↑↓ field · F3 reasoning · F5 auto · Enter save · Esc"
-                    )
-                },
+                tr!(
+                    "↑↓/Tab поле · ←→ выбор · Enter сохранить/открыть · Esc",
+                    "↑↓/Tab field · ←→ choice · Enter save/open · Esc"
+                ),
                 &lines,
                 scroll,
                 cursor.map(|(row, col)| (row + 1, col)),
@@ -721,10 +802,10 @@ impl Screen {
                         self.update_panel_hover(&panel, mouse.column, mouse.row);
                     }
                     MouseEventKind::ScrollUp => {
-                        form.focus = (form.focus + ModelForm::FIELDS - 1) % ModelForm::FIELDS;
+                        form.focus = (form.focus + total_rows - 1) % total_rows;
                     }
                     MouseEventKind::ScrollDown => {
-                        form.focus = (form.focus + 1) % ModelForm::FIELDS;
+                        form.focus = (form.focus + 1) % total_rows;
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
                         let _ = click.down(&panel, mouse.column, mouse.row);
@@ -737,9 +818,30 @@ impl Screen {
                             Some(PanelTarget::Close) => return Ok(ModelEdit::Cancel),
                             Some(PanelTarget::Row(row)) => {
                                 if let Some(field_idx) = row.checked_sub(1)
-                                    && field_idx < ModelForm::FIELDS
+                                    && field_idx < total_rows
                                 {
-                                    if field_idx == form.focus && field_idx >= 5 {
+                                    if field_idx == 8 {
+                                        form.focus = 8;
+                                        let _ = self.edit_reasoning_levels_inner(
+                                            &mut form.settings,
+                                            connection,
+                                            false,
+                                        )?;
+                                    } else if field_idx == 9 {
+                                        form.focus = 9;
+                                        match form.entry(false) {
+                                            Ok(settings) => return Ok(ModelEdit::Auto(settings)),
+                                            Err(error) => message = Some(error),
+                                        }
+                                    } else if field_idx == 10 && allow_catalog {
+                                        form.focus = 10;
+                                        match form.entry(true) {
+                                            Ok(settings) => {
+                                                return Ok(ModelEdit::Catalog(settings));
+                                            }
+                                            Err(error) => message = Some(error),
+                                        }
+                                    } else if field_idx == form.focus && field_idx >= 5 {
                                         match field_idx {
                                             5 => {
                                                 let at = levels
@@ -774,13 +876,23 @@ impl Screen {
                     let event = normalize_key(event);
                     match event.code {
                         KeyCode::Esc => return Ok(ModelEdit::Cancel),
+                        KeyCode::Char('c') if event.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(ModelEdit::Cancel);
+                        }
                         KeyCode::Tab | KeyCode::Down => {
-                            form.focus = (form.focus + 1) % ModelForm::FIELDS
+                            form.focus = (form.focus + 1) % total_rows;
                         }
                         KeyCode::BackTab | KeyCode::Up => {
-                            form.focus = (form.focus + ModelForm::FIELDS - 1) % ModelForm::FIELDS
+                            form.focus = (form.focus + total_rows - 1) % total_rows;
                         }
                         KeyCode::F(3) => {
+                            let _ = self.edit_reasoning_levels_inner(
+                                &mut form.settings,
+                                connection,
+                                false,
+                            )?;
+                        }
+                        KeyCode::Enter | KeyCode::Char(' ') if form.focus == 8 => {
                             let _ = self.edit_reasoning_levels_inner(
                                 &mut form.settings,
                                 connection,
@@ -791,6 +903,20 @@ impl Screen {
                             Ok(settings) => return Ok(ModelEdit::Catalog(settings)),
                             Err(error) => message = Some(error),
                         },
+                        KeyCode::Enter | KeyCode::Char(' ')
+                            if form.focus == 10 && allow_catalog =>
+                        {
+                            match form.entry(true) {
+                                Ok(settings) => return Ok(ModelEdit::Catalog(settings)),
+                                Err(error) => message = Some(error),
+                            }
+                        }
+                        KeyCode::Enter | KeyCode::Char(' ') if form.focus == 9 => {
+                            match form.entry(false) {
+                                Ok(settings) => return Ok(ModelEdit::Auto(settings)),
+                                Err(error) => message = Some(error),
+                            }
+                        }
                         KeyCode::F(5) | KeyCode::Enter => match form.entry(false) {
                             Ok(settings) if event.code == KeyCode::F(5) => {
                                 return Ok(ModelEdit::Auto(settings));
@@ -798,7 +924,9 @@ impl Screen {
                             Ok(settings) => return Ok(ModelEdit::Save(settings)),
                             Err(error) => message = Some(error),
                         },
-                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if form.focus >= 5 => {
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                            if (5..ModelForm::FIELDS).contains(&form.focus) =>
+                        {
                             match form.focus {
                                 5 => {
                                     let at = levels
@@ -872,7 +1000,8 @@ impl Screen {
                 .into_iter()
                 .filter(|level| *level != Reasoning::ProviderDefault)
                 .collect();
-            selected = selected.min(levels.len().saturating_sub(1));
+            let total_rows = levels.len() + 1;
+            selected = selected.min(total_rows.saturating_sub(1));
             let enabled = draft.available_reasoning(connection);
             let source = if draft.reasoning_levels.is_some() {
                 tr!("уровни модели", "model levels")
@@ -902,23 +1031,24 @@ impl Screen {
             }
             let header_rows = lines.len();
             let visible = self.panel_visible_cap()?.saturating_sub(header_rows).max(1);
-            scroll = scroll_to(selected, scroll, levels.len(), visible);
-            for (index, &level) in levels.iter().enumerate().skip(scroll).take(visible) {
-                let check = if enabled.contains(&level) {
-                    "[x]"
+            scroll = scroll_to(selected, scroll, total_rows, visible);
+            for index in scroll..(scroll + visible).min(total_rows) {
+                if let Some(&level) = levels.get(index) {
+                    let check = if enabled.contains(&level) {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    lines.push(marked(
+                        &format!("{check}  {}", level.label()),
+                        index == selected,
+                    ));
                 } else {
-                    "[ ]"
-                };
-                lines.push(marked(
-                    &format!("{check}  {}", level.label()),
-                    index == selected,
-                ));
-            }
-            if levels.is_empty() {
-                lines.push(Line::of(
-                    tr!("  Только по умолчанию", "  Provider default only"),
-                    Style::dim(),
-                ));
+                    lines.push(marked(
+                        tr!("Настроить маппинг API →", "Configure API mapping →"),
+                        index == selected,
+                    ));
+                }
             }
             let title = if direct_save {
                 tr!("Доступные уровни рассуждений", "Available reasoning levels")
@@ -930,22 +1060,27 @@ impl Screen {
             };
             let hint = if direct_save {
                 tr!(
-                    "↑↓ · Пробел отметить · Enter сохранить · F2 API · Esc отмена",
-                    "↑↓ · Space toggle · Enter save · F2 API · Esc cancel"
+                    "↑↓ · Пробел отметить · Enter сохранить/открыть · Esc",
+                    "↑↓ · Space toggle · Enter save/open · Esc"
                 )
             } else {
                 tr!(
-                    "↑↓ · Пробел отметить · Enter в черновик · F2 API · Esc отмена",
-                    "↑↓ · Space toggle · Enter apply to draft · F2 API · Esc cancel"
+                    "↑↓ · Пробел отметить · Enter в черновик/открыть · Esc",
+                    "↑↓ · Space toggle · Enter apply/open · Esc"
                 )
             };
             let panel = self.draw_panel(title, hint, &lines, 0, None)?;
             match self.read_panel_event(&panel)? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    match normalize_key(key).code {
-                        KeyCode::Up => selected = selected.saturating_sub(1),
-                        KeyCode::Down => {
-                            selected = (selected + 1).min(levels.len().saturating_sub(1));
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::Up => selected = (selected + total_rows - 1) % total_rows,
+                        KeyCode::Down => selected = (selected + 1) % total_rows,
+                        KeyCode::Home => selected = 0,
+                        KeyCode::End => selected = total_rows.saturating_sub(1),
+                        KeyCode::PageUp => selected = selected.saturating_sub(visible),
+                        KeyCode::PageDown => {
+                            selected = (selected + visible).min(total_rows.saturating_sub(1));
                         }
                         KeyCode::Char(' ') | KeyCode::Tab => {
                             if let Some(&level) = levels.get(selected) {
@@ -958,9 +1093,14 @@ impl Screen {
                                     chosen.push(level);
                                 }
                                 draft.enabled_reasoning = Some(chosen);
+                            } else {
+                                self.edit_reasoning_mapping(&mut draft, connection)?;
                             }
                         }
                         KeyCode::F(2) => self.edit_reasoning_mapping(&mut draft, connection)?,
+                        KeyCode::Enter if selected == levels.len() => {
+                            self.edit_reasoning_mapping(&mut draft, connection)?;
+                        }
                         KeyCode::Enter => {
                             if !enabled.contains(&draft.reasoning) {
                                 draft.reasoning = Reasoning::ProviderDefault;
@@ -969,6 +1109,9 @@ impl Screen {
                             return Ok(true);
                         }
                         KeyCode::Esc => return Ok(false),
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(false);
+                        }
                         _ => {}
                     }
                 }
@@ -976,14 +1119,12 @@ impl Screen {
                     MouseEventKind::Moved => {
                         self.update_panel_hover(&panel, mouse.column, mouse.row);
                     }
-                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
-                    MouseEventKind::ScrollDown => {
-                        selected = (selected + 1).min(levels.len().saturating_sub(1));
-                    }
+                    MouseEventKind::ScrollUp => selected = (selected + total_rows - 1) % total_rows,
+                    MouseEventKind::ScrollDown => selected = (selected + 1) % total_rows,
                     MouseEventKind::Down(MouseButton::Left) => {
                         if let PanelTarget::Row(hit) = click.down(&panel, mouse.column, mouse.row)
                             && let Some(offset) = hit.checked_sub(header_rows)
-                            && scroll + offset < levels.len()
+                            && scroll + offset < total_rows
                         {
                             selected = scroll + offset;
                         }
@@ -995,19 +1136,23 @@ impl Screen {
                         match click.up(&panel, mouse.column, mouse.row) {
                             Some(PanelTarget::Close) => return Ok(false),
                             Some(PanelTarget::Row(hit)) => {
-                                if let Some(offset) = hit.checked_sub(header_rows)
-                                    && let Some(&level) = levels.get(scroll + offset)
-                                {
-                                    selected = scroll + offset;
-                                    let was_enabled = enabled.contains(&level);
-                                    let mut chosen = enabled;
-                                    chosen.retain(|&item| {
-                                        item != Reasoning::ProviderDefault && item != level
-                                    });
-                                    if !was_enabled {
-                                        chosen.push(level);
+                                if let Some(offset) = hit.checked_sub(header_rows) {
+                                    let idx = scroll + offset;
+                                    if let Some(&level) = levels.get(idx) {
+                                        selected = idx;
+                                        let was_enabled = enabled.contains(&level);
+                                        let mut chosen = enabled;
+                                        chosen.retain(|&item| {
+                                            item != Reasoning::ProviderDefault && item != level
+                                        });
+                                        if !was_enabled {
+                                            chosen.push(level);
+                                        }
+                                        draft.enabled_reasoning = Some(chosen);
+                                    } else if idx == levels.len() {
+                                        selected = idx;
+                                        self.edit_reasoning_mapping(&mut draft, connection)?;
                                     }
-                                    draft.enabled_reasoning = Some(chosen);
                                 }
                             }
                             _ => {}
@@ -1262,10 +1407,13 @@ impl Screen {
                 },
                 Event::Resize(_, _) => click.invalidate(),
                 Event::Key(event) if event.kind != KeyEventKind::Release => {
-                    match normalize_key(event).code {
-                        KeyCode::Up => selected = selected.saturating_sub(1),
-                        KeyCode::Down => {
-                            selected = (selected + 1).min(matches.len().saturating_sub(1))
+                    let event = normalize_key(event);
+                    match event.code {
+                        KeyCode::Up if !matches.is_empty() => {
+                            selected = (selected + matches.len() - 1) % matches.len();
+                        }
+                        KeyCode::Down if !matches.is_empty() => {
+                            selected = (selected + 1) % matches.len();
                         }
                         KeyCode::PageUp => selected = selected.saturating_sub(visible),
                         KeyCode::PageDown => {
@@ -1292,8 +1440,11 @@ impl Screen {
                             }
                         }
                         KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if event.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(None);
+                        }
                         _ => {
-                            edit(&mut query, normalize_key(event), false);
+                            edit(&mut query, event, false);
                             selected = 0;
                         }
                     }

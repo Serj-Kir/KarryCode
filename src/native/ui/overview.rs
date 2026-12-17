@@ -593,7 +593,10 @@ mod tests {
     #[test]
     fn tui12_10_access() {
         use crate::native::permissions::Mode;
-        assert_eq!(Mode::ALL.map(|m| m.label()), ["Ask", "Auto", "Full Access"]);
+        assert_eq!(
+            Mode::ALL.map(|m| m.label()),
+            ["Ask", "Approve for me", "Full Access"]
+        );
         assert_eq!(Mode::default().identifier(), "auto");
         assert_eq!(
             [99, 100, 99, 120].map(|w| visible(true, w)),

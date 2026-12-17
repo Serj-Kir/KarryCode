@@ -3,6 +3,20 @@ use super::commands::run_web_search;
 use super::files::{list_files, search_project};
 use super::*;
 
+#[derive(Debug)]
+pub(super) struct TurnStopped;
+
+impl std::fmt::Display for TurnStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(tr!(
+            "Ход остановлен пользователем.",
+            "Turn stopped by user."
+        ))
+    }
+}
+
+impl std::error::Error for TurnStopped {}
+
 pub(super) struct ToolRound<'a> {
     pub answer: Reply,
     pub native: bool,
@@ -144,70 +158,87 @@ impl Agent<'_> {
                                 .map(|(role, task)| format!("{role}: {task}"))
                                 .collect::<Vec<_>>()
                                 .join("\n\n");
-                            let approved = self.screen.review(
-                                    tr!("Запустить саб-агентов?", "Start subagents?"),
-                                    &format!("{}\n\n{}", tr!("Каждая задача получит доступ только для чтения к выбранному проекту. Фрагменты файлов будут отправлены выбранному провайдеру.", "Each task gets read-only access to the selected project. File excerpts will be sent to the selected provider."), details),
-                                )?;
-                            if !approved {
-                                Ok(tr!(
+                            let decision = self.screen.review_in_turn(
+                                tr!("Запустить саб-агентов?", "Start subagents?"),
+                                &format!(
+                                    "{}\n\n{}",
+                                    tr!(
+                                        "Каждая задача получит доступ только для чтения к выбранному проекту. Фрагменты файлов будут отправлены выбранному провайдеру.",
+                                        "Each task gets read-only access to the selected project. File excerpts will be sent to the selected provider."
+                                    ),
+                                    details
+                                ),
+                            )?;
+                            match decision {
+                                ui::ReviewOutcome::StopTurn => Err(TurnStopped.into()),
+                                ui::ReviewOutcome::DeclineStep => Ok(tr!(
                                     "Пользователь отменил запуск саб-агентов.",
                                     "The user canceled subagent launch."
                                 )
-                                .into())
-                            } else {
-                                let provider = turn_provider.clone();
-                                let connection = provider.connection.id;
-                                let delegate_root = directory.to_path_buf();
-                                let cancel = AtomicBool::new(false);
-                                let batch = self.pool.for_connection(connection, limit);
-                                let result = std::thread::scope(|scope| {
-                                    let worker = scope.spawn(|| {
-                                        run_subagent_group(
-                                            provider,
-                                            delegate_root,
-                                            tasks,
+                                .into()),
+                                ui::ReviewOutcome::Confirm => {
+                                    let provider = turn_provider.clone();
+                                    let connection = provider.connection.id;
+                                    let delegate_root = directory.to_path_buf();
+                                    let cancel = AtomicBool::new(false);
+                                    let batch = self.pool.for_connection(connection, limit);
+                                    let result = std::thread::scope(|scope| {
+                                        let worker = scope.spawn(|| {
+                                            run_subagent_group(
+                                                provider,
+                                                delegate_root,
+                                                tasks,
+                                                &cancel,
+                                                batch.as_ref(),
+                                            )
+                                        });
+                                        self.screen.wait_for_tool(
+                                            tr!("Саб-агенты", "Subagents"),
                                             &cancel,
-                                            batch.as_ref(),
+                                            worker,
                                         )
-                                    });
-                                    self.screen.wait_for_tool(
-                                        tr!("Саб-агенты", "Subagents"),
-                                        &cancel,
-                                        worker,
-                                    )
-                                })?;
-                                if let Some(learned) = batch.learned() {
-                                    let limits = &mut self.state.settings.provider_limits;
-                                    if limits.get(&connection).is_none_or(|current| {
-                                        learned.count < current.count
-                                            || (learned.count == current.count
-                                                && current.estimated
-                                                && !learned.estimated)
-                                    }) {
-                                        limits.insert(connection, learned);
-                                        settings_changed = true;
-                                        self.screen.notice(&trf!(
-                                            "Предел параллельных запросов подключения · {}{}",
-                                            "Concurrent request limit for connection · {}{}",
-                                            learned.count,
-                                            if learned.estimated {
-                                                tr!(" (оценка)", " (estimate)")
-                                            } else {
-                                                ""
-                                            },
-                                        ));
+                                    })?;
+                                    if cancel.load(Ordering::Relaxed) {
+                                        Err(TurnStopped.into())
+                                    } else {
+                                        if let Some(learned) = batch.learned() {
+                                            let limits = &mut self.state.settings.provider_limits;
+                                            if limits.get(&connection).is_none_or(|current| {
+                                                learned.count < current.count
+                                                    || (learned.count == current.count
+                                                        && current.estimated
+                                                        && !learned.estimated)
+                                            }) {
+                                                limits.insert(connection, learned);
+                                                settings_changed = true;
+                                                self.screen.notice(&trf!(
+                                                    "Предел параллельных запросов подключения · {}{}",
+                                                    "Concurrent request limit for connection · {}{}",
+                                                    learned.count,
+                                                    if learned.estimated {
+                                                        tr!(" (оценка)", " (estimate)")
+                                                    } else {
+                                                        ""
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                        Ok(result
+                                            .into_iter()
+                                            .map(|(role, result)| match result {
+                                                Ok(text) => format!(
+                                                    "## {role}\n{}",
+                                                    text.chars().take(1024).collect::<String>()
+                                                ),
+                                                Err(error) => trf!(
+                                                    "## {role}\nСаб-агент завершился с ошибкой: {error}",
+                                                    "## {role}\nSubagent failed: {error}"
+                                                ),
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("\n\n"))
                                     }
                                 }
-                                Ok(result
-                                        .into_iter()
-                                        .map(|(role, result)| match result {
-                                            Ok(text) => format!("## {role}\n{}", text.chars().take(1024).collect::<String>()),
-                                            Err(error) => {
-                                                trf!("## {role}\nСаб-агент завершился с ошибкой: {error}", "## {role}\nSubagent failed: {error}")
-                                            }
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join("\n\n"))
                             }
                         }
                     }
@@ -414,23 +445,30 @@ impl Agent<'_> {
                     }
                 },
                 "web_fetch" => {
-                    if permissions == permissions::Mode::Ask
-                        && !self.screen.review(
+                    let decision = if permissions == permissions::Mode::Ask {
+                        self.screen.review_in_turn(
                             tr!("Открыть страницу", "Open web page"),
                             field(&action, "url"),
                         )?
-                    {
-                        Ok("User declined the web request".into())
                     } else {
-                        let url = field(&action, "url").to_owned();
-                        match self.screen.wait_for_web(
-                            tr!("Читаю страницу…", "Reading the page…"),
-                            move |cancel| web::fetch(&url, cancel),
-                        )? {
-                            Some(result) => result,
-                            None => {
-                                canceled_tool = true;
-                                Ok("User canceled the page request".into())
+                        ui::ReviewOutcome::Confirm
+                    };
+                    match decision {
+                        ui::ReviewOutcome::StopTurn => Err(TurnStopped.into()),
+                        ui::ReviewOutcome::DeclineStep => {
+                            Ok("User declined the web request".into())
+                        }
+                        ui::ReviewOutcome::Confirm => {
+                            let url = field(&action, "url").to_owned();
+                            match self.screen.wait_for_web(
+                                tr!("Читаю страницу…", "Reading the page…"),
+                                move |cancel| web::fetch(&url, cancel),
+                            )? {
+                                Some(result) => result,
+                                None => {
+                                    canceled_tool = true;
+                                    Ok("User canceled the page request".into())
+                                }
                             }
                         }
                     }
@@ -474,29 +512,38 @@ impl Agent<'_> {
                                     browser.is_local_preview(preview.url())
                                 })
                         });
-                        if !reviewed || self.screen.review(title, &detail)? {
-                            let started = if self.browser.is_none() {
-                                browser::Browser::start().map(|session| {
-                                    self.browser = Some(session);
-                                })
-                            } else {
-                                Ok(())
-                            };
-                            started
-                                .and_then(|()| {
-                                    self.browser.as_mut().unwrap().call(operation, &action)
-                                })
-                                .map(|(text, screenshot)| {
-                                    if let Some(data) = screenshot {
-                                        self.images.push(Visual {
-                                            mime: "image/jpeg".into(),
-                                            data,
-                                        });
-                                    }
-                                    text
-                                })
+                        let decision = if reviewed {
+                            self.screen.review_in_turn(title, &detail)?
                         } else {
-                            Ok("User canceled the browser action".into())
+                            ui::ReviewOutcome::Confirm
+                        };
+                        match decision {
+                            ui::ReviewOutcome::StopTurn => Err(TurnStopped.into()),
+                            ui::ReviewOutcome::DeclineStep => {
+                                Ok("User canceled the browser action".into())
+                            }
+                            ui::ReviewOutcome::Confirm => {
+                                let started = if self.browser.is_none() {
+                                    browser::Browser::start().map(|session| {
+                                        self.browser = Some(session);
+                                    })
+                                } else {
+                                    Ok(())
+                                };
+                                started
+                                    .and_then(|()| {
+                                        self.browser.as_mut().unwrap().call(operation, &action)
+                                    })
+                                    .map(|(text, screenshot)| {
+                                        if let Some(data) = screenshot {
+                                            self.images.push(Visual {
+                                                mime: "image/jpeg".into(),
+                                                data,
+                                            });
+                                        }
+                                        text
+                                    })
+                            }
                         }
                     } else {
                         Err(anyhow::anyhow!(
@@ -642,7 +689,14 @@ impl Agent<'_> {
                             )
                         })
                         .map_err(|err| {
-                            anyhow::anyhow!("{}", output::scrub_text(&format!("{err:#}"), &secrets))
+                            if err.is::<TurnStopped>() {
+                                err
+                            } else {
+                                anyhow::anyhow!(
+                                    "{}",
+                                    output::scrub_text(&format!("{err:#}"), &secrets)
+                                )
+                            }
                         })
                 }
                 "skill" => {
@@ -680,9 +734,17 @@ impl Agent<'_> {
                             ),
                             mcp::describe_arguments(&arguments)
                         );
-                        if self.screen.confirm(&title, &detail)? {
-                            self.hub.call(server, tool, &arguments).and_then(
-                                |(text, screenshot)| {
+                        match self.screen.confirm_in_turn(&title, &detail)? {
+                            ui::ReviewOutcome::StopTurn => Err(TurnStopped.into()),
+                            ui::ReviewOutcome::DeclineStep => Ok(tr!(
+                                "Вызов MCP отклонён пользователем.",
+                                "The user declined the MCP call."
+                            )
+                            .to_owned()),
+                            ui::ReviewOutcome::Confirm => self
+                                .hub
+                                .call(server, tool, &arguments)
+                                .and_then(|(text, screenshot)| {
                                     if let Some(screenshot) = screenshot
                                         && vision
                                         && self.screen.confirm(
@@ -699,14 +761,7 @@ impl Agent<'_> {
                                         self.images.push(screenshot);
                                     }
                                     Ok(text)
-                                },
-                            )
-                        } else {
-                            Ok(tr!(
-                                "Вызов MCP отклонён пользователем.",
-                                "The user declined the MCP call."
-                            )
-                            .to_owned())
+                                }),
                         }
                     }
                 }
@@ -753,7 +808,14 @@ impl Agent<'_> {
                             )
                         })
                         .map_err(|err| {
-                            anyhow::anyhow!("{}", output::scrub_text(&format!("{err:#}"), &secrets))
+                            if err.is::<TurnStopped>() {
+                                err
+                            } else {
+                                anyhow::anyhow!(
+                                    "{}",
+                                    output::scrub_text(&format!("{err:#}"), &secrets)
+                                )
+                            }
                         })
                 }
                 "edit" if !self.diagnose => {
@@ -806,18 +868,21 @@ impl Agent<'_> {
                     text
                 }
                 Err(error) => {
-                    canceled_tool |= error.is::<extensions::Canceled>();
+                    let stopped = error.is::<extensions::Canceled>() || error.is::<TurnStopped>();
+                    canceled_tool |= stopped;
                     let mut text = error.to_string();
-                    let name = field(&action, "action");
-                    if repeated_failure
-                        .as_ref()
-                        .is_some_and(|(previous, detail)| previous == name && detail == &text)
-                    {
-                        text.push_str("\nThe same failure recurred. Inspect its cause and change approach before retrying.");
-                    } else {
-                        *repeated_failure = Some((name.into(), text.clone()));
+                    if !stopped {
+                        let name = field(&action, "action");
+                        if repeated_failure
+                            .as_ref()
+                            .is_some_and(|(previous, detail)| previous == name && detail == &text)
+                        {
+                            text.push_str("\nThe same failure recurred. Inspect its cause and change approach before retrying.");
+                        } else {
+                            *repeated_failure = Some((name.into(), text.clone()));
+                        }
+                        errors.push(text.clone());
                     }
-                    errors.push(text.clone());
                     text
                 }
             };
@@ -868,19 +933,19 @@ fn request_permissions(screen: &mut ui::Screen, action: &Value) -> Result<String
         )
         .into());
     }
-    if screen.request_permission(mode, reason)? {
-        Ok(trf!(
+    match screen.request_permission(mode, reason)? {
+        ui::ReviewOutcome::Confirm => Ok(trf!(
             "Разрешения подтверждены: {} ({})",
             "Permission granted: {} ({})",
             mode.label(),
             mode.identifier()
-        ))
-    } else {
-        Ok(trf!(
+        )),
+        ui::ReviewOutcome::DeclineStep => Ok(trf!(
             "Запрос разрешения отклонён. Режим: {}",
             "Permission request declined. Mode: {}",
             screen.permission_mode().label()
-        ))
+        )),
+        ui::ReviewOutcome::StopTurn => Err(TurnStopped.into()),
     }
 }
 
@@ -1018,12 +1083,17 @@ fn command_in_chat(
         rx,
     )?
     else {
-        return Ok(tr!("Команда отменена.", "Command canceled.").into());
+        return Err(TurnStopped.into());
     };
     if cancel.load(Ordering::Relaxed) || !probe.is_accepted() {
-        return Ok(tr!("Команда отменена.", "Command canceled.").into());
+        return Err(TurnStopped.into());
     }
     let mode = match &sandbox {
+        Ok(ws) if ws.skipped_large() > 0 => trf!(
+            "Изолировано · временная копия (пропущено крупных файлов: {})",
+            "Isolated · temporary copy (skipped {} large file(s))",
+            ws.skipped_large()
+        ),
         Ok(_) => tr!(
             "Изолировано · временная копия проекта",
             "Isolated · temporary project copy"
@@ -1035,33 +1105,60 @@ fn command_in_chat(
             isolation_reason(error)
         ),
     };
-    let approved = if sandbox.is_err() || screen.permission_mode() == permissions::Mode::Ask {
-        screen.review(
-            if sandbox.is_err() {
-                tr!("Запустить без изоляции?", "Run without isolation?")
-            } else {
-                tr!("Выполнить команду", "Run shell command")
-            },
+    let danger = permissions::dangerous_command(display_command);
+    let danger_note = danger.map(|reason| {
+        trf!(
+            "⚠ Потенциально опасная команда: {reason}.\nТребуется явное подтверждение.",
+            "⚠ Potentially dangerous command: {reason}.\nExplicit confirmation is required."
+        )
+    });
+    let needs_approval = sandbox.is_err()
+        || screen.permission_mode() == permissions::Mode::Ask
+        || (danger.is_some() && screen.permission_mode() != permissions::Mode::Full);
+    let decision = if needs_approval {
+        let title = if sandbox.is_err() {
+            tr!("Запустить без изоляции?", "Run without isolation?")
+        } else if danger.is_some() {
+            tr!(
+                "Потенциально опасная команда",
+                "Potentially dangerous command"
+            )
+        } else {
+            tr!("Выполнить команду", "Run shell command")
+        };
+        let header = match &danger_note {
+            Some(note) => format!("{note}\n{mode}"),
+            None => mode,
+        };
+        screen.review_in_turn(
+            title,
             &trf!(
                 "{}\nПапка: {}\nЛимит: {} с\n\n{}",
                 "{}\nFolder: {}\nTimeout: {} s\n\n{}",
-                mode,
+                header,
                 crate::folders::display(cwd),
                 timeout,
                 masked_detail
             ),
         )?
     } else {
-        true
+        ui::ReviewOutcome::Confirm
     };
+    if decision == ui::ReviewOutcome::StopTurn {
+        return Err(TurnStopped.into());
+    }
+    let approved = decision == ui::ReviewOutcome::Confirm;
     if !can_launch_after_probe(&probe, op_key, &cancel, approved) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(TurnStopped.into());
+        }
         return Ok(if !approved && sandbox.is_err() {
             tr!(
                 "Запуск без изоляции отклонён. Для проверки файлов используй встроенные read, search или glob.",
                 "Running without isolation was declined. Use built-in read, search, or glob to inspect project files."
             )
         } else {
-            tr!("Команда отменена.", "Command canceled.")
+            tr!("Команда отклонена пользователем.", "Command declined by user.")
         }
         .into());
     }
@@ -1079,10 +1176,10 @@ fn command_in_chat(
             &cancel,
         )?
         else {
-            return Ok(tr!("Команда отменена.", "Command canceled.").into());
+            return Err(TurnStopped.into());
         };
         if !can_launch_after_probe(&probe, op_key, &cancel, approved) || !cwd.is_dir() {
-            return Ok(tr!("Команда отменена.", "Command canceled.").into());
+            return Err(TurnStopped.into());
         }
         Some(lease)
     } else {
@@ -1109,6 +1206,9 @@ fn command_in_chat(
     })?;
     // Process tree has been fully terminated and reaped inside `execute_streamed`; release lease now.
     drop(_direct_lease);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(TurnStopped.into());
+    }
     if let Some(workspace) = container
         && output.success
     {
@@ -1160,14 +1260,19 @@ pub(super) fn review_changes(
         effective_base.remember_if_absent(directory, &file.path)?;
     }
     let reason = field(&action["edit"], "reason");
-    if (permissions == permissions::Mode::Ask
-        || destructive && permissions != permissions::Mode::Full)
-        && !screen.review(
+    if permissions == permissions::Mode::Ask
+        || destructive && permissions != permissions::Mode::Full
+    {
+        match screen.review_in_turn(
             tr!("Изменения проекта", "Project changes"),
             &format!("{reason}\n{}", current_batch.preview()),
-        )?
-    {
-        return Ok(tr!("Изменения отменены.", "Changes canceled.").into());
+        )? {
+            ui::ReviewOutcome::Confirm => {}
+            ui::ReviewOutcome::DeclineStep => {
+                return Ok(tr!("Изменения отменены.", "Changes canceled.").into());
+            }
+            ui::ReviewOutcome::StopTurn => return Err(TurnStopped.into()),
+        }
     }
     loop {
         match writes.apply(&effective_base, &current_batch) {
@@ -1217,20 +1322,25 @@ pub(super) fn review_changes(
                                     ));
                                 }
                             };
-                            if !screen.review(
+                            match screen.review_in_turn(
                                 tr!("Подтвердить обновлённую правку", "Confirm refreshed edit"),
                                 &format!("{reason}\n{}", refreshed_batch.preview()),
                             )? {
-                                return Ok(tr!(
-                                    "Обновлённая правка отменена.",
-                                    "Refreshed edit canceled."
-                                )
-                                .into());
+                                ui::ReviewOutcome::Confirm => {}
+                                ui::ReviewOutcome::DeclineStep => {
+                                    return Ok(tr!(
+                                        "Обновлённая правка отменена.",
+                                        "Refreshed edit canceled."
+                                    )
+                                    .into());
+                                }
+                                ui::ReviewOutcome::StopTurn => return Err(TurnStopped.into()),
                             }
                             current_batch = refreshed_batch;
                             effective_base = refreshed_base;
                             break;
                         }
+                        ui::ConflictAction::StopTurn => return Err(TurnStopped.into()),
                         ui::ConflictAction::Cancel => {
                             return Ok(trf!(
                                 "Правка отменена из-за конфликта версий ({}). Прочитай актуальный файл перед повторной правкой.",

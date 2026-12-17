@@ -240,6 +240,7 @@ impl Agent<'_> {
                 .checked_sub(std::time::Duration::from_millis(100))
                 .unwrap_or_else(std::time::Instant::now);
             let mut needs_draw = true;
+            let mut turn_canceled = false;
             if pre_finished_reply.is_none() {
                 loop {
                     if self.poll_background_turns()? {
@@ -285,6 +286,7 @@ impl Agent<'_> {
                     match control {
                         ui::StreamControl::Continue => {}
                         ui::StreamControl::Stop => {
+                            turn_canceled = true;
                             self.runtime.retire(op_key);
                             break;
                         }
@@ -559,9 +561,12 @@ impl Agent<'_> {
                 } else {
                     (String::new(), String::new(), None, false, None)
                 };
+            if !turn_canceled && self.screen.drain_pending_stop()? {
+                turn_canceled = true;
+            }
             self.screen.reset_stream_escape();
             self.screen.track(&output, &reasoning);
-            if canceled.load(Ordering::Relaxed) {
+            if turn_canceled || canceled.load(Ordering::Relaxed) {
                 self.images.clear();
                 let partial = output.trim_start();
                 let tool_text = (partial.starts_with('{') || partial.starts_with("```json"))

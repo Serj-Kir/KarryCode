@@ -23,6 +23,7 @@ pub(super) struct Settings {
     pub(super) extensions: Vec<super::extensions::Grant>,
     pub(super) appearance: Option<String>,
     pub(super) custom_locale: bool,
+    pub(super) default_permission_mode: super::permissions::Mode,
 }
 
 impl Default for Settings {
@@ -38,6 +39,7 @@ impl Default for Settings {
             extensions: Vec::new(),
             appearance: None,
             custom_locale: true,
+            default_permission_mode: super::permissions::Mode::default(),
         }
     }
 }

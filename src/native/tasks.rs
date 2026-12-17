@@ -128,13 +128,14 @@ pub(super) fn shell(script: &str) -> Result<(Command, String)> {
         };
         let rewritten = legacy.then(|| legacy_chain(script)).flatten();
         let effective = rewritten.as_deref().unwrap_or(script);
+        let psdrive_fix = "if ((Get-Location).Path -ne [Environment]::CurrentDirectory) { New-PSDrive -Name Work -PSProvider FileSystem -Root ([Environment]::CurrentDirectory) -ErrorAction SilentlyContinue | Out-Null; Set-Location Work:\\ };";
         let source = if legacy {
             format!(
-                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; $ProgressPreference = 'SilentlyContinue'; $PSDefaultParameterValues['Get-Content:Encoding'] = 'UTF8';\n{effective}"
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; $ProgressPreference = 'SilentlyContinue'; $PSDefaultParameterValues['Get-Content:Encoding'] = 'UTF8'; {psdrive_fix}\n{effective}"
             )
         } else {
             format!(
-                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $ProgressPreference = 'SilentlyContinue';\n{effective}"
+                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $ProgressPreference = 'SilentlyContinue'; {psdrive_fix}\n{effective}"
             )
         };
         use base64::Engine as _;

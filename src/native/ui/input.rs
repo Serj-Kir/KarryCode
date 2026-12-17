@@ -209,8 +209,11 @@ pub(in crate::native) fn route(
         Event::Resize(cols, rows) => Some(UiAction::Resize(cols, rows)),
         Event::Key(key) if key.kind != KeyEventKind::Release => {
             let key = normalize_key(key);
-            // F8 always stops active desktop window control regardless of open panel or focus.
-            if key.code == KeyCode::F(8) {
+            // F8 and Alt+X always stop active desktop window control regardless of open panel or focus.
+            if key.code == KeyCode::F(8)
+                || (matches!(key.code, KeyCode::Char('x' | 'X' | 'ч' | 'Ч'))
+                    && key.modifiers == KeyModifiers::ALT)
+            {
                 return Some(UiAction::StopDesktop);
             }
             match *focus {
@@ -228,10 +231,25 @@ pub(in crate::native) fn route(
                         Some(UiAction::OpenCommands)
                     }
                     KeyCode::F(4) => Some(UiAction::ToggleOverview),
+                    KeyCode::Char('s' | 'S' | 'ы' | 'Ы') if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::ToggleOverview)
+                    }
                     KeyCode::F(6) => Some(UiAction::OpenAccess),
+                    KeyCode::Char('a' | 'A' | 'ф' | 'Ф') if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::OpenAccess)
+                    }
                     KeyCode::F(2) => Some(UiAction::ToggleDetails),
+                    KeyCode::Char('d' | 'D' | 'в' | 'В') if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::ToggleDetails)
+                    }
                     KeyCode::F(3) => Some(UiAction::ToggleTools),
+                    KeyCode::Char('e' | 'E' | 'у' | 'У') if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::ToggleTools)
+                    }
                     KeyCode::F(9) => Some(UiAction::OpenQuestions),
+                    KeyCode::Char('q' | 'Q' | 'й' | 'Й') if key.modifiers == KeyModifiers::ALT => {
+                        Some(UiAction::OpenQuestions)
+                    }
                     KeyCode::Char('m' | 'M' | 'ь' | 'Ь') if key.modifiers == KeyModifiers::ALT => {
                         Some(UiAction::OpenModel)
                     }
@@ -477,6 +495,39 @@ mod tests {
                 &mut focus
             ),
             None
+        );
+        // Ergonomic left-hand Alt shortcuts (EN + RU) match F-key aliases
+        for (ch, expected) in [
+            ('a', UiAction::OpenAccess),
+            ('ф', UiAction::OpenAccess),
+            ('s', UiAction::ToggleOverview),
+            ('ы', UiAction::ToggleOverview),
+            ('d', UiAction::ToggleDetails),
+            ('в', UiAction::ToggleDetails),
+            ('e', UiAction::ToggleTools),
+            ('у', UiAction::ToggleTools),
+            ('q', UiAction::OpenQuestions),
+            ('й', UiAction::OpenQuestions),
+            ('x', UiAction::StopDesktop),
+            ('ч', UiAction::StopDesktop),
+        ] {
+            assert_eq!(
+                route(
+                    Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT)),
+                    &layout,
+                    &mut focus
+                ),
+                Some(expected)
+            );
+        }
+        let mut panel_focus = Focus::Panel;
+        assert_eq!(
+            route(
+                Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)),
+                &layout,
+                &mut panel_focus
+            ),
+            Some(UiAction::StopDesktop)
         );
     }
 }

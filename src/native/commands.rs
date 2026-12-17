@@ -340,7 +340,8 @@ impl Agent<'_> {
                                                 )?;
                                             }
                                             ui::ConflictAction::Refresh
-                                            | ui::ConflictAction::Cancel => {
+                                            | ui::ConflictAction::Cancel
+                                            | ui::ConflictAction::StopTurn => {
                                                 self.screen.notice(tr!(
                                                     "Отмена остановлена: файл изменился после записи.",
                                                     "Undo stopped: file changed after it was written."
@@ -659,7 +660,8 @@ impl Agent<'_> {
                     ..Default::default()
                 });
                 self.tabs.open(id);
-                let st = tabs::TabState::fresh(id, self.directory.clone(), false);
+                let st = tabs::TabState::fresh(id, self.directory.clone(), false)
+                    .with_permission_mode(self.state.settings.default_permission_mode);
                 self.tab_states.insert(id, st);
                 self.activate_tab_state(id)?;
                 self.sync_tab_bar();
@@ -724,7 +726,8 @@ impl Agent<'_> {
                 self.stash_active_tab();
                 let id = tabs::fresh_id()?;
                 self.tabs.open(id);
-                let st = tabs::TabState::fresh(id, self.directory.clone(), true);
+                let st = tabs::TabState::fresh(id, self.directory.clone(), true)
+                    .with_permission_mode(self.state.settings.default_permission_mode);
                 self.tab_states.insert(id, st);
                 self.activate_tab_state(id)?;
                 self.sync_tab_bar();
@@ -802,6 +805,7 @@ impl Agent<'_> {
             }
             ("/permissions", _) => {
                 self.screen.permissions_menu()?;
+                self.flush_default_permission()?;
                 return Ok(Flow::Next);
             }
             ("/tools", _) => {

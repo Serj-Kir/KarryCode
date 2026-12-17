@@ -31,6 +31,7 @@ pub(in crate::native) struct Questions {
     items: Vec<QuestionItem>,
     answers: Vec<Option<String>>,
     custom_drafts: Vec<String>,
+    custom_carets: Vec<usize>,
     selected_rows: Vec<usize>,
     pub tab: usize,
     pub summary_row: usize,
@@ -156,6 +157,7 @@ impl Questions {
             items,
             answers: vec![None; n],
             custom_drafts: vec![String::new(); n],
+            custom_carets: vec![0; n],
             selected_rows: vec![0; n],
             tab: 0,
             summary_row: n, // Confirm button focused by default when arriving at Summary
@@ -221,19 +223,113 @@ impl Questions {
             && !ch.is_control()
             && draft.chars().count() < MAX_CUSTOM_CHARS
         {
-            draft.push(ch);
+            let chars_len = draft.chars().count();
+            let caret = self.custom_carets.get_mut(q);
+            let pos = caret
+                .as_deref()
+                .copied()
+                .unwrap_or(chars_len)
+                .min(chars_len);
+            let byte_idx = char_to_byte(draft, pos);
+            draft.insert(byte_idx, ch);
+            if let Some(c) = caret {
+                *c = pos + 1;
+            }
         }
     }
 
     pub(in crate::native) fn pop_custom_char(&mut self, q: usize) {
         if let Some(draft) = self.custom_drafts.get_mut(q) {
-            draft.pop();
+            let chars_len = draft.chars().count();
+            let caret = self.custom_carets.get_mut(q);
+            let pos = caret
+                .as_deref()
+                .copied()
+                .unwrap_or(chars_len)
+                .min(chars_len);
+            if pos > 0 {
+                let start = char_to_byte(draft, pos - 1);
+                let end = char_to_byte(draft, pos);
+                draft.replace_range(start..end, "");
+                if let Some(c) = caret {
+                    *c = pos - 1;
+                }
+            }
+        }
+    }
+
+    pub(in crate::native) fn custom_delete(&mut self, q: usize) {
+        if let Some(draft) = self.custom_drafts.get_mut(q) {
+            let chars_len = draft.chars().count();
+            let pos = self
+                .custom_carets
+                .get(q)
+                .copied()
+                .unwrap_or(chars_len)
+                .min(chars_len);
+            if pos < chars_len {
+                let start = char_to_byte(draft, pos);
+                let end = char_to_byte(draft, pos + 1);
+                draft.replace_range(start..end, "");
+            }
+        }
+    }
+
+    pub(in crate::native) fn custom_left(&mut self, q: usize) {
+        if let Some(c) = self.custom_carets.get_mut(q) {
+            *c = c.saturating_sub(1);
+        }
+    }
+
+    pub(in crate::native) fn custom_right(&mut self, q: usize) {
+        if let (Some(draft), Some(c)) = (self.custom_drafts.get(q), self.custom_carets.get_mut(q)) {
+            *c = (*c + 1).min(draft.chars().count());
+        }
+    }
+
+    pub(in crate::native) fn custom_home(&mut self, q: usize) {
+        if let Some(c) = self.custom_carets.get_mut(q) {
+            *c = 0;
+        }
+    }
+
+    pub(in crate::native) fn custom_end(&mut self, q: usize) {
+        if let (Some(draft), Some(c)) = (self.custom_drafts.get(q), self.custom_carets.get_mut(q)) {
+            *c = draft.chars().count();
+        }
+    }
+
+    pub(in crate::native) fn custom_kill_word(&mut self, q: usize) {
+        if let Some(draft) = self.custom_drafts.get_mut(q) {
+            let chars: Vec<char> = draft.chars().collect();
+            let pos = self
+                .custom_carets
+                .get(q)
+                .copied()
+                .unwrap_or(chars.len())
+                .min(chars.len());
+            let mut start = pos;
+            while start > 0 && chars[start - 1] == ' ' {
+                start -= 1;
+            }
+            while start > 0 && chars[start - 1] != ' ' {
+                start -= 1;
+            }
+            let b0 = char_to_byte(draft, start);
+            let b1 = char_to_byte(draft, pos);
+            draft.replace_range(b0..b1, "");
+            if let Some(c) = self.custom_carets.get_mut(q) {
+                *c = start;
+            }
         }
     }
 
     pub(in crate::native) fn clear_custom_draft(&mut self, q: usize) {
         if let Some(draft) = self.custom_drafts.get_mut(q) {
             draft.clear();
+        }
+        if let Some(c) = self.custom_carets.get_mut(q) {
+            *c = 0;
         }
     }
 
@@ -353,6 +449,12 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+fn char_to_byte(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(idx, _)| idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,6 +540,27 @@ mod tests {
             }))
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_answer_supports_mid_string_cursor_editing() -> anyhow::Result<()> {
+        let mut q = Questions::parse(&json!({"questions":[
+            {"title":"Note","text":"Enter note","options":[]}
+        ]}))?;
+        for ch in "hello world".chars() {
+            q.push_custom_char(0, ch);
+        }
+        q.custom_home(0);
+        q.custom_right(0);
+        q.push_custom_char(0, '!');
+        assert_eq!(q.custom_draft(0), "h!ello world");
+        q.custom_left(0);
+        q.custom_delete(0);
+        assert_eq!(q.custom_draft(0), "hello world");
+        q.custom_end(0);
+        q.custom_kill_word(0);
+        assert_eq!(q.custom_draft(0), "hello ");
         Ok(())
     }
 }

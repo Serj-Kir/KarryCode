@@ -30,13 +30,17 @@ fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
 }
 
-struct Profile {
+pub(super) struct Profile {
     name: Vec<u16>,
     sid: PSID,
 }
 
+// SAFETY: `Profile` exclusively owns the Win32 `PSID` allocated by
+// `CreateAppContainerProfile` and frees it once in `Drop` via `FreeSid`.
+unsafe impl Send for Profile {}
+
 impl Profile {
-    fn create(work: &Path, cancel: &AtomicBool) -> Result<Self> {
+    pub(super) fn create(work: &Path, cancel: &AtomicBool) -> Result<Self> {
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("{error}"))?;
         let identity = format!(
@@ -101,16 +105,16 @@ struct Attributes {
 }
 
 impl Attributes {
-    fn new() -> Result<Self> {
+    fn new(count: u32) -> Result<Self> {
         let mut size = 0;
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut size) };
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
         ensure!(
             size > 0,
             "Could not allocate AppContainer startup attributes"
         );
         let mut storage = vec![0; size.div_ceil(size_of::<usize>())];
         win(unsafe {
-            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), 3, 0, &mut size)
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut size)
         })?;
         Ok(Self { storage })
     }
@@ -234,7 +238,15 @@ fn env_block(work: &Path, isolated_extension: bool) -> Vec<u16> {
 
 #[allow(dead_code)]
 pub(super) fn probe(temp: &Path, relative: &Path, command: &Command) -> Result<()> {
-    probe_cancellable(temp, relative, command, &AtomicBool::new(false), 15, false)
+    probe_cancellable(
+        temp,
+        relative,
+        command,
+        &AtomicBool::new(false),
+        15,
+        false,
+        None,
+    )
 }
 
 pub(super) fn probe_cancellable(
@@ -244,6 +256,7 @@ pub(super) fn probe_cancellable(
     cancel: &AtomicBool,
     timeout: u64,
     extension: bool,
+    shared_profile: Option<&Profile>,
 ) -> Result<()> {
     ensure!(
         !cancel.load(std::sync::atomic::Ordering::Relaxed),
@@ -251,7 +264,15 @@ pub(super) fn probe_cancellable(
     );
     let deadline = Instant::now() + Duration::from_secs(timeout);
     let exe = executable(command)?;
-    let first = probe_executable(temp, relative, &exe, cancel, timeout.min(5));
+    let first = probe_executable(
+        temp,
+        relative,
+        &exe,
+        cancel,
+        timeout.min(5),
+        extension,
+        shared_profile,
+    );
     if first.is_ok() || !can_stage_runtime(&exe) {
         return first;
     }
@@ -273,6 +294,8 @@ pub(super) fn probe_cancellable(
         &runtime.join(exe.file_name().unwrap()),
         cancel,
         left.min(5),
+        extension,
+        shared_profile,
     )
 }
 
@@ -393,6 +416,8 @@ fn probe_executable(
     exe: &Path,
     cancel: &AtomicBool,
     timeout: u64,
+    extension: bool,
+    shared_profile: Option<&Profile>,
 ) -> Result<()> {
     let mut probe = Command::new(exe);
     if exe.file_name().and_then(OsStr::to_str).is_some_and(|file| {
@@ -407,7 +432,17 @@ fn probe_executable(
     } else {
         probe.arg("--version");
     }
-    let output = execute(temp, relative, &probe, timeout, cancel)?;
+    let output = execute_inner(
+        temp,
+        relative,
+        &probe,
+        timeout,
+        cancel,
+        None,
+        None,
+        extension,
+        shared_profile,
+    )?;
     ensure!(
         output.success,
         "AppContainer probe could not run the selected executable: {}",
@@ -422,8 +457,19 @@ pub(super) fn execute(
     command: &Command,
     timeout: u64,
     cancel: &AtomicBool,
+    shared_profile: Option<&Profile>,
 ) -> Result<tasks::Output> {
-    execute_inner(temp, relative, command, timeout, cancel, None, None)
+    execute_inner(
+        temp,
+        relative,
+        command,
+        timeout,
+        cancel,
+        None,
+        None,
+        false,
+        shared_profile,
+    )
 }
 
 pub(super) fn execute_input(
@@ -433,8 +479,19 @@ pub(super) fn execute_input(
     timeout: u64,
     cancel: &AtomicBool,
     payload: Option<&[u8]>,
+    shared_profile: Option<&Profile>,
 ) -> Result<tasks::Output> {
-    execute_inner(temp, relative, command, timeout, cancel, payload, None)
+    execute_inner(
+        temp,
+        relative,
+        command,
+        timeout,
+        cancel,
+        payload,
+        None,
+        payload.is_some(),
+        shared_profile,
+    )
 }
 
 pub(super) fn execute_streamed(
@@ -444,10 +501,22 @@ pub(super) fn execute_streamed(
     timeout: u64,
     cancel: &AtomicBool,
     sink: tasks::StreamSink,
+    shared_profile: Option<&Profile>,
 ) -> Result<tasks::Output> {
-    execute_inner(temp, relative, command, timeout, cancel, None, Some(sink))
+    execute_inner(
+        temp,
+        relative,
+        command,
+        timeout,
+        cancel,
+        None,
+        Some(sink),
+        false,
+        shared_profile,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_inner(
     temp: &Path,
     relative: &Path,
@@ -456,6 +525,8 @@ fn execute_inner(
     cancel: &AtomicBool,
     payload: Option<&[u8]>,
     sink: Option<tasks::StreamSink>,
+    isolated_extension: bool,
+    shared_profile: Option<&Profile>,
 ) -> Result<tasks::Output> {
     tasks::suppress_loader_dialogs();
     ensure!(
@@ -464,7 +535,14 @@ fn execute_inner(
     );
     let work = temp.join("work");
     std::fs::create_dir_all(work.join(".karrycode-tmp"))?;
-    let profile = Profile::create(&work, cancel)?;
+    let owned_profile;
+    let profile = match shared_profile {
+        Some(existing) => existing,
+        None => {
+            owned_profile = Profile::create(&work, cancel)?;
+            &owned_profile
+        }
+    };
     let mut exe = executable(command)?;
     let staged = work
         .join(".karrycode-runtime")
@@ -483,7 +561,7 @@ fn execute_inner(
         quote(arg, &mut line);
     }
     line.push(0);
-    let mut env = env_block(&work, payload.is_some());
+    let mut env = env_block(&work, isolated_extension);
     let (mut live, out, err) = match sink {
         Some(sink) => {
             let (streams, out_write, err_write) = tasks::LiveStreams::create(sink)?;
@@ -504,14 +582,19 @@ fn execute_inner(
         AppContainerSid: profile.sid,
         ..Default::default()
     };
+    // Keep ALL_APPLICATION_PACKAGES enabled for shell/task runs so Windows PowerShell 5.1
+    // can read HKLM\SOFTWARE\Microsoft\PowerShell while staying confined by the 0-capability
+    // AppContainer SID (no host files, no user profile, no network).
     let no_general_packages = 1u32;
-    let mut attributes = Attributes::new()?;
+    let mut attributes = Attributes::new(if isolated_extension { 3 } else { 2 })?;
     attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &security)?;
-    attributes.set(
-        PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-        &no_general_packages,
-    )?;
+    if isolated_extension {
+        attributes.set(
+            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+            &no_general_packages,
+        )?;
+    }
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;

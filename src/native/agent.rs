@@ -117,6 +117,11 @@ impl<'a> Agent<'a> {
             ui::theme::Theme::load(profile.work.path())
         };
         screen.set_theme(theme);
+        if !recovery {
+            let def_mode = state.settings.default_permission_mode;
+            screen.set_default_permission_mode(def_mode);
+            screen.set_permission_mode(def_mode);
+        }
         let current_directory = workspace.canonicalize()?;
         let directory = current_directory.as_path();
         let bundle = root.canonicalize()?;
@@ -399,6 +404,7 @@ impl<'a> Agent<'a> {
                 self.last_project_warning = displayed_warning;
             }
             let preferences = self.preferences();
+            self.flush_default_permission()?;
             if !self.temporary
                 && let Some(idx) = self.find_session_index(self.session_id)
                 && self.state.sessions[idx].mode != self.screen.dialog_mode()
@@ -522,10 +528,11 @@ impl<'a> Agent<'a> {
             self.screen.sync_overview(&self.plan, directory);
             self.screen.set_background_active(!self.bg_turns.is_empty());
             self.sync_tab_bar();
-            let Some(mut input) =
-                self.screen
-                    .input(&self.history, &label, directory, self.diagnose)?
-            else {
+            let input_opt = self
+                .screen
+                .input(&self.history, &label, directory, self.diagnose)?;
+            self.flush_default_permission()?;
+            let Some(mut input) = input_opt else {
                 break;
             };
             if let Some(tab_cmd) = tabs::parse_control(&input) {
@@ -1138,13 +1145,27 @@ impl<'a> Agent<'a> {
         self.tab_states.insert(self.session_id, state);
     }
 
+    pub(super) fn flush_default_permission(&mut self) -> Result<()> {
+        if let Some(mode) = self.screen.take_default_permission_changed() {
+            self.state.settings.default_permission_mode = mode;
+            if !self.recovery {
+                save(self.profile.work.path(), &self.state)?;
+                self.profile.save_background()?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn activate_tab_state(&mut self, id: u128) -> Result<()> {
+        let def_mode = self.state.settings.default_permission_mode;
         let next = if let Some(saved_tab) = self.tab_states.remove(&id) {
             saved_tab
         } else if let Some(idx) = self.find_session_index(id) {
             tabs::TabState::from_session(id, &self.state.sessions[idx], self.directory.clone())
+                .with_permission_mode(def_mode)
         } else {
             tabs::TabState::fresh(id, self.directory.clone(), self.recovery)
+                .with_permission_mode(def_mode)
         };
         let dir_changed = next.directory != self.directory;
         self.session_id = next.session_id;
@@ -1217,7 +1238,8 @@ impl<'a> Agent<'a> {
                 target_id,
                 &self.state.sessions[session_idx],
                 self.directory.clone(),
-            );
+            )
+            .with_permission_mode(self.state.settings.default_permission_mode);
             self.tab_states.insert(target_id, st);
         }
         self.activate_tab_state(target_id)
@@ -1227,7 +1249,8 @@ impl<'a> Agent<'a> {
         self.stash_active_tab();
         let id = tabs::fresh_id()?;
         self.tabs.open(id);
-        let st = tabs::TabState::fresh(id, directory, self.recovery);
+        let st = tabs::TabState::fresh(id, directory, self.recovery)
+            .with_permission_mode(self.state.settings.default_permission_mode);
         self.tab_states.insert(id, st);
         self.activate_tab_state(id)
     }
@@ -1255,7 +1278,8 @@ impl<'a> Agent<'a> {
                 self.stash_active_tab();
                 let id = tabs::fresh_id()?;
                 self.tabs.open(id);
-                let st = tabs::TabState::fresh(id, self.directory.clone(), self.recovery);
+                let st = tabs::TabState::fresh(id, self.directory.clone(), self.recovery)
+                    .with_permission_mode(self.state.settings.default_permission_mode);
                 self.tab_states.insert(id, st);
                 self.activate_tab_state(id)?;
             }
@@ -1325,7 +1349,8 @@ impl<'a> Agent<'a> {
             if self.tabs.is_empty() {
                 let fresh = tabs::fresh_id()?;
                 self.tabs.open(fresh);
-                let st = tabs::TabState::fresh(fresh, self.directory.clone(), self.recovery);
+                let st = tabs::TabState::fresh(fresh, self.directory.clone(), self.recovery)
+                    .with_permission_mode(self.state.settings.default_permission_mode);
                 self.tab_states.insert(fresh, st);
                 self.activate_tab_state(fresh)?;
             } else if let Some(next_id) = self.tabs.active() {

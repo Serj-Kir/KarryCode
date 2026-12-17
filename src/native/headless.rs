@@ -175,7 +175,10 @@ mod tests {
         assert_eq!(screen.choose("Pick", &["a".into(), "b".into()])?, None);
         assert_eq!(screen.ask_text("Question", false)?, None);
         let before = screen.permission_mode();
-        assert!(!screen.request_permission(super::super::permissions::Mode::Full, "need it")?);
+        assert_ne!(
+            screen.request_permission(super::super::permissions::Mode::Full, "need it")?,
+            super::super::ui::ReviewOutcome::Confirm
+        );
         assert!(screen.permission_mode() == before);
         Ok(())
     }

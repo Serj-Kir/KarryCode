@@ -412,8 +412,11 @@ def count_picker_rows(lines: list[str]) -> int:
         return 0
     count = 0
     for line in lines[bottom_border + 1 :]:
-        # Stop at footer hints row (`Ctrl+P` / `/ Commands` / `F4` / `ctx`)
-        if re.search(r"F4\s+(Overview|Feed|Обзор|Лента)|F6\s+(Access|Доступ)|ctx\s+\d+%", line):
+        # Stop at footer hints row (`Ctrl+P` / `/ Commands` / `Alt+S` / `F4` / `ctx`)
+        if re.search(
+            r"(Alt\+S|F4)\s+(Overview|Feed|Обзор|Лента)|(Alt\+A|F6)\s+(Access|Доступ)|ctx\s+\d+%",
+            line,
+        ):
             break
         if re.search(r"(?:^|\s)/[a-z]+", line):
             count += 1
@@ -917,8 +920,8 @@ def run_captures_case(exe: Path, size: tuple[int, int]) -> dict:
                 term.write("update beta\r")
                 term.wait(r"Version conflict|Конфликт версий", seconds=12.0)
                 frames["conflict"] = term.display()
-                term.write("\x1b")  # Cancel conflict cleanly
-                term.wait(r"Conflict noted|canceled|отмен", seconds=10.0)
+                term.write("\x1b")  # Esc stops the conflict turn cleanly
+                term.wait(r"Step stopped|Шаг остановлен|Conflict noted|canceled|отмен", seconds=10.0)
                 assert term.exit_cleanly()
             finally:
                 term.close()

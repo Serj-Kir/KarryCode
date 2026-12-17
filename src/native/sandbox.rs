@@ -15,10 +15,17 @@ mod windows;
 
 type Snapshot = BTreeMap<PathBuf, String>;
 
+const MAX_SANDBOX_ENTRIES: usize = 20_000;
+const MAX_SANDBOX_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_STAGED_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(super) struct Workspace {
     temp: tempfile::TempDir,
     before: Snapshot,
     baseline: super::writes::Baseline,
+    skipped_large: usize,
+    #[cfg(windows)]
+    profile: std::sync::Mutex<Option<windows::Profile>>,
 }
 
 impl Workspace {
@@ -35,7 +42,8 @@ impl Workspace {
         let temp = crate::platform::private_dir()?;
         let work = temp.path().join("work");
         fs::create_dir(&work)?;
-        let before = snapshot(root, Some(&work), Some(cancel))?;
+        let mut skipped_large = 0usize;
+        let before = snapshot(root, Some(&work), Some(cancel), Some(&mut skipped_large))?;
         let mut baseline = super::writes::Baseline::default();
         for rel in before.keys() {
             let _ = baseline.remember(root, rel);
@@ -44,11 +52,33 @@ impl Workspace {
             temp,
             before,
             baseline,
+            skipped_large,
+            #[cfg(windows)]
+            profile: std::sync::Mutex::new(None),
         })
     }
 
     pub fn baseline(&self) -> &super::writes::Baseline {
         &self.baseline
+    }
+
+    pub fn skipped_large(&self) -> usize {
+        self.skipped_large
+    }
+
+    #[cfg(windows)]
+    fn with_profile<T>(
+        &self,
+        cancel: &AtomicBool,
+        f: impl FnOnce(&windows::Profile) -> Result<T>,
+    ) -> Result<T> {
+        let mut guard = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let work = self.temp.path().join("work");
+            fs::create_dir_all(work.join(".karrycode-tmp"))?;
+            *guard = Some(windows::Profile::create(&work, cancel)?);
+        }
+        f(guard.as_ref().expect("profile initialized"))
     }
 
     #[allow(dead_code)]
@@ -60,7 +90,16 @@ impl Workspace {
         cancel: &AtomicBool,
     ) -> Result<tasks::Output> {
         #[cfg(windows)]
-        return windows::execute(self.temp.path(), relative, command, timeout, cancel);
+        return self.with_profile(cancel, |profile| {
+            windows::execute(
+                self.temp.path(),
+                relative,
+                command,
+                timeout,
+                cancel,
+                Some(profile),
+            )
+        });
         #[cfg(unix)]
         {
             let mut shell = linux_command(self.temp.path(), relative)?;
@@ -78,14 +117,17 @@ impl Workspace {
         sink: tasks::StreamSink,
     ) -> Result<tasks::Output> {
         #[cfg(windows)]
-        return windows::execute_streamed(
-            self.temp.path(),
-            relative,
-            command,
-            timeout,
-            cancel,
-            sink,
-        );
+        return self.with_profile(cancel, |profile| {
+            windows::execute_streamed(
+                self.temp.path(),
+                relative,
+                command,
+                timeout,
+                cancel,
+                sink,
+                Some(profile),
+            )
+        });
         #[cfg(unix)]
         {
             let mut shell = linux_command(self.temp.path(), relative)?;
@@ -123,6 +165,9 @@ impl Workspace {
             temp,
             before,
             baseline: super::writes::Baseline::default(),
+            skipped_large: 0,
+            #[cfg(windows)]
+            profile: std::sync::Mutex::new(None),
         })
     }
 
@@ -136,18 +181,29 @@ impl Workspace {
         #[cfg(windows)]
         {
             let relative = Path::new("");
-            windows::probe_cancellable(self.temp.path(), relative, command, cancel, 12, true)
+            self.with_profile(cancel, |profile| {
+                windows::probe_cancellable(
+                    self.temp.path(),
+                    relative,
+                    command,
+                    cancel,
+                    12,
+                    true,
+                    Some(profile),
+                )
                 .map_err(|error| {
                     anyhow::anyhow!("Extension runtime is unavailable in AppContainer: {error:#}")
                 })?;
-            windows::execute_input(
-                self.temp.path(),
-                relative,
-                command,
-                timeout,
-                cancel,
-                Some(payload),
-            )
+                windows::execute_input(
+                    self.temp.path(),
+                    relative,
+                    command,
+                    timeout,
+                    cancel,
+                    Some(payload),
+                    Some(profile),
+                )
+            })
         }
         #[cfg(unix)]
         {
@@ -173,7 +229,17 @@ impl Workspace {
             tr!("Команда отменена.", "Command canceled.")
         );
         #[cfg(windows)]
-        return windows::probe_cancellable(self.temp.path(), relative, command, cancel, 15, false);
+        return self.with_profile(cancel, |profile| {
+            windows::probe_cancellable(
+                self.temp.path(),
+                relative,
+                command,
+                cancel,
+                15,
+                false,
+                Some(profile),
+            )
+        });
         #[cfg(unix)]
         {
             let _ = command;
@@ -191,7 +257,7 @@ impl Workspace {
 
     pub fn changes(&self) -> Result<Vec<Change>> {
         let work = self.temp.path().join("work");
-        let after = snapshot(&work, None, None)?;
+        let after = snapshot(&work, None, None, None)?;
         let mut changes = Vec::new();
         for (path, before) in &self.before {
             let updated = after.get(path);
@@ -252,7 +318,52 @@ fn path_is_missing(root: &Path, path: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-fn snapshot(root: &Path, copy_to: Option<&Path>, cancel: Option<&AtomicBool>) -> Result<Snapshot> {
+fn is_skipped_dir(root: &Path, full: &Path, name: &str) -> bool {
+    if matches!(
+        name,
+        ".karrycode-tmp"
+            | ".karrycode-runtime"
+            | "target"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | "incremental"
+            | "deps"
+            | "dist"
+            | "out"
+            | ".next"
+            | ".nuxt"
+            | ".cache"
+            | "obj"
+            | ".gradle"
+            | ".turbo"
+            | ".parcel-cache"
+            | "coverage"
+    ) {
+        return true;
+    }
+    // Skip generated Cargo/CMake `build/` artifact directories without skipping source dirs.
+    if name == "build"
+        && (full.join("CMakeCache.txt").is_file()
+            || root.join(".cargo-lock").is_file()
+            || root.join("deps").is_dir()
+            || root.join("incremental").is_dir())
+    {
+        return true;
+    }
+    false
+}
+
+fn snapshot(
+    root: &Path,
+    copy_to: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+    mut skipped_large: Option<&mut usize>,
+) -> Result<Snapshot> {
     let mut text = Snapshot::new();
     let mut pending = vec![PathBuf::new()];
     let mut total = 0u64;
@@ -267,27 +378,17 @@ fn snapshot(root: &Path, copy_to: Option<&Path>, cancel: Option<&AtomicBool>) ->
             let metadata = fs::symlink_metadata(entry.path())?;
             if permissions::protected(&path)
                 || crate::safe_files::is_link(&metadata)
-                || path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| {
-                        matches!(
-                            name,
-                            ".karrycode-tmp"
-                                | ".karrycode-runtime"
-                                | "target"
-                                | "node_modules"
-                                | ".venv"
-                                | "__pycache__"
-                                | ".pytest_cache"
-                        )
-                    })
+                || (metadata.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| is_skipped_dir(root, &entry.path(), name)))
             {
                 continue;
             }
             entries += 1;
             ensure!(
-                entries <= 8_000,
+                entries <= MAX_SANDBOX_ENTRIES,
                 "Project has too many files for a temporary sandbox"
             );
             if metadata.is_dir() {
@@ -296,15 +397,28 @@ fn snapshot(root: &Path, copy_to: Option<&Path>, cancel: Option<&AtomicBool>) ->
                 }
                 pending.push(path);
             } else if metadata.is_file() {
-                total = total.saturating_add(metadata.len());
+                let len = metadata.len();
+                // Large binary/media artifacts (> 16 MiB) are skipped instead of breaking isolation;
+                // because `before` only tracks UTF-8 text files <= 1 MiB, skipping them never
+                // creates false deletions in `changes()`.
+                if copy_to.is_some()
+                    && (len > MAX_STAGED_FILE_BYTES
+                        || (len > 1024 * 1024 && total.saturating_add(len) > MAX_SANDBOX_BYTES))
+                {
+                    if let Some(counter) = skipped_large.as_deref_mut() {
+                        *counter += 1;
+                    }
+                    continue;
+                }
+                total = total.saturating_add(len);
                 ensure!(
-                    total <= 128 * 1024 * 1024,
+                    total <= MAX_SANDBOX_BYTES,
                     "Project exceeds the temporary sandbox size limit"
                 );
                 if let Some(copy) = copy_to {
                     fs::copy(entry.path(), copy.join(&path))?;
                 }
-                if metadata.len() <= 1024 * 1024
+                if len <= 1024 * 1024
                     && let Ok(value) = fs::read_to_string(
                         copy_to.map_or_else(|| entry.path(), |copy| copy.join(&path)),
                     )
@@ -378,13 +492,16 @@ mod tests {
         fs::create_dir(&stage)?;
         fs::write(root.path().join("notes.txt"), "before")?;
         fs::write(root.path().join(".env"), "synthetic")?;
-        let before = snapshot(root.path(), Some(&stage), None)?;
+        let before = snapshot(root.path(), Some(&stage), None, None)?;
         assert!(!stage.join(".env").exists());
         fs::write(stage.join("notes.txt"), "changed")?;
         let workspace = Workspace {
             temp,
             before,
             baseline: super::super::writes::Baseline::default(),
+            skipped_large: 0,
+            #[cfg(windows)]
+            profile: std::sync::Mutex::new(None),
         };
         fs::write(root.path().join("notes.txt"), "parallel change")?;
         assert!(super::super::changes::Batch::prepare(root.path(), workspace.changes()?).is_err());
@@ -398,12 +515,15 @@ mod tests {
         let stage = temp.path().join("work");
         fs::create_dir(&stage)?;
         fs::write(root.path().join("notes.txt"), "before")?;
-        let before = snapshot(root.path(), Some(&stage), None)?;
+        let before = snapshot(root.path(), Some(&stage), None, None)?;
         fs::write(stage.join("notes.txt"), b"bin\0ary")?;
         let workspace = Workspace {
             temp,
             before,
             baseline: super::super::writes::Baseline::default(),
+            skipped_large: 0,
+            #[cfg(windows)]
+            profile: std::sync::Mutex::new(None),
         };
         assert!(workspace.changes().is_err());
         Ok(())
@@ -428,17 +548,78 @@ mod tests {
         let stage = temp.path().join("work");
         fs::create_dir(&stage)?;
         fs::write(root.path().join("notes.txt"), "before")?;
-        let before = snapshot(root.path(), Some(&stage), None)?;
+        let before = snapshot(root.path(), Some(&stage), None, None)?;
         fs::remove_file(stage.join("notes.txt"))?;
         std::os::unix::fs::symlink("missing-target", stage.join("notes.txt"))?;
         let workspace = Workspace {
             temp,
             before,
             baseline: super::super::writes::Baseline::default(),
+            skipped_large: 0,
         };
         // `exists()` would call this missing and delete the project file.
         assert!(workspace.changes().is_err());
         assert_eq!(fs::read_to_string(root.path().join("notes.txt"))?, "before");
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_skips_oversized_binaries_and_build_artifact_dirs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("src.txt"), "hello\n")?;
+        fs::write(root.path().join(".cargo-lock"), "")?;
+        fs::create_dir_all(root.path().join("incremental/sub"))?;
+        fs::write(root.path().join("incremental/sub/cache.bin"), vec![0u8; 64])?;
+        fs::create_dir_all(root.path().join("build/pkg"))?;
+        fs::write(root.path().join("build/pkg/out.bin"), vec![0u8; 64])?;
+        // 17 MiB binary file (> 16 MiB threshold)
+        let big = fs::File::create(root.path().join("huge.pdb"))?;
+        big.set_len(17 * 1024 * 1024)?;
+        let ws = Workspace::prepare(root.path())?;
+        assert_eq!(ws.skipped_large(), 1);
+        assert!(ws.temp.path().join("work/src.txt").is_file());
+        assert!(!ws.temp.path().join("work/huge.pdb").exists());
+        assert!(!ws.temp.path().join("work/incremental").exists());
+        assert!(!ws.temp.path().join("work/build").exists());
+        // Untouched skipped binary must never be treated as a deletion.
+        assert!(ws.changes()?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tui12_sandbox_powershell_runs_isolated_and_blocks_host_and_network() -> Result<()> {
+        if crate::platform::is_elevated().unwrap_or(true) {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("seed.txt"), "SEED_OK\n")?;
+        let host_secret = root.path().join(".env");
+        fs::write(&host_secret, "SECRET_VAL=123\n")?;
+        let ws = Workspace::prepare(root.path())?;
+        let script = format!(
+            "Write-Output ('READ=' + (Get-Content -Raw 'seed.txt').Trim()); \
+             Set-Content -Path 'written.txt' -Value 'INSIDE_OK'; \
+             try {{ Get-Content -Raw '{}' -ErrorAction Stop | Out-Null; Write-Output 'HOST=LEAKED' }} catch {{ Write-Output 'HOST=BLOCKED' }}; \
+             try {{ $c = New-Object System.Net.Sockets.TcpClient('1.1.1.1', 80); $c.Close(); Write-Output 'NET=LEAKED' }} catch {{ Write-Output 'NET=BLOCKED' }}",
+            host_secret.display()
+        );
+        let (cmd, _) = tasks::shell(&script)?;
+        ws.probe(Path::new(""), &cmd)?;
+        let out = ws.execute(Path::new(""), &cmd, 15, &AtomicBool::new(false))?;
+        assert!(out.success, "sandbox powershell failed: {}", out.text);
+        assert!(out.text.contains("READ=SEED_OK"), "{}", out.text);
+        assert!(out.text.contains("HOST=BLOCKED"), "{}", out.text);
+        assert!(out.text.contains("NET=BLOCKED"), "{}", out.text);
+        let changes = ws.changes()?;
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, Change::Create { path, content } if path == Path::new("written.txt") && content.contains("INSIDE_OK"))),
+            "expected created file in sandbox changes (count={})",
+            changes.len()
+        );
+        assert!(!root.path().join("written.txt").exists());
         Ok(())
     }
 

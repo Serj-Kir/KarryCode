@@ -236,18 +236,15 @@ impl Editor {
         self.caret = self.buffer.len();
     }
 
-    #[cfg(test)]
     fn kill_to_start(&mut self) {
         self.buffer.drain(..self.caret);
         self.caret = 0;
     }
 
-    #[cfg(test)]
     fn kill_to_end(&mut self) {
         self.buffer.truncate(self.caret);
     }
 
-    #[cfg(test)]
     fn kill_word(&mut self) {
         let mut start = self.caret;
         while start > 0 && self.buffer[start - 1] == ' ' {
@@ -412,10 +409,18 @@ pub(super) enum StreamControl {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReviewOutcome {
+    Confirm,
+    DeclineStep,
+    StopTurn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::native) enum ConflictAction {
     Compare,
     Refresh,
     Cancel,
+    StopTurn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -596,6 +601,8 @@ pub struct Screen {
     last_streaming: bool,
     header_rect: Option<layout::Rect>,
     permission_mode: super::permissions::Mode,
+    default_permission_mode: super::permissions::Mode,
+    default_permission_dirty: bool,
     dialog_mode: DialogMode,
     recovery: bool,
     temporary: bool,
@@ -629,7 +636,7 @@ pub(in crate::native) struct TabUiState {
     details: details::Details,
     commands: std::collections::HashMap<super::events::OpKey, details::CommandStream>,
     history_focus: Option<input::HitTarget>,
-    permission_mode: super::permissions::Mode,
+    pub(in crate::native) permission_mode: super::permissions::Mode,
     pub dialog_mode: DialogMode,
     stats: Stats,
     change_log: super::changes::ChangeLog,
@@ -787,6 +794,8 @@ impl Screen {
             last_streaming: false,
             header_rect: None,
             permission_mode: Default::default(),
+            default_permission_mode: Default::default(),
+            default_permission_dirty: false,
             dialog_mode: DialogMode::Agent,
             recovery: false,
             temporary: false,
@@ -997,7 +1006,8 @@ impl Screen {
         Ok(match picked? {
             Some(0) => ConflictAction::Compare,
             Some(1) => ConflictAction::Refresh,
-            _ => ConflictAction::Cancel,
+            Some(2) => ConflictAction::Cancel,
+            _ => ConflictAction::StopTurn,
         })
     }
 
@@ -1341,7 +1351,12 @@ impl Screen {
                                 scroll = 0;
                             }
                         }
-                        KeyCode::Enter | KeyCode::Right => activate = Some(selected),
+                        KeyCode::Enter => activate = Some(selected),
+                        KeyCode::Right => {
+                            if matches!(entries.get(selected), Some((_, FolderEntry::Child(_)))) {
+                                activate = Some(selected);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1500,7 +1515,7 @@ impl Screen {
     }
 
     pub fn reset_conversation(&mut self) {
-        self.permission_mode = Default::default();
+        self.permission_mode = self.default_permission_mode;
         self.dialog_mode = DialogMode::Agent;
         self.stats = Stats::default();
         self.turn = None;
@@ -2175,6 +2190,19 @@ impl Screen {
         }
         if event::poll(poll_timeout)? {
             let ev = event::read()?;
+            // Must process Esc Release BEFORE `ignored_event(&ev)`, otherwise
+            // `self.escape.held` stays stuck at `true` on Windows forever!
+            if let Event::Key(key) = &ev
+                && key.kind == KeyEventKind::Release
+            {
+                if key.code == KeyCode::Esc {
+                    self.escape.held = false;
+                }
+                if pending_draw {
+                    self.draw(history, Some((output, reasoning)), model, directory)?;
+                }
+                return Ok(StreamControl::Continue);
+            }
             if ignored_event(&ev) {
                 if pending_draw {
                     self.draw(history, Some((output, reasoning)), model, directory)?;
@@ -2189,17 +2217,6 @@ impl Screen {
             }) = ev
             {
                 if self.update_hover(column, row) || pending_draw {
-                    self.draw(history, Some((output, reasoning)), model, directory)?;
-                }
-                return Ok(StreamControl::Continue);
-            }
-            if let Event::Key(key) = &ev
-                && key.kind == KeyEventKind::Release
-            {
-                if key.code == KeyCode::Esc {
-                    self.escape.held = false;
-                }
-                if pending_draw {
                     self.draw(history, Some((output, reasoning)), model, directory)?;
                 }
                 return Ok(StreamControl::Continue);
@@ -2394,13 +2411,21 @@ impl Screen {
                         {
                             self.selected = (self.selected + 1) % items.len()
                         }
-                        KeyCode::PageUp | KeyCode::Up => {
+                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
                             self.scroll_anchor = None;
                             self.scroll = self.scroll.saturating_add(5)
                         }
-                        KeyCode::PageDown | KeyCode::Down => {
+                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
                             self.scroll_anchor = None;
                             self.scroll = self.scroll.saturating_sub(5)
+                        }
+                        KeyCode::PageUp => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_add(10)
+                        }
+                        KeyCode::PageDown => {
+                            self.scroll_anchor = None;
+                            self.scroll = self.scroll.saturating_sub(10)
                         }
                         KeyCode::Left => self.draft.left(),
                         KeyCode::Right => self.draft.right(),
@@ -3888,11 +3913,7 @@ impl Screen {
         let set_model = Style::fg(render::FG).with_bg(render::SETTINGS_BG).bold();
         let set_focus = Style::brand().with_bg(render::SETTINGS_BG).bold();
         let badge_style = Style::brand().with_bg(render::CHIP_BG).bold();
-        let mode_label = match self.permission_mode {
-            super::permissions::Mode::Ask => "Ask",
-            super::permissions::Mode::Auto => "Auto",
-            super::permissions::Mode::Full => "Full Access",
-        };
+        let mode_label = self.permission_mode.label();
         let badge_text = format!(" {mode_label} ▾ ");
         let badge_w = badge_text.width();
         let left_pad = if inner_w >= 48 { 2 } else { 1 };
@@ -4530,7 +4551,19 @@ impl Screen {
                             self.toggle_overview(model, directory)?;
                             continue;
                         }
+                        KeyCode::Char('s' | 'S' | 'ы' | 'Ы')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
+                            self.toggle_overview(model, directory)?;
+                            continue;
+                        }
                         KeyCode::F(6) => {
+                            self.access_menu()?;
+                            continue;
+                        }
+                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
                             self.access_menu()?;
                             continue;
                         }
@@ -4539,7 +4572,21 @@ impl Screen {
                             self.toggle_latest_details();
                             continue;
                         }
+                        KeyCode::Char('d' | 'D' | 'в' | 'В')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
+                            self.selection = None;
+                            self.toggle_latest_details();
+                            continue;
+                        }
                         KeyCode::F(3) => {
+                            self.selection = None;
+                            self.toggle_latest_tools();
+                            continue;
+                        }
+                        KeyCode::Char('e' | 'E' | 'у' | 'У')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
                             self.selection = None;
                             self.toggle_latest_tools();
                             continue;
@@ -4552,6 +4599,14 @@ impl Screen {
                             continue;
                         }
                         KeyCode::F(9) => {
+                            if let Some((_, c)) = &mut self.pending_questions {
+                                *c = false;
+                            }
+                            continue;
+                        }
+                        KeyCode::Char('q' | 'Q' | 'й' | 'Й')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
                             if let Some((_, c)) = &mut self.pending_questions {
                                 *c = false;
                             }
@@ -4595,8 +4650,8 @@ impl Screen {
                                     }
                                 } else {
                                     self.notice(tr!(
-                                        "Сначала ответь на вопросы (F9). Черновик сохранён.",
-                                        "Answer the questions first (F9). Your draft is saved."
+                                        "Сначала ответь на вопросы (Alt+Q / F9). Черновик сохранён.",
+                                        "Answer the questions first (Alt+Q / F9). Your draft is saved."
                                     ));
                                 }
                             }
@@ -4655,9 +4710,9 @@ impl Screen {
                         }
                         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
                             if !self.copy_selection()
-                                && let Some((_, col)) = &mut self.pending_questions
+                                && let Some((q, _)) = self.pending_questions.take()
                             {
-                                *col = true;
+                                return Ok(q.cancel());
                             }
                         }
                         KeyCode::Tab => {
@@ -4716,8 +4771,31 @@ impl Screen {
                                 }
                                 KeyCode::Left if sel != custom_idx => q.step_tab(-1),
                                 KeyCode::Right if sel != custom_idx => q.step_tab(1),
+                                KeyCode::Left if sel == custom_idx => q.custom_left(q_idx),
+                                KeyCode::Right if sel == custom_idx => q.custom_right(q_idx),
+                                KeyCode::Home if sel == custom_idx => q.custom_home(q_idx),
+                                KeyCode::End if sel == custom_idx => q.custom_end(q_idx),
+                                KeyCode::Delete if sel == custom_idx => q.custom_delete(q_idx),
                                 KeyCode::Backspace if sel == custom_idx => {
                                     q.pop_custom_char(q_idx);
+                                }
+                                KeyCode::Char('a')
+                                    if sel == custom_idx
+                                        && key.modifiers == KeyModifiers::CONTROL =>
+                                {
+                                    q.custom_home(q_idx);
+                                }
+                                KeyCode::Char('e')
+                                    if sel == custom_idx
+                                        && key.modifiers == KeyModifiers::CONTROL =>
+                                {
+                                    q.custom_end(q_idx);
+                                }
+                                KeyCode::Char('w')
+                                    if sel == custom_idx
+                                        && key.modifiers == KeyModifiers::CONTROL =>
+                                {
+                                    q.custom_kill_word(q_idx);
                                 }
                                 KeyCode::Char('u')
                                     if sel == custom_idx
@@ -5773,30 +5851,30 @@ impl Screen {
             hints.push(" ", Style::plain());
             if let Some((q, false)) = &self.pending_questions {
                 let help = if q.is_summary() {
-                    if hint_w >= 54 {
+                    if hint_w >= 62 {
                         tr!(
-                            "↑↓ строка   Enter править/подтвердить   Esc свернуть",
-                            "↑↓ row   Enter edit/confirm   Esc minimize"
+                            "↑↓ строка   Enter править/подтвердить   Esc свернуть   Ctrl+C отмена",
+                            "↑↓ row   Enter edit/confirm   Esc hide   Ctrl+C cancel"
                         )
                     } else {
-                        tr!("↑↓  Enter  Esc", "↑↓  Enter  Esc")
+                        tr!("↑↓  Enter  Esc  Ctrl+C", "↑↓  Enter  Esc  Ctrl+C")
                     }
                 } else if q.selected_row(q.tab) == q.custom_index(q.tab) {
-                    if hint_w >= 54 {
+                    if hint_w >= 62 {
                         tr!(
-                            "Введи ответ и Enter   Tab вкладка   Esc свернуть",
-                            "Type answer + Enter   Tab next   Esc minimize"
+                            "Введи ответ и Enter   Tab вкладка   Esc свернуть   Ctrl+C отмена",
+                            "Type answer + Enter   Tab next   Esc hide   Ctrl+C cancel"
                         )
                     } else {
-                        tr!("Введи + Enter   Esc", "Type + Enter   Esc")
+                        tr!("Введи + Enter  Esc  Ctrl+C", "Type + Enter  Esc  Ctrl+C")
                     }
-                } else if hint_w >= 62 {
+                } else if hint_w >= 68 {
                     tr!(
-                        "↑↓ выбрать   1–9 ответить   Tab вкладка   Esc свернуть",
-                        "↑↓ pick   1–9 answer   Tab next   Esc minimize"
+                        "↑↓ выбрать   1–9 ответить   Tab вкладка   Esc свернуть   Ctrl+C отмена",
+                        "↑↓ pick   1–9 answer   Tab next   Esc hide   Ctrl+C cancel"
                     )
                 } else {
-                    tr!("↑↓ выбор  Tab  Esc", "↑↓ pick  Tab  Esc")
+                    tr!("↑↓  Tab  Esc  Ctrl+C", "↑↓  Tab  Esc  Ctrl+C")
                 };
                 hints.push(clip(help, hint_w.saturating_sub(2)), Style::dim());
                 put_line(
@@ -5872,9 +5950,9 @@ impl Screen {
                         input::HitTarget::CommandsButton,
                     );
                     let ov_label = if frame.rail.is_some() {
-                        tr!("F4 Лента", "F4 Feed")
+                        tr!("Alt+S Лента", "Alt+S Feed")
                     } else {
-                        tr!("F4 Обзор", "F4 Overview")
+                        tr!("Alt+S Обзор", "Alt+S Overview")
                     };
                     if hints.width() + 3 + ov_label.width() + ctx_reserve <= hint_w {
                         hints.push("   ", Style::plain());
@@ -5888,12 +5966,12 @@ impl Screen {
                     }
                     let extra_items = [
                         (
-                            tr!("F2 Подробности", "F2 Details"),
+                            tr!("Alt+D Подробности", "Alt+D Details"),
                             1032u64,
                             input::HitTarget::DetailsHint,
                         ),
                         (
-                            tr!("F6 Доступ", "F6 Access"),
+                            tr!("Alt+A Доступ", "Alt+A Access"),
                             1033u64,
                             input::HitTarget::AccessButton,
                         ),
@@ -6708,80 +6786,41 @@ impl Screen {
         })
     }
 
-    /// Yes/no panel for destructive or privileged actions. Enter allows, Esc
-    /// declines; the body is wrapped and capped so it can never push the hints
-    /// off screen.
-    pub fn confirm(&mut self, title: &str, body: &str) -> Result<bool> {
-        if let Some(headless) = &self.headless {
-            headless.declined(title);
+    pub(super) fn drain_pending_stop(&mut self) -> Result<bool> {
+        if self.headless.is_some() {
             return Ok(false);
         }
-        let width = self.panel_inner_width()?;
-        let mut lines = Vec::new();
-        for paragraph in body.lines() {
-            if paragraph.trim().is_empty() {
-                lines.push(Line::new());
-                continue;
-            }
-            let mut line = Line::new();
-            line.push(paragraph, Style::fg(render::FG));
-            lines.extend(render::wrap(&line, width));
-        }
-        if lines.len() > 10 {
-            lines.truncate(9);
-            let mut line = Line::new();
-            line.push("…", Style::dim());
-            lines.push(line);
-        }
-        let mut click = PanelClick::default();
-        loop {
-            let panel = self.draw_panel(
-                title,
-                tr!("Enter — да · Esc — нет", "Enter — yes · Esc — no"),
-                &lines,
-                0,
-                None,
-            )?;
-            match self.read_panel_event(&panel)? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    let key = normalize_key(key);
-                    match key.code {
-                        KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('д') => {
-                            return Ok(true);
-                        }
-                        KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('н') => {
-                            return Ok(false);
-                        }
-                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                            return Ok(false);
-                        }
-                        _ => {}
+        let release = cfg!(windows);
+        #[cfg(unix)]
+        let release = release || self.enhanced_keys;
+        while event::poll(Duration::ZERO)? {
+            let ev = event::read()?;
+            if let Event::Key(key) = ev {
+                if key.kind == KeyEventKind::Release {
+                    if key.code == KeyCode::Esc {
+                        self.escape.held = false;
                     }
+                    continue;
                 }
-                Event::Mouse(mouse) => match mouse.kind {
-                    MouseEventKind::Moved => {
-                        self.update_panel_hover(&panel, mouse.column, mouse.row);
-                    }
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        let _ = click.down(&panel, mouse.column, mouse.row);
-                    }
-                    MouseEventKind::Drag(MouseButton::Left) => {
-                        click.drag(&panel, mouse.column, mouse.row);
-                    }
-                    MouseEventKind::Up(MouseButton::Left) => {
-                        if matches!(
-                            click.up(&panel, mouse.column, mouse.row),
-                            Some(PanelTarget::Close)
-                        ) {
-                            return Ok(false);
-                        }
-                    }
-                    _ => {}
-                },
-                Event::Resize(_, _) => click.invalidate(),
-                _ => {}
+                let key = normalize_key(key);
+                if key.code == KeyCode::Esc && self.escape.press(Instant::now(), release) {
+                    return Ok(true);
+                }
+                if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+                    return Ok(true);
+                }
             }
         }
+        Ok(false)
+    }
+
+    /// Yes/no panel for destructive or privileged actions outside a turn.
+    pub fn confirm(&mut self, title: &str, body: &str) -> Result<bool> {
+        self.review_card_with_default(title, body, false, true)
+    }
+
+    pub(super) fn confirm_in_turn(&mut self, title: &str, body: &str) -> Result<ReviewOutcome> {
+        self.review_in_turn(title, body)
     }
 }
 
@@ -6815,40 +6854,63 @@ impl Screen {
             headless.declined(title);
             return Ok(None);
         }
-        let mut input = String::new();
+        let mut editor = Editor::new();
         let mut click = PanelClick::default();
         loop {
+            let inner_w = self.panel_inner_width()?;
+            let (mut shown, caret) = editor.view(inner_w.max(1));
+            if secret {
+                shown = "•".repeat(shown.width());
+            }
             let mut line = Line::new();
-            let shown = if secret {
-                "•".repeat(input.chars().count())
-            } else {
-                input.clone()
-            };
-            let shown_width = shown.width();
             line.push(shown, Style::fg(render::FG));
             let panel = self.draw_panel(
                 title,
                 tr!("Enter — принять · Esc — назад", "Enter accept · Esc back"),
                 &[line],
                 0,
-                Some((0, shown_width)),
+                Some((0, caret)),
             )?;
             match self.read_panel_event(&panel)? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-                    KeyCode::Esc => return Ok(None),
-                    KeyCode::Enter if !input.trim().is_empty() => return Ok(Some(input)),
-                    KeyCode::Backspace => {
-                        input.pop();
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(None);
+                        }
+                        KeyCode::Enter if !editor.text().trim().is_empty() => {
+                            return Ok(Some(editor.text()));
+                        }
+                        KeyCode::Left => editor.left(),
+                        KeyCode::Right => editor.right(),
+                        KeyCode::Home => editor.home(),
+                        KeyCode::End => editor.end(),
+                        KeyCode::Backspace => editor.backspace(),
+                        KeyCode::Delete => editor.delete(),
+                        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
+                            editor.home();
+                        }
+                        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
+                            editor.end();
+                        }
+                        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                            editor.kill_to_start();
+                        }
+                        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
+                            editor.kill_to_end();
+                        }
+                        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
+                            editor.kill_word();
+                        }
+                        KeyCode::Char(c)
+                            if text_key(key) && !c.is_control() && editor.buffer.len() < 2048 =>
+                        {
+                            editor.insert([c]);
+                        }
+                        _ => {}
                     }
-                    KeyCode::Char(c)
-                        if !key.modifiers.contains(KeyModifiers::CONTROL)
-                            && !c.is_control()
-                            && input.len() < 2048 =>
-                    {
-                        input.push(c)
-                    }
-                    _ => {}
-                },
+                }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Moved => {
                         self.update_panel_hover(&panel, mouse.column, mouse.row);
@@ -6871,11 +6933,8 @@ impl Screen {
                 },
                 Event::Resize(_, _) => click.invalidate(),
                 Event::Paste(text) => {
-                    input.extend(
-                        text.chars()
-                            .filter(|c| !c.is_control())
-                            .take(2048usize.saturating_sub(input.len())),
-                    );
+                    let room = 2048usize.saturating_sub(editor.buffer.len());
+                    editor.insert(text.chars().filter(|c| !c.is_control()).take(room));
                 }
                 _ => {}
             }
@@ -6927,8 +6986,10 @@ impl Screen {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
                     match key.code {
-                        KeyCode::Up => selected = selected.saturating_sub(1),
-                        KeyCode::Down => selected = (selected + 1).min(options.len() - 1),
+                        KeyCode::Up => {
+                            selected = (selected + options.len() - 1) % options.len();
+                        }
+                        KeyCode::Down => selected = (selected + 1) % options.len(),
                         KeyCode::Home => selected = 0,
                         KeyCode::End => selected = options.len() - 1,
                         KeyCode::PageUp => selected = selected.saturating_sub(panel.visible.max(1)),
@@ -7077,7 +7138,23 @@ impl Screen {
                             }
                             redraw = true;
                         }
+                        KeyCode::F(4) => {
+                            self.toggle_overview(model, directory)?;
+                            redraw = true;
+                        }
+                        KeyCode::Char('s' | 'S' | 'ы' | 'Ы')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
+                            self.toggle_overview(model, directory)?;
+                            redraw = true;
+                        }
                         KeyCode::F(6) => {
+                            self.access_menu()?;
+                            redraw = true;
+                        }
+                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
                             self.access_menu()?;
                             redraw = true;
                         }
@@ -7086,7 +7163,21 @@ impl Screen {
                             self.toggle_latest_details();
                             redraw = true;
                         }
+                        KeyCode::Char('d' | 'D' | 'в' | 'В')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
+                            self.selection = None;
+                            self.toggle_latest_details();
+                            redraw = true;
+                        }
                         KeyCode::F(3) => {
+                            self.selection = None;
+                            self.toggle_latest_tools();
+                            redraw = true;
+                        }
+                        KeyCode::Char('e' | 'E' | 'у' | 'У')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
                             self.selection = None;
                             self.toggle_latest_tools();
                             redraw = true;
@@ -7325,7 +7416,19 @@ impl Screen {
                             self.toggle_overview(model, directory)?;
                             redraw = true;
                         }
+                        KeyCode::Char('s' | 'S' | 'ы' | 'Ы')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
+                            self.toggle_overview(model, directory)?;
+                            redraw = true;
+                        }
                         KeyCode::F(6) => {
+                            self.access_menu()?;
+                            redraw = true;
+                        }
+                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
                             self.access_menu()?;
                             redraw = true;
                         }
@@ -7334,7 +7437,21 @@ impl Screen {
                             self.toggle_latest_details();
                             redraw = true;
                         }
+                        KeyCode::Char('d' | 'D' | 'в' | 'В')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
+                            self.selection = None;
+                            self.toggle_latest_details();
+                            redraw = true;
+                        }
                         KeyCode::F(3) => {
+                            self.selection = None;
+                            self.toggle_latest_tools();
+                            redraw = true;
+                        }
+                        KeyCode::Char('e' | 'E' | 'у' | 'У')
+                            if key.modifiers == KeyModifiers::ALT =>
+                        {
                             self.selection = None;
                             self.toggle_latest_tools();
                             redraw = true;
@@ -7416,6 +7533,26 @@ impl Screen {
                         }
                         KeyCode::Delete => {
                             self.draft.delete();
+                            redraw = true;
+                        }
+                        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.home();
+                            redraw = true;
+                        }
+                        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.end();
+                            redraw = true;
+                        }
+                        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.kill_to_start();
+                            redraw = true;
+                        }
+                        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.kill_to_end();
+                            redraw = true;
+                        }
+                        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
+                            self.draft.kill_word();
                             redraw = true;
                         }
                         KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
@@ -7557,6 +7694,18 @@ impl Screen {
         self.permission_mode
     }
 
+    pub(super) fn set_permission_mode(&mut self, mode: super::permissions::Mode) {
+        self.permission_mode = mode;
+    }
+
+    pub(super) fn set_default_permission_mode(&mut self, mode: super::permissions::Mode) {
+        self.default_permission_mode = mode;
+    }
+
+    pub(super) fn take_default_permission_changed(&mut self) -> Option<super::permissions::Mode> {
+        std::mem::take(&mut self.default_permission_dirty).then_some(self.default_permission_mode)
+    }
+
     pub(super) fn dialog_mode(&self) -> DialogMode {
         if self.recovery {
             DialogMode::Chat
@@ -7611,6 +7760,12 @@ impl Screen {
             let mut row_to_mode = Vec::new();
             for (index, &mode) in modes.iter().enumerate() {
                 let on = index == selected;
+                let is_default = mode == self.default_permission_mode;
+                let default_tag = if is_default {
+                    tr!("  ★ по умолч.", "  ★ default")
+                } else {
+                    ""
+                };
                 let mut row = Line::new();
                 if on {
                     row.push(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
@@ -7623,6 +7778,12 @@ impl Screen {
                         Style::brand().with_bg(render::CHIP_BG),
                     );
                     row.push(mode.label(), Style::brand().with_bg(render::CHIP_BG).bold());
+                    if !default_tag.is_empty() {
+                        row.push(
+                            default_tag,
+                            Style::fg(render::WARN).with_bg(render::CHIP_BG),
+                        );
+                    }
                 } else {
                     row.push("   ", Style::plain());
                     row.push(
@@ -7634,6 +7795,9 @@ impl Screen {
                         Style::dim(),
                     );
                     row.push(mode.label(), Style::fg(render::FG));
+                    if !default_tag.is_empty() {
+                        row.push(default_tag, Style::dim());
+                    }
                 }
                 lines.push(row);
                 row_to_mode.push(index);
@@ -7649,18 +7813,28 @@ impl Screen {
             }
             let footer = if show_desc {
                 tr!(
-                    "↑↓ выбрать · 1–3 быстро · Enter принять · Esc назад",
-                    "↑↓ select · 1–3 pick · Enter apply · Esc back"
+                    "↑↓ выбрать · 1–3 · Enter применить · Пробел по умолч. · Esc",
+                    "↑↓ select · 1–3 · Enter apply · Space default · Esc"
                 )
             } else {
                 modes[selected].short_description()
             };
             let panel =
                 self.draw_panel(tr!("Режим доступа", "Access mode"), footer, &lines, 0, None)?;
-            let apply_choice = |screen: &mut Self, mode: Mode| -> Result<bool> {
+            let apply_choice = |screen: &mut Self, mode: Mode, as_default: bool| -> Result<bool> {
                 if mode != Mode::Full {
                     screen.permission_mode = mode;
-                    screen.notice.clear();
+                    if as_default {
+                        screen.default_permission_mode = mode;
+                        screen.default_permission_dirty = true;
+                        screen.notice(&trf!(
+                            "Режим по умолчанию: {}",
+                            "Default access mode: {}",
+                            mode.label()
+                        ));
+                    } else {
+                        screen.notice.clear();
+                    }
                     return Ok(true);
                 }
                 let was_approval = std::mem::replace(&mut screen.approval_card, true);
@@ -7669,7 +7843,17 @@ impl Screen {
                 screen.approval_card = was_approval;
                 if approved? {
                     screen.permission_mode = mode;
-                    screen.notice.clear();
+                    if as_default {
+                        screen.default_permission_mode = mode;
+                        screen.default_permission_dirty = true;
+                        screen.notice(&trf!(
+                            "Режим по умолчанию: {}",
+                            "Default access mode: {}",
+                            mode.label()
+                        ));
+                    } else {
+                        screen.notice.clear();
+                    }
                     return Ok(true);
                 }
                 Ok(false)
@@ -7684,12 +7868,15 @@ impl Screen {
                         KeyCode::End => selected = modes.len() - 1,
                         KeyCode::Char(c @ '1'..='3') => {
                             let idx = (c as u8 - b'1') as usize;
-                            if apply_choice(self, modes[idx])? {
+                            if apply_choice(self, modes[idx], false)? {
                                 return Ok(());
                             }
                         }
+                        KeyCode::Char(' ') => {
+                            let _ = apply_choice(self, modes[selected], true)?;
+                        }
                         KeyCode::Enter => {
-                            if apply_choice(self, modes[selected])? {
+                            if apply_choice(self, modes[selected], false)? {
                                 return Ok(());
                             }
                         }
@@ -7724,7 +7911,7 @@ impl Screen {
                         match click.up(&panel, mouse.column, mouse.row) {
                             Some(PanelTarget::Row(row)) => {
                                 if let Some(&idx) = row_to_mode.get(row)
-                                    && apply_choice(self, modes[idx])?
+                                    && apply_choice(self, modes[idx], false)?
                                 {
                                     return Ok(());
                                 }
@@ -7825,7 +8012,7 @@ impl Screen {
             lines.push(Line::new());
             row_to_choice.push(None);
             lines.push(Line::of(
-                tr!("  Режим доступа (F6)", "  Access mode (F6)"),
+                tr!("  Режим доступа (Alt+A / F6)", "  Access mode (Alt+A / F6)"),
                 Style::dim().bold(),
             ));
             row_to_choice.push(None);
@@ -7833,6 +8020,7 @@ impl Screen {
                 let idx = 2 + offset;
                 let on = idx == selected;
                 let active = mode == self.permission_mode;
+                let is_default = mode == self.default_permission_mode;
                 let mut row = Line::new();
                 if on {
                     row.push(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
@@ -7841,6 +8029,9 @@ impl Screen {
                         Style::brand().with_bg(render::CHIP_BG),
                     );
                     row.push(mode.label(), Style::brand().with_bg(render::CHIP_BG).bold());
+                    if is_default {
+                        row.push(" ★", Style::fg(render::WARN).with_bg(render::CHIP_BG));
+                    }
                     row.push("  ·  ", Style::dim().with_bg(render::CHIP_BG));
                     row.push(
                         clip(
@@ -7853,6 +8044,9 @@ impl Screen {
                     row.push("   ", Style::plain());
                     row.push(if active { "●  " } else { "○  " }, Style::dim());
                     row.push(mode.label(), Style::fg(render::FG));
+                    if is_default {
+                        row.push(" ★", Style::dim());
+                    }
                     row.push("  ·  ", Style::dim());
                     row.push(
                         clip(
@@ -7869,15 +8063,15 @@ impl Screen {
             let panel = self.draw_panel(
                 tr!("Режим и доступ", "Mode & access"),
                 tr!(
-                    "↑↓ выбрать · Enter применить · Esc закрыть",
-                    "↑↓ select · Enter apply · Esc close"
+                    "↑↓ · 1–5 · Enter применить · Пробел по умолч. · Esc",
+                    "↑↓ · 1–5 · Enter apply · Space default · Esc"
                 ),
                 &lines,
                 0,
                 None,
             )?;
 
-            let apply = |screen: &mut Self, pick: usize| -> Result<bool> {
+            let apply = |screen: &mut Self, pick: usize, as_default: bool| -> Result<bool> {
                 match choices[pick] {
                     PermChoice::Dialog(mode) => {
                         screen.dialog_mode = mode;
@@ -7898,7 +8092,17 @@ impl Screen {
                     PermChoice::Access(mode) => {
                         if mode != Mode::Full {
                             screen.permission_mode = mode;
-                            screen.notice.clear();
+                            if as_default {
+                                screen.default_permission_mode = mode;
+                                screen.default_permission_dirty = true;
+                                screen.notice(&trf!(
+                                    "Режим по умолчанию: {}",
+                                    "Default access mode: {}",
+                                    mode.label()
+                                ));
+                            } else {
+                                screen.notice.clear();
+                            }
                             return Ok(true);
                         }
                         let was_approval = std::mem::replace(&mut screen.approval_card, true);
@@ -7911,7 +8115,17 @@ impl Screen {
                         screen.approval_card = was_approval;
                         if approved? {
                             screen.permission_mode = mode;
-                            screen.notice.clear();
+                            if as_default {
+                                screen.default_permission_mode = mode;
+                                screen.default_permission_dirty = true;
+                                screen.notice(&trf!(
+                                    "Режим по умолчанию: {}",
+                                    "Default access mode: {}",
+                                    mode.label()
+                                ));
+                            } else {
+                                screen.notice.clear();
+                            }
                             return Ok(true);
                         }
                         Ok(false)
@@ -7927,8 +8141,16 @@ impl Screen {
                         KeyCode::Down => selected = (selected + 1) % choices.len(),
                         KeyCode::Home => selected = 0,
                         KeyCode::End => selected = choices.len() - 1,
+                        KeyCode::Char(c @ '1'..='5') => {
+                            let idx = (c as u8 - b'1') as usize;
+                            selected = idx;
+                            let _ = apply(self, idx, false)?;
+                        }
+                        KeyCode::Char(' ') => {
+                            let _ = apply(self, selected, true)?;
+                        }
                         KeyCode::Enter => {
-                            let _ = apply(self, selected)?;
+                            let _ = apply(self, selected, false)?;
                         }
                         KeyCode::Esc => return Ok(()),
                         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
@@ -7963,7 +8185,7 @@ impl Screen {
                             Some(PanelTarget::Row(row)) => {
                                 if let Some(Some(idx)) = row_to_choice.get(row) {
                                     selected = *idx;
-                                    let _ = apply(self, *idx)?;
+                                    let _ = apply(self, *idx, false)?;
                                 }
                             }
                             _ => {}
@@ -7981,7 +8203,7 @@ impl Screen {
         &mut self,
         mode: super::permissions::Mode,
         reason: &str,
-    ) -> Result<bool> {
+    ) -> Result<ReviewOutcome> {
         let detail = format!(
             "{} → {}\n{}\n\n{}",
             self.permission_mode.label(),
@@ -7989,15 +8211,14 @@ impl Screen {
             mode.description(),
             reason
         );
-        if self.review(
+        let outcome = self.review_in_turn(
             tr!("Агент запрашивает разрешение", "Agent requests permission"),
             &detail,
-        )? {
+        )?;
+        if outcome == ReviewOutcome::Confirm {
             self.permission_mode = mode;
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        Ok(outcome)
     }
 
     pub(super) fn choose_theme(&mut self, current: theme::Theme) -> Result<Option<theme::Theme>> {
@@ -8057,16 +8278,26 @@ impl Screen {
                 None,
             )?;
             match self.read_panel_event(&panel)? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
-                    KeyCode::Up => selected = selected.saturating_sub(1),
-                    KeyCode::Down => selected = (selected + 1).min(theme::Theme::ALL.len() - 1),
-                    KeyCode::Enter => return Ok(Some(theme::Theme::ALL[selected])),
-                    KeyCode::Esc => return Ok(None),
-                    KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                        return Ok(None);
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    let len = theme::Theme::ALL.len();
+                    match key.code {
+                        KeyCode::Up => selected = (selected + len - 1) % len,
+                        KeyCode::Down => selected = (selected + 1) % len,
+                        KeyCode::Home => selected = 0,
+                        KeyCode::End => selected = len - 1,
+                        KeyCode::PageUp => selected = selected.saturating_sub(panel.visible.max(1)),
+                        KeyCode::PageDown => {
+                            selected = (selected + panel.visible.max(1)).min(len - 1);
+                        }
+                        KeyCode::Enter => return Ok(Some(theme::Theme::ALL[selected])),
+                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(None);
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Moved => {
                         self.update_panel_hover(&panel, mouse.column, mouse.row);
@@ -8197,12 +8428,19 @@ impl Screen {
             )?;
             match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    match normalize_key(key).code {
+                    let key = normalize_key(key);
+                    match key.code {
                         KeyCode::Esc => return Ok(None),
                         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
                             return Ok(None);
                         }
                         KeyCode::Enter => return Ok((!actions.is_empty()).then_some(selected)),
+                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            scroll = scroll.saturating_sub(3);
+                        }
+                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            scroll = (scroll + 3).min(lines.len().saturating_sub(panel.visible));
+                        }
                         KeyCode::Down | KeyCode::Tab if !actions.is_empty() => {
                             selected = (selected + 1) % actions.len();
                             scroll = (action_start + selected + 1).saturating_sub(panel.visible);
@@ -8282,13 +8520,19 @@ impl Screen {
         result
     }
 
+    pub(super) fn review_in_turn(&mut self, title: &str, text: &str) -> Result<ReviewOutcome> {
+        let was_approval = std::mem::replace(&mut self.approval_card, true);
+        let result = self.review_card_inner(title, text, true, true, true);
+        self.approval_card = was_approval;
+        result
+    }
+
     fn review_card(&mut self, title: &str, text: &str, permissions_shortcut: bool) -> Result<bool> {
         self.review_card_with_default(title, text, permissions_shortcut, true)
     }
 
-    /// Scrollable review/confirmation panel with explicit Back & Confirm actions.
-    /// Keeps action buttons visible at the bottom even on short terminals;
-    /// when `default_accept` is `false` (e.g. Full Access), initial focus stays on Back.
+    /// Scrollable review/confirmation panel with vertical ↑↓ navigation.
+    /// When `default_accept` is `false` (e.g. Full Access), initial focus stays on Back.
     fn review_card_with_default(
         &mut self,
         title: &str,
@@ -8296,16 +8540,64 @@ impl Screen {
         permissions_shortcut: bool,
         default_accept: bool,
     ) -> Result<bool> {
+        Ok(
+            self.review_card_inner(title, text, permissions_shortcut, default_accept, false)?
+                == ReviewOutcome::Confirm,
+        )
+    }
+
+    fn review_card_inner(
+        &mut self,
+        title: &str,
+        text: &str,
+        permissions_shortcut: bool,
+        default_accept: bool,
+        in_turn: bool,
+    ) -> Result<ReviewOutcome> {
         if let Some(headless) = &self.headless {
             headless.declined(title);
-            return Ok(false);
+            return Ok(ReviewOutcome::DeclineStep);
         }
+        // Drain stale buffered events without discarding an Esc/Ctrl+C stop request!
         while event::poll(Duration::ZERO)? {
-            let _ = event::read()?;
+            let ev = event::read()?;
+            if in_turn && let Event::Key(key) = ev {
+                if key.kind == KeyEventKind::Release {
+                    if key.code == KeyCode::Esc {
+                        self.escape.held = false;
+                    }
+                    continue;
+                }
+                let key = normalize_key(key);
+                if key.code == KeyCode::Esc
+                    || (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL)
+                {
+                    return Ok(ReviewOutcome::StopTurn);
+                }
+            }
         }
+        let choices: Vec<(ReviewOutcome, &str, bool)> = if in_turn {
+            vec![
+                (ReviewOutcome::Confirm, tr!("Подтвердить", "Confirm"), false),
+                (
+                    ReviewOutcome::DeclineStep,
+                    tr!("Отклонить шаг", "Decline step"),
+                    false,
+                ),
+                (
+                    ReviewOutcome::StopTurn,
+                    tr!("Остановить ход", "Stop turn"),
+                    true,
+                ),
+            ]
+        } else {
+            vec![
+                (ReviewOutcome::Confirm, tr!("Подтвердить", "Confirm"), false),
+                (ReviewOutcome::DeclineStep, tr!("Назад", "Back"), false),
+            ]
+        };
         let mut scroll = 0usize;
-        // 0 = Back/Cancel, 1 = Confirm
-        let mut focus_accept = default_accept;
+        let mut selected: usize = if default_accept { 0 } else { 1 };
         let mut click = PanelClick::default();
         loop {
             let width = self.panel_inner_width()?;
@@ -8316,11 +8608,18 @@ impl Screen {
                     continue;
                 }
                 let mut line = Line::new();
-                line.push(paragraph, Style::fg(render::FG));
+                let style = if paragraph.starts_with('⚠') {
+                    Style::fg(render::WARN).bold()
+                } else {
+                    Style::fg(render::FG)
+                };
+                line.push(paragraph, style);
                 body_lines.extend(render::wrap(&line, width));
             }
-            let max_visible = self.panel_visible_cap()?.max(3);
-            let body_cap = max_visible.saturating_sub(2).max(1);
+            let btn_count = choices.len();
+            let max_visible = self.panel_visible_cap()?.max(btn_count + 1);
+            let body_cap = max_visible.saturating_sub(btn_count).max(1);
+            let scrollable = body_lines.len() > body_cap;
             scroll = scroll.min(body_lines.len().saturating_sub(body_cap));
             let mut lines: Vec<Line> = body_lines
                 .iter()
@@ -8328,71 +8627,108 @@ impl Screen {
                 .take(body_cap)
                 .cloned()
                 .collect();
-            let back_row = lines.len();
-            let mut back_line = if !focus_accept {
-                Line::of(" › ", Style::brand().with_bg(render::CHIP_BG).bold())
-            } else {
-                Line::of("   ", Style::plain())
-            };
-            back_line.push(
-                tr!("Назад", "Back"),
-                if !focus_accept {
-                    Style::brand().with_bg(render::CHIP_BG).bold()
+            let first_btn_row = lines.len();
+            for (idx, (_, label, danger_btn)) in choices.iter().enumerate() {
+                let active = idx == selected;
+                let mut btn_line = if active {
+                    Line::of(" › ", Style::brand().with_bg(render::CHIP_BG).bold())
+                } else {
+                    Line::of("   ", Style::plain())
+                };
+                let style = if active {
+                    if *danger_btn {
+                        Style::fg(render::WARN).with_bg(render::CHIP_BG).bold()
+                    } else {
+                        Style::brand().with_bg(render::CHIP_BG).bold()
+                    }
+                } else if *danger_btn {
+                    Style::fg(render::WARN)
+                } else if idx == 0 {
+                    Style::fg(render::FG)
                 } else {
                     Style::dim()
-                },
-            );
-            lines.push(back_line);
+                };
+                btn_line.push(*label, style);
+                lines.push(btn_line);
+            }
 
-            let accept_row = lines.len();
-            let mut accept_line = if focus_accept {
-                Line::of(" › ", Style::brand().with_bg(render::CHIP_BG).bold())
-            } else {
-                Line::of("   ", Style::plain())
+            let footer = match (in_turn, permissions_shortcut, scrollable) {
+                (true, true, true) => tr!(
+                    "↑↓ выбор · Enter · Esc стоп · Alt+A доступ · PgUp/PgDn текст",
+                    "↑↓ select · Enter · Esc stop · Alt+A access · PgUp/PgDn scroll"
+                ),
+                (true, true, false) => tr!(
+                    "↑↓ выбор · Enter · Esc стоп · Alt+A доступ",
+                    "↑↓ select · Enter · Esc stop · Alt+A access"
+                ),
+                (true, false, true) => tr!(
+                    "↑↓ выбор · Enter · Esc стоп · PgUp/PgDn текст",
+                    "↑↓ select · Enter · Esc stop · PgUp/PgDn scroll"
+                ),
+                (true, false, false) => tr!(
+                    "↑↓ выбор · Enter · Esc стоп",
+                    "↑↓ select · Enter · Esc stop"
+                ),
+                (false, true, true) => tr!(
+                    "↑↓ выбор · Enter · Esc назад · Alt+A доступ · PgUp/PgDn текст",
+                    "↑↓ select · Enter · Esc back · Alt+A access · PgUp/PgDn scroll"
+                ),
+                (false, true, false) => tr!(
+                    "↑↓ выбор · Enter · Esc назад · Alt+A доступ",
+                    "↑↓ select · Enter · Esc back · Alt+A access"
+                ),
+                (false, false, true) => tr!(
+                    "↑↓ выбор · Enter · Esc назад · PgUp/PgDn текст",
+                    "↑↓ select · Enter · Esc back · PgUp/PgDn scroll"
+                ),
+                (false, false, false) => tr!(
+                    "↑↓ выбор · Enter · Esc назад",
+                    "↑↓ select · Enter · Esc back"
+                ),
             };
-            accept_line.push(
-                tr!("Подтвердить", "Confirm"),
-                if focus_accept {
-                    Style::brand().with_bg(render::CHIP_BG).bold()
-                } else {
-                    Style::fg(render::FG)
-                },
-            );
-            lines.push(accept_line);
-
-            let panel = self.draw_panel(
-                title,
-                if permissions_shortcut {
-                    tr!(
-                        "Tab/←→ выбор · Enter · Esc отмена · F6 доступ · ↑↓ прокрутка",
-                        "Tab/←→ switch · Enter · Esc cancel · F6 access · ↑↓ scroll"
-                    )
-                } else {
-                    tr!(
-                        "Tab/←→ выбор · Enter · Esc назад · ↑↓ прокрутка",
-                        "Tab/←→ switch · Enter · Esc back · ↑↓ scroll"
-                    )
-                },
-                &lines,
-                0,
-                None,
-            )?;
+            let panel = self.draw_panel(title, footer, &lines, 0, None)?;
             match self.read_panel_event(&panel)? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
+                    let dismiss = if in_turn {
+                        ReviewOutcome::StopTurn
+                    } else {
+                        ReviewOutcome::DeclineStep
+                    };
                     match key.code {
-                        KeyCode::Enter => return Ok(focus_accept),
-                        KeyCode::Tab | KeyCode::BackTab | KeyCode::Left | KeyCode::Right => {
-                            focus_accept = !focus_accept;
+                        KeyCode::Enter => return Ok(choices[selected].0),
+                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            scroll = scroll.saturating_sub(3);
+                        }
+                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                            scroll = (scroll + 3).min(body_lines.len().saturating_sub(body_cap));
+                        }
+                        KeyCode::Up | KeyCode::BackTab => {
+                            selected = (selected + btn_count - 1) % btn_count;
+                        }
+                        KeyCode::Down | KeyCode::Tab => {
+                            selected = (selected + 1) % btn_count;
+                        }
+                        KeyCode::Char(c @ '1'..='3')
+                            if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            let idx = (c as u8 - b'1') as usize;
+                            if idx < btn_count {
+                                return Ok(choices[idx].0);
+                            }
                         }
                         KeyCode::F(6) if permissions_shortcut => {
                             // Changing Access mode never approves this pending operation.
                             self.access_menu()?;
                         }
-                        KeyCode::Esc | KeyCode::Char('q') => return Ok(false),
-                        KeyCode::Up => scroll = scroll.saturating_sub(1),
-                        KeyCode::Down => {
-                            scroll = (scroll + 1).min(body_lines.len().saturating_sub(body_cap));
+                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф')
+                            if permissions_shortcut && key.modifiers == KeyModifiers::ALT =>
+                        {
+                            self.access_menu()?;
+                        }
+                        KeyCode::Esc => return Ok(dismiss),
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(dismiss);
                         }
                         KeyCode::PageUp => scroll = scroll.saturating_sub(10),
                         KeyCode::PageDown => {
@@ -8400,9 +8736,6 @@ impl Screen {
                         }
                         KeyCode::Home => scroll = 0,
                         KeyCode::End => scroll = body_lines.len().saturating_sub(body_cap),
-                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                            return Ok(false);
-                        }
                         _ => {}
                     }
                 }
@@ -8416,20 +8749,28 @@ impl Screen {
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
                         if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row)
-                            && (row == back_row || row == accept_row)
+                            && row >= first_btn_row
+                            && row < first_btn_row + btn_count
                         {
-                            focus_accept = row == accept_row;
+                            selected = row - first_btn_row;
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
                         click.drag(&panel, mouse.column, mouse.row);
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
+                        let dismiss = if in_turn {
+                            ReviewOutcome::StopTurn
+                        } else {
+                            ReviewOutcome::DeclineStep
+                        };
                         match click.up(&panel, mouse.column, mouse.row) {
-                            Some(PanelTarget::Row(row)) if row == back_row || row == accept_row => {
-                                return Ok(row == accept_row);
+                            Some(PanelTarget::Row(row))
+                                if row >= first_btn_row && row < first_btn_row + btn_count =>
+                            {
+                                return Ok(choices[row - first_btn_row].0);
                             }
-                            Some(PanelTarget::Close) => return Ok(false),
+                            Some(PanelTarget::Close) => return Ok(dismiss),
                             _ => {}
                         }
                     }
@@ -9375,14 +9716,14 @@ fn help_lines(entries: &[super::catalog::Entry]) -> Vec<Line> {
         ),
     ));
     lines.push(row(
-        "F2",
+        "Alt+D / F2",
         tr!(
             "раскрыть или свернуть блок «Подробности»",
             "expand or collapse the Details block"
         ),
     ));
     lines.push(row(
-        "F3",
+        "Alt+E / F3",
         tr!(
             "раскрыть или свернуть список инструментов",
             "expand or collapse the tools list"
@@ -9396,21 +9737,28 @@ fn help_lines(entries: &[super::catalog::Entry]) -> Vec<Line> {
         ),
     ));
     lines.push(row(
-        "F4",
+        "Alt+S / F4",
         tr!("показать или скрыть обзор", "toggle the overview panel"),
     ));
     lines.push(row(
-        "F6",
+        "Alt+A / F6",
         tr!(
-            "открыть режимы доступа (Ask / Auto / Full Access)",
-            "open Access mode (Ask / Auto / Full Access)"
+            "открыть режимы доступа (Ask / Approve for me / Full Access)",
+            "open Access mode (Ask / Approve for me / Full Access)"
         ),
     ));
     lines.push(row(
-        "F9",
+        "Alt+Q / F9",
         tr!(
             "вернуть свёрнутую панель вопросов",
             "reopen a minimized questions panel"
+        ),
+    ));
+    lines.push(row(
+        "Alt+X / F8",
+        tr!(
+            "остановить управление окном рабочего стола",
+            "stop desktop window control"
         ),
     ));
     lines.push(row("Alt+M", tr!("выбрать модель", "choose model")));
@@ -9597,6 +9945,8 @@ mod tests {
             last_streaming: false,
             header_rect: None,
             permission_mode: crate::native::permissions::Mode::Ask,
+            default_permission_mode: crate::native::permissions::Mode::Auto,
+            default_permission_dirty: false,
             dialog_mode: crate::native::permissions::DialogMode::Agent,
             recovery: false,
             temporary: false,

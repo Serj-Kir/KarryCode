@@ -387,6 +387,14 @@ impl TabState {
             ui: ui_state,
         }
     }
+
+    pub(in crate::native) fn with_permission_mode(
+        mut self,
+        mode: super::permissions::Mode,
+    ) -> Self {
+        self.ui.permission_mode = mode;
+        self
+    }
 }
 
 #[cfg(test)]

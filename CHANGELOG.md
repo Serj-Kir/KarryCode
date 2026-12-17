@@ -24,6 +24,10 @@
 - Enforce the preview request deadline between chunks of arriving bytes, so a client trickling its headers is dropped mid-line instead of after it.
 - Reject an oversized MCP server message as a whole and resume parsing at the next message, and stop reading the Claude Code configuration one byte past its size limit.
 - Paste into dialog fields (provider connection, model settings, catalog search, command picker, questions custom answer, and text prompts) with Ctrl+V or Shift+Insert, not only into the chat prompt.
+- Rename `Auto` access mode to `Approve for me`, require explicit confirmation for potentially dangerous shell commands, and persist the default access mode (`Space` in Access mode / `/permissions`) and default model (`Space` in `/model`).
+- Fix Windows AppContainer sandbox execution for Windows PowerShell 5.1 (keep `ALL APPLICATION PACKAGES` for shell runs, mount `Work:` PSDrive inside AppContainer, reuse the profile per workspace, and skip >16 MiB binary artifacts and build cache dirs).
+- Fix turn cancellation on Windows (process `Esc` key release before filtering events, stop the entire turn on `Esc`/`Ctrl+C` or `Stop turn` in 3-option approval cards, and propagate cancellation from probe/lease/command waits).
+- Unify TUI keyboard navigation (`↑`/`↓` on vertical approval buttons, `PgUp`/`PgDn` and `Shift+↑`/`↓` scrolling, fix Russian layout confirmation bug, full cursor editing in forms/prompts, and left-hand `Alt+A/S/D/E/Q/X` shortcuts with F-key aliases).
 
 ## 1.3-beta
 

@@ -1188,7 +1188,12 @@ pub(super) fn model_menu(
     let selected = super::model_config::selected_index(state, choice.as_ref())
         .ok()
         .flatten();
-    let action = screen.models(&state.connections, &state.models, selected)?;
+    let action = screen.models(
+        &state.connections,
+        &state.models,
+        selected,
+        state.active_model,
+    )?;
     match action {
         ModelAction::Close => Ok(false),
         ModelAction::Activate(index) => {
@@ -1198,6 +1203,20 @@ pub(super) fn model_menu(
             }
             *choice = super::model_config::choice_at(state, index);
             Ok(changed)
+        }
+        ModelAction::SetDefault(index) => {
+            if let Some(saved) = state.models.get(index) {
+                let name = saved.settings.name.clone();
+                state.active_model = Some(index);
+                *choice = super::model_config::choice_at(state, index);
+                screen.notice(&trf!(
+                    "Модель по умолчанию: {name}",
+                    "Default model: {name}"
+                ));
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
         ModelAction::Add | ModelAction::Catalog => {
             let Some(id) = choose_connection(screen, state)? else {
