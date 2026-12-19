@@ -173,7 +173,10 @@ const BUILTINS: &[Builtin] = &[
 /// Collects skills from the project, the bundle, the user profile and the
 /// other agents' folders. The first folder that provides a name wins.
 pub fn discover(directory: &Path, bundle: &Path) -> Catalog {
-    let home = crate::platform::home();
+    discover_with_home(directory, bundle, crate::platform::home().as_path())
+}
+
+fn discover_with_home(directory: &Path, bundle: &Path, home: &Path) -> Catalog {
     let roots = [
         (
             directory.join(".karrycode/skills"),
@@ -188,15 +191,11 @@ pub fn discover(directory: &Path, bundle: &Path) -> Catalog {
         (directory.join(".claude/skills"), directory, Source::Project),
         (directory.join(".agents/skills"), directory, Source::Project),
         (bundle.join("skills"), bundle, Source::Bundle),
-        (home.join(".karrycode/skills"), home.as_path(), Source::User),
-        (home.join(".agents/skills"), home.as_path(), Source::Shared),
-        (home.join(".claude/skills"), home.as_path(), Source::Claude),
-        (
-            home.join(".config/opencode/skills"),
-            home.as_path(),
-            Source::Shared,
-        ),
-        (home.join(".codex/skills"), home.as_path(), Source::Codex),
+        (home.join(".karrycode/skills"), home, Source::User),
+        (home.join(".agents/skills"), home, Source::Shared),
+        (home.join(".claude/skills"), home, Source::Claude),
+        (home.join(".config/opencode/skills"), home, Source::Shared),
+        (home.join(".codex/skills"), home, Source::Codex),
     ];
     let mut skills: Vec<Skill> = Vec::new();
     for (root, base, source) in roots {
@@ -465,6 +464,11 @@ pub fn body(skill: &Skill) -> Result<String> {
 mod tests {
     use super::*;
 
+    fn discover_isolated(project: &Path) -> Catalog {
+        let home = tempfile::tempdir().expect("home");
+        discover_with_home(project, project, home.path())
+    }
+
     #[test]
     fn project_skill_resources_resolve_inside_the_skill_folder() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -475,7 +479,7 @@ mod tests {
             "---\nname: demo\n---\nRead the examples.",
         )?;
         fs::write(folder.join("example.md"), "Skill example")?;
-        let catalog = discover(root.path(), root.path());
+        let catalog = discover_isolated(root.path());
         let skill = catalog.find("demo").unwrap();
         assert_eq!(resource(skill, "example.md")?, "Skill example");
         assert!(resource(skill, "../example.md").is_err());
@@ -511,7 +515,7 @@ mod tests {
     #[test]
     fn built_in_skills_are_always_available() {
         let root = tempfile::tempdir().expect("temp");
-        let catalog = discover(root.path(), root.path());
+        let catalog = discover_isolated(root.path());
         for name in ["code-review", "debug-project", "skill-writer"] {
             assert!(catalog.find(name).is_some(), "missing {name}");
         }
@@ -529,7 +533,7 @@ mod tests {
             "---\nname: code-review\ndescription: Project review\n---\nProject body\n",
         )
         .expect("write");
-        let catalog = discover(project.path(), project.path());
+        let catalog = discover_isolated(project.path());
         let matches: Vec<_> = catalog
             .skills
             .iter()
@@ -548,7 +552,7 @@ mod tests {
         fs::create_dir_all(root.join("broken")).expect("dirs");
         fs::write(root.join(".system/SKILL.md"), "---\nname: hidden\n---\nx").expect("write");
         fs::write(root.join("broken/SKILL.md"), "no front matter").expect("write");
-        let catalog = discover(project.path(), project.path());
+        let catalog = discover_isolated(project.path());
         assert!(catalog.find("hidden").is_none());
         assert!(catalog.find("broken").is_some());
     }
@@ -562,7 +566,7 @@ mod tests {
         let folder = project.path().join(".karrycode/skills/leak");
         fs::create_dir_all(&folder).expect("dirs");
         std::os::unix::fs::symlink(&secret, folder.join("SKILL.md")).expect("link");
-        let catalog = discover(project.path(), project.path());
+        let catalog = discover_isolated(project.path());
         assert!(catalog.find("leak").is_none());
     }
 
@@ -580,7 +584,7 @@ mod tests {
         .expect("write");
         std::os::unix::fs::symlink(outside.path(), project.path().join(".karrycode"))
             .expect("link");
-        let catalog = discover(project.path(), project.path());
+        let catalog = discover_isolated(project.path());
         assert!(catalog.find("outside-escape-probe").is_none());
     }
 
@@ -596,7 +600,7 @@ mod tests {
             outside.path().join("SKILL.md"),
             "---\nname: demo\n---\nOutside body",
         )?;
-        let catalog = discover(project.path(), project.path());
+        let catalog = discover_isolated(project.path());
         let skill = catalog.find("demo").unwrap().clone();
         assert_eq!(body(&skill)?, "Inside body");
         fs::remove_dir_all(&folder)?;
